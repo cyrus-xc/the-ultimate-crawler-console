@@ -39,6 +39,11 @@ Python client: `clients/python/crawler_queue.py`. The client never implements br
 `node tools/fleetctl.js status` / `node tools/fleetctl.js set <redmi|gm|web|device-id> <off|crawl|nurture|mixed> [--project NAME] [--topic WORD] [--hours N]`.
 `off` takes no work; `crawl` queue only; `nurture` warm-up browsing only (phones); `mixed` (default) both. `--project` limits queue work to requests whose `context.pipeline` matches; `--hours` returns the device to `mixed` afterwards. API: `GET /v1/devices/modes`, `POST /v1/devices/mode`.
 
+### Web activity
+
+In pacing breaks (and every 30-60 min after the daily cap) the web XHS account browses explore, runs one approved follow (max 5/day, 30 min apart) or one approved post (max 2/week). The watcher's daily plan (09:30) proposes follows from the newest KOL lists and drafts posts from photo sets in `$XHS_PUBLISH_ROOT/inbox/<set>/` (images + optional `note.txt`), then reports to Feishu in English. Follows run after 2 h unless rejected; posts only after approval.
+`fleetctl activities | approve P3 | reject F12 | follow <user_id> | post <draft.json>`. Feishu replies `approve P3` work once `FEISHU_APPROVER_OPEN_ID` is set and the app can read group messages. `CRAWLER_WEB_ACTIVITY=0` / `WATCHER_PLAN=0` turn them off.
+
 ## Migration
 
 See [execution plan](docs/EXECUTION_PLAN_ZH.md) and [source manifest](docs/migration-manifest.json). Source hashes refer to the actual dirty xhs-analysis worktree, not only its HEAD. Preserve existing response readers, normalizers, evidence and cache semantics. The change to phone collection replaces App internal-method request triggering with normal deep-link navigation/taps/swipes; it does not replace structured interface response reads with OCR.
