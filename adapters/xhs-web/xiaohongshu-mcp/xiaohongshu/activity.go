@@ -60,7 +60,8 @@ func BrowseExplore(ctx context.Context, page *rod.Page, seconds, opens int) (map
 		if err := checkAccess(page); err != nil {
 			return nil, err
 		}
-		if len(opened) < opens && rand.Float64() < 0.35 {
+		// Notes are opened now and then across the session, not all at once.
+		if len(opened) < opens && rand.Float64() < 0.08 {
 			if id, err := readExploreNote(ctx, page, opened); err != nil {
 				return nil, err
 			} else if id != "" {
@@ -68,18 +69,24 @@ func BrowseExplore(ctx context.Context, page *rod.Page, seconds, opens int) (map
 				continue
 			}
 		}
-		// Uneven wheel distances, sometimes a short look back up.
-		dy := 350 + rand.Float64()*650
-		if rand.Float64() < 0.12 {
-			dy = -(150 + rand.Float64()*250)
-		}
-		if err := page.Mouse.Scroll(0, dy, 1); err != nil {
-			return nil, err
+		// A wheel flick of one to three notches, sometimes a short look back up,
+		// then a look at the cards before the next flick.
+		up := rand.Float64() < 0.1
+		for i, n := 0, 1+rand.Intn(3); i < n; i++ {
+			dy := 100 + rand.Float64()*220
+			if up {
+				dy = -dy
+			}
+			if err := page.Mouse.Scroll(0, dy, 1); err != nil {
+				return nil, err
+			}
+			time.Sleep(time.Duration(60+rand.Intn(120)) * time.Millisecond)
 		}
 		scrolls++
 		humanize.Delay(ctx, humanize.BetweenScroll)
-		if rand.Float64() < 0.4 {
-			humanize.Delay(ctx, humanize.Reading)
+		humanize.Delay(ctx, humanize.Reading)
+		if rand.Float64() < 0.3 {
+			time.Sleep(time.Duration(1500+rand.Intn(3500)) * time.Millisecond)
 		}
 	}
 	logrus.Infof("[activity] browse scrolls=%d opened=%d", scrolls, len(opened))
