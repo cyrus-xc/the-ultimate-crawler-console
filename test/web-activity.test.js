@@ -74,3 +74,16 @@ test('an off or crawl-only web device does no activity',async t=>{
  f.breakNow();f.activity.tick();await settle(f.activity);
  assert.equal(f.calls.length,0);
 });
+
+test('after the daily cap the web account browses now and then, not continuously',async t=>{
+ const f=fixture(t);
+ f.store.db.prepare('INSERT OR REPLACE INTO device_pacing(device_id,day,count,burst_left,next_at,break_until) VALUES (?,?,?,?,?,?)')
+  .run(web,Math.floor((f.now()+8*HOUR)/(24*HOUR))*24*HOUR-8*HOUR,100,10,0,0);
+ assert.equal(f.pacer.state(web).state,'daily_cap');
+ f.activity.tick();await settle(f.activity);
+ assert.equal(f.calls.length,1);
+ f.advance(10*MIN);f.activity.tick();await settle(f.activity);
+ assert.equal(f.calls.length,1,'not again within 30 minutes');
+ f.advance(60*MIN);f.activity.tick();await settle(f.activity);
+ assert.equal(f.calls.length,2);
+});

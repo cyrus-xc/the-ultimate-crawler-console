@@ -18,7 +18,7 @@ class WebActivity {
  constructor(store,adapters,{pacer=null,random=Math.random,onError=()=>{},browseMinutesPerDay=90,followsPerDay=5,
   followGapMs=30*MIN,postsPerWeek=2,followNoticeMs=2*HOUR}={}){
   Object.assign(this,{store,adapters,pacer,random,onError,browseMinutesPerDay,followsPerDay,followGapMs,postsPerWeek,followNoticeMs});
-  this.running=new Map();this.closing=false;
+  this.running=new Map();this.closing=false;this.idleAt=new Map();
   store.db.exec(`CREATE TABLE IF NOT EXISTS activities (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, device_id TEXT NOT NULL, payload TEXT NOT NULL,
     state TEXT NOT NULL, note TEXT, created INTEGER NOT NULL, auto_at INTEGER, decided INTEGER, decided_by TEXT,
@@ -94,9 +94,15 @@ class WebActivity {
   for(const d of this.store.devices()){
    if(this.running.has(d.id)||!this.eligible(d))continue;
    const st=this.pacer.state(d.id,now);
-   if(st.state!=='break'||st.until-now<90000)continue;
+   let windowMs;
+   if(st.state==='break'&&st.until-now>=90000)windowMs=st.until-now;
+   // After the daily collection cap the account still looks at its feed now
+   // and then: one short activity every 30-60 minutes.
+   else if(st.state==='daily_cap'&&now>=(this.idleAt.get(d.id)||0)){
+    windowMs=5*MIN;this.idleAt.set(d.id,now+Math.round((30+30*this.random())*MIN));
+   }else continue;
    const job=this.due(d.id,now);
-   if(job)this.run(d,job,st.until-now);
+   if(job)this.run(d,job,windowMs);
   }
  }
  run(device,job,windowMs){
