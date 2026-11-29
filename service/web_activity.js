@@ -1,6 +1,7 @@
 'use strict';
-// Human activity for web XHS accounts, run only inside pacing breaks so it
-// never takes time from collection:
+// Human activity for web XHS accounts, run inside pacing breaks, and now and
+// then when the account has no collection work, so it never takes time from
+// collection (never in the account's sleep window):
 //   browse   explore-feed browsing, up to a daily budget
 //   follow   one proposed creator; approved by a person, or automatically
 //            after its notice window unless rejected; at most followsPerDay
@@ -10,7 +11,7 @@ const {problem}=require('./contract');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const localDay=now=>Math.floor((now+OFFSET)/DAY)*DAY-OFFSET;
-const OWNER='local:web-activity';
+const OWNER='local:web-activity',FOLLOW_TTL=2*DAY;
 const KINDS=new Set(['follow','publish']);
 const accountFault=/LOGIN|VERIFICATION|ACCOUNT|RELOGIN|RESTRICTED/;
 
@@ -18,7 +19,7 @@ class WebActivity {
  constructor(store,adapters,{pacer=null,random=Math.random,onError=()=>{},browseMinutesPerDay=90,followsPerDay=5,
   followGapMs=30*MIN,postsPerWeek=2,followNoticeMs=2*HOUR}={}){
   Object.assign(this,{store,adapters,pacer,random,onError,browseMinutesPerDay,followsPerDay,followGapMs,postsPerWeek,followNoticeMs});
-  this.running=new Map();this.closing=false;this.idleAt=new Map();
+  this.running=new Map();this.closing=false;this.idleAt=new Map();this.freeSince=new Map();
   store.db.exec(`CREATE TABLE IF NOT EXISTS activities (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, device_id TEXT NOT NULL, payload TEXT NOT NULL,
     state TEXT NOT NULL, note TEXT, created INTEGER NOT NULL, auto_at INTEGER, decided INTEGER, decided_by TEXT,
@@ -37,7 +38,7 @@ class WebActivity {
   this.device(deviceId);
   if(kind==='follow'){
    if(!/^[a-f0-9]{24}$/i.test(payload?.user_id||''))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
-   const seen=this.store.db.prepare(`SELECT id FROM activities WHERE kind='follow' AND json_extract(payload,'$.user_id')=? AND state!='failed'`).get(payload.user_id);
+   const seen=this.store.db.prepare(`SELECT id FROM activities WHERE kind='follow' AND json_extract(payload,'$.user_id')=? AND state NOT IN ('failed','expired')`).get(payload.user_id);
    if(seen)return this.get(seen.id);
   }
   if(kind==='publish'&&!(typeof payload?.title==='string'&&typeof payload?.content==='string'&&Array.isArray(payload?.images)&&payload.images.length))
@@ -68,6 +69,8 @@ class WebActivity {
  due(deviceId,now){
   const day=localDay(now);
   // Follows past their notice window count as approved by silence.
+  // Follows not run within FOLLOW_TTL expire, so stale proposals never pile up.
+  this.store.db.prepare(`UPDATE activities SET state='expired',done_at=? WHERE kind='follow' AND state IN ('proposed','approved') AND created<=?`).run(now,now-FOLLOW_TTL);
   this.store.db.prepare(`UPDATE activities SET state='approved',decided=?,decided_by='notice' WHERE kind='follow' AND state='proposed' AND auto_at<=?`).run(now,now);
   const done=(kind,since)=>this.store.db.prepare(`SELECT count(*) n,max(done_at) last FROM activities WHERE kind=? AND device_id=? AND state='done' AND done_at>=?`).get(kind,deviceId,since);
   const posts=done('publish',now-7*DAY),postsToday=done('publish',day);
@@ -92,13 +95,17 @@ class WebActivity {
   if(this.closing||!this.pacer)return;
   const now=this.now();
   for(const d of this.store.devices()){
-   if(this.running.has(d.id)||!this.eligible(d))continue;
+   if(this.running.has(d.id)||!this.eligible(d)){this.freeSince.delete(d.id);continue;}
+   if(!this.freeSince.has(d.id))this.freeSince.set(d.id,now);
    const st=this.pacer.state(d.id,now);
+   // Free for 2+ minutes while ready means the queue has nothing for it.
+   const idle=['ready','gap'].includes(st.state)&&now-this.freeSince.get(d.id)>=2*MIN;
    let windowMs;
    if(st.state==='break'&&st.until-now>=90000)windowMs=st.until-now;
-   // After the daily collection cap the account still looks at its feed now
-   // and then: one short activity every 30-60 minutes.
-   else if(st.state==='daily_cap'&&now>=(this.idleAt.get(d.id)||0)){
+   // After the daily collection cap, or with no collection work, the account
+   // still looks at its feed now and then: one short activity every 30-60
+   // minutes. Never in its sleep window.
+   else if((st.state==='daily_cap'||idle)&&now>=(this.idleAt.get(d.id)||0)){
     windowMs=5*MIN;this.idleAt.set(d.id,now+Math.round((30+30*this.random())*MIN));
    }else continue;
    const job=this.due(d.id,now);

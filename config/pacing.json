@@ -5,16 +5,18 @@
       "burst": [20, 35],
       "break_s": [90, 240],
       "runs": {
-        "profile.posts": {"run": [10, 16], "break_s": [60, 150]},
-        "profile.get": {"run": [10, 16], "break_s": [60, 150]}
+        "profile.posts": {"run": [6, 12], "break_s": [60, 180]},
+        "profile.get": {"run": [6, 12], "break_s": [60, 180]}
       },
+      "session_min": [25, 50],
+      "session_off_min": [5, 20],
       "daily_cap": 400,
       "start_stagger_s": [5, 45],
       "sleep": {
-        "android:c7dee0b3": ["00:00", "06:00"],
-        "android:7e9c701e": ["06:30", "12:30"]
+        "android:c7dee0b3": ["00:00", "04:00"],
+        "android:7e9c701e": ["05:30", "10:00"]
       },
-      "sleep_jitter_min": 15
+      "sleep_jitter_min": 40
     },
     "web": {
       "gap_s": {"median": 20, "sigma": 0.5, "min": 8, "max": 60},
@@ -22,8 +24,8 @@
       "break_s": [180, 360],
       "daily_cap": 100,
       "start_stagger_s": [5, 30],
-      "sleep": {},
-      "sleep_jitter_min": 0
+      "sleep": {"web:xhs:default": ["03:00", "07:30"]},
+      "sleep_jitter_min": 40
     },
     "brake": {
       "codes": ["VERIFICATION_REQUIRED", "CRAWLER_VERIFICATION_REQUIRED", "LOGIN_OR_VERIFICATION_REQUIRED",

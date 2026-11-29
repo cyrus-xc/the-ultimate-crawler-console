@@ -32,7 +32,7 @@ class Pacer {
     next_at INTEGER NOT NULL DEFAULT 0, break_until INTEGER NOT NULL DEFAULT 0,
     brake_until INTEGER NOT NULL DEFAULT 0, slow_until INTEGER NOT NULL DEFAULT 0,
     last_brake_at INTEGER, stopped_day INTEGER, reason TEXT)`);
-  for(const [name,type] of [['run_op','TEXT'],['run_left','INTEGER']])
+  for(const [name,type] of [['run_op','TEXT'],['run_left','INTEGER'],['session_end','INTEGER'],['rest_until','INTEGER']])
    if(!store.db.pragma('table_info(device_pacing)').some(c=>c.name===name))store.db.exec(`ALTER TABLE device_pacing ADD COLUMN ${name} ${type}`);
  }
  // Optional per-operation runs: e.g. at most 10-16 profile visits in a row,
@@ -68,6 +68,7 @@ class Pacer {
   const settings=this.settings(id),spec=settings.sleep?.[id];
   if(!spec)return null;
   const jitter=(settings.sleep_jitter_min||0)*MIN;
+  // Each edge moves on its own every day, so the night is a few hours, not a fixed block.
   for(const day of [localDay(now),localDay(now)-DAY]){
    const j=salt=>Math.round((seeded(id+':'+day+':'+salt)*2-1)*jitter);
    const from=day+clock(spec[0])+j('from');let to=day+clock(spec[1])+j('to');
@@ -81,6 +82,8 @@ class Pacer {
   if(row.stopped_day===localDay(now)||now<row.brake_until)return {state:'brake',until:row.brake_until,reason:row.reason};
   const sleep=this.sleepWindow(id,now);
   if(sleep)return {state:'sleep',until:sleep[1]};
+  // Between usage sessions the App is closed: no collection, no browsing.
+  if(row.rest_until&&now<row.rest_until)return {state:'rest',until:row.rest_until};
   if(row.count>=settings.daily_cap)return {state:'daily_cap',until:localDay(now)+DAY};
   if(now<row.break_until)return {state:'break',until:row.break_until};
   if(now<row.next_at)return {state:'gap',until:row.next_at};
@@ -91,6 +94,11 @@ class Pacer {
  started(id,op=null,now=this.now()){
   const row=this.row(id,now),run=this.runFor(id,op);
   this.store.db.prepare('UPDATE device_pacing SET count=count+1,burst_left=burst_left-1 WHERE device_id=?').run(id);
+  // A usage session starts with the first item; an old one that ended while
+  // the device was idle anyway is simply replaced.
+  const session=this.settings(id).session_min;
+  if(session&&(!row.session_end||now>=row.session_end))
+   this.store.db.prepare('UPDATE device_pacing SET session_end=? WHERE device_id=?').run(Math.round(now+this.between(session)*MIN),id);
   if(run){
    const left=row.run_op===op&&row.run_left!==null?row.run_left:Math.round(this.between(run.run));
    this.store.db.prepare('UPDATE device_pacing SET run_op=?,run_left=? WHERE device_id=?').run(op,left-1,id);
@@ -111,6 +119,10 @@ class Pacer {
   // Any break, from a run or the general burst, starts the next run afresh.
   if(update.break_until>now&&update.break_until!==row.break_until)this.store.db.prepare('UPDATE device_pacing SET run_left=NULL WHERE device_id=?').run(id);
   this.store.db.prepare('UPDATE device_pacing SET next_at=?,burst_left=?,break_until=? WHERE device_id=?').run(update.next_at,update.burst_left,update.break_until,id);
+  // Session over: put the phone down for a while, then a new session.
+  const fresh=this.store.db.prepare('SELECT session_end FROM device_pacing WHERE device_id=?').get(id);
+  if(settings.session_off_min&&fresh?.session_end&&now>=fresh.session_end)
+   this.store.db.prepare('UPDATE device_pacing SET rest_until=?,session_end=NULL,run_left=NULL WHERE device_id=?').run(Math.round(now+this.between(settings.session_off_min)*MIN),id);
   if(code&&this.brakeCodes.has(code))this.brake(id,code,row,now);
  }
  brake(id,code,row,now){

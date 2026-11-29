@@ -20,6 +20,9 @@ function knownOplusWarning(nodes){
 }
 // Dialogs with one known, harmless dismissal. Never accept an update/install.
 const LATER=/^(?:稍后再说|以后再说|暂不更新|暂不升级)$/;
+const NOTICE_OK=/^(?:知道了|我知道了|好的|Got it|OK|Ok|확인|알겠어요)$/;
+const AUTH_WORDS=/验证|验证码|登录|滑块|手机号|密码|Verif|Log ?in|Sign ?in|captcha|password|인증|로그인/i;
+const RISK_WORDS=/异常|风险|频繁|违规|限制|封禁|unusual|frequent|restrict|violat|suspend|비정상|제한/i;
 const KNOWN_DIALOGS=[
  {id:'oplus_battery_warning',match:knownOplusWarning,
   dismiss:n=>n.package==='com.oplus.battery'&&label(n)==='取消'&&n.class==='android.widget.Button'},
@@ -27,6 +30,13 @@ const KNOWN_DIALOGS=[
   match:nodes=>{const own=nodes.filter(n=>n.package==='com.xingin.xhs');
    return own.some(n=>/^(?:免流量升级|发现新版本|版本更新|立即升级|立即更新|立即安装)$/.test(label(n)))&&own.some(n=>LATER.test(label(n)));},
   dismiss:n=>n.package==='com.xingin.xhs'&&LATER.test(label(n))},
+ // An XHS notice with one acknowledge button and nothing to type. A
+ // login/verification prompt is never acknowledged here; a risk notice is
+ // acknowledged and then reported as a restriction (see ui()).
+ {id:'xhs_notice',
+  match:nodes=>{const own=nodes.filter(n=>n.package==='com.xingin.xhs');
+   return own.filter(n=>NOTICE_OK.test(label(n))).length===1&&!own.some(n=>AUTH_WORDS.test(label(n))||/EditText/.test(n.class||''));},
+  dismiss:n=>n.package==='com.xingin.xhs'&&NOTICE_OK.test(label(n))},
 ];
 // Something other than the feed/grid is in front: a foreign window or an
 // actionable prompt inside XHS. Used only after scrolling stopped changing UI.
@@ -56,9 +66,13 @@ class XhsNavigation {
       const dialog=KNOWN_DIALOGS.find(d=>d.match(nodes));
       if(!dialog)return nodes;
       const control=choose(nodes,n=>dialog.dismiss(n)&&n.clickable==='true'&&n.enabled!=='false'&&n.center,'APP_WARNING_CANCEL_UNAVAILABLE');
-      await this.tap(control);this.adb.logIncident?.({kind:'dialog_dismissed',dialog:dialog.id});
+      const labels=nodes.map(label).filter(Boolean).slice(0,30);
+      await this.tap(control);this.adb.logIncident?.({kind:'dialog_dismissed',dialog:dialog.id,labels});
       await this.adb.wait(600);await this.guard();nodes=await this.adb.ui();
       if(dialog.match(nodes))failed('APP_WARNING_DISMISS_FAILED');
+      // A notice about the account (unusual activity, too frequent, ...) stops
+      // collection like any other restriction signal, after it is recorded.
+      if(dialog.id==='xhs_notice'&&labels.some(t=>RISK_WORDS.test(t)))throw new DevicePause('XHS_ACCESS_RESTRICTED','XHS_ACCESS_RESTRICTED');
     }
     return nodes;
   }

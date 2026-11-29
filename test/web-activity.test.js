@@ -75,6 +75,33 @@ test('an off or crawl-only web device does no activity',async t=>{
  assert.equal(f.calls.length,0);
 });
 
+test('with no collection work the account still browses and follows now and then, but not in its sleep window',async t=>{
+ const f=fixture(t);
+ f.activity.tick();await settle(f.activity);
+ assert.equal(f.calls.length,0,'just became free: the queue may still have work');
+ f.advance(3*MIN);f.activity.tick();await settle(f.activity);
+ assert.equal(f.calls.length,1,'idle for minutes: one activity');
+ f.advance(10*MIN);f.activity.tick();await settle(f.activity);
+ assert.equal(f.calls.length,1,'not again within 30 minutes');
+ const a=f.activity.propose('follow',web,{user_id:uid});f.activity.decide(a.id,true);
+ f.advance(60*MIN);f.activity.tick();await settle(f.activity);
+ assert.equal(f.calls.at(-1)[0],'/follow');
+ // 05:00 local is inside the 03:00-07:30 (+-40 min) sleep window.
+ f.advance(Date.parse('2026-11-21T05:00:00+08:00')-f.now());
+ for(let i=0;i<3;i++){f.activity.tick();f.advance(40*MIN);}
+ await settle(f.activity);
+ assert.equal(f.calls.length,2,'asleep: nothing');
+});
+
+test('follows not run within two days expire, and the same creator can be proposed again later',async t=>{
+ const f=fixture(t);
+ const a=f.activity.propose('follow',web,{user_id:uid});
+ f.store.modes.set(web,{mode:'off'});
+ f.advance(49*HOUR);f.activity.due(web,f.now());
+ assert.equal(f.activity.get(a.id).state,'expired');
+ assert.notEqual(f.activity.propose('follow',web,{user_id:uid}).id,a.id);
+});
+
 test('after the daily cap the web account browses now and then, not continuously',async t=>{
  const f=fixture(t);
  f.store.db.prepare('INSERT OR REPLACE INTO device_pacing(device_id,day,count,burst_left,next_at,break_until) VALUES (?,?,?,?,?,?)')

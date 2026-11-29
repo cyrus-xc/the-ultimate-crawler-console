@@ -203,24 +203,40 @@ class Watcher {
   const attempts=this.attemptsSince(this.state.cursor),found=[];
   for(const a of attempts){
    this.state.cursor=Math.max(this.state.cursor,a.seq);this.save();
-   const code=a.error?JSON.parse(a.error).code:null;
+   let error={};try{error=a.error?JSON.parse(a.error):{};}catch{}
+   const code=error.code||null;
    this.append('digests.jsonl',JSON.stringify({agent:AGENT,at:a.finished,device:a.device_id,op:a.op,secs:Math.round((a.finished-a.started)/1000),state:a.state,code})+'\n');
-   if(code&&DETECTION.has(code))found.push({at:a.finished,device:a.device_id,code,op:a.op});
+   // Screen text captured by the phone adapter when the platform objected.
+   if(code&&DETECTION.has(code))found.push({at:a.finished,device:a.device_id,code,op:a.op,labels:error.diagnostics?.ui_labels});
   }
   for(const e of this.newIncidentsFromLog())if(e.kind==='ui_blocked')found.push({at:e.at,device:e.device_id,code:'UI_BLOCKED',overlay:e.overlay,labels:e.labels});
   else this.append('digests.jsonl',JSON.stringify({agent:AGENT,at:e.at,device:e.device_id,dialog:e.dialog})+'\n');
+  for(const e of this.newEvents()){
+   // A notice the phone acknowledged, or a lost web login outside collection.
+   const near=found.some(f=>f.device===e.device_id&&Math.abs(f.at-e.at)<2*MIN);
+   if(e.type==='device.incident'&&e.kind==='dialog_dismissed'&&e.dialog==='xhs_notice')found.push({at:e.at,device:e.device_id,code:'XHS_NOTICE',labels:e.labels});
+   else if(e.type==='device.login_required'&&!near)found.push({at:e.at,device:e.device_id,code:e.code||'LOGIN_REQUIRED'});
+  }
   for(const incident of found){
    const seq=this.sequence(incident.device,incident.at);
    const record={agent:AGENT,...incident,sequence:seq};
+   // Feishu is read by partners: the explanation is written in English.
    const answer=await this.ask(
-    '你是小红书采集节奏审查员。只根据给出的证据判断，不要臆测。用韩语回答，简短。输出: 1) 가장 의심되는 트리거(직전 순서 중 무엇) 2) 근거 3) 확신도(낮음/중간/높음) 4) 다음에 바꿔볼 수치 하나.',
+    'You review a Xiaohongshu crawler account that was interrupted (verification, login loss, a notice, a restriction). Use only the evidence. Answer in English, at most 4 short lines: 1) what the screen/notice says if labels are given 2) most likely trigger in the preceding sequence 3) confidence low/medium/high 4) one pacing value to change.',
     JSON.stringify(record));
    record.analysis=answer;
    this.append('incidents.jsonl',JSON.stringify(record)+'\n');
+   const screen=incident.labels?.length?incident.labels.slice(0,12).join(' | '):'';
    this.journal(`탐지 ${incident.code} · ${incident.device} · ${incident.op||''}`,
     `- 직전 30분: 작업 ${seq.items.length}건, 작업 간격(초) ${JSON.stringify(seq.gaps_s.slice(-10))}, 입력 ${JSON.stringify(seq.input_counts)}\n`+
-    (incident.overlay?`- 오버레이: ${incident.overlay}\n`:'')+`\n${answer||'(로컬 모델 응답 없음: 증거만 기록)'}`);
+    (incident.overlay?`- 오버레이: ${incident.overlay}\n`:'')+(screen?`- 화면: ${screen}\n`:'')+`\n${answer||'(로컬 모델 응답 없음: 증거만 기록)'}`);
+   await this.feishu(`Crawler interruption: ${incident.device} ${incident.code} at ${stamp(incident.at).slice(11)}`+(screen?`\nScreen: ${screen}`:'')+`\n${answer||'(local model unavailable; evidence saved)'}`);
   }
+ }
+ newEvents(){
+  if(!this.state.eventCursor)this.state.eventCursor=this.db.prepare('SELECT coalesce(max(seq),0) n FROM events').get().n;
+  const rows=this.db.prepare("SELECT seq,type,created,payload FROM events WHERE seq>? AND type IN ('device.incident','device.login_required') ORDER BY seq LIMIT 200").all(this.state.eventCursor);
+  return rows.map(r=>{this.state.eventCursor=r.seq;let p={};try{p=JSON.parse(r.payload);}catch{}return {...p,type:r.type,at:r.created};});
  }
  dayStats(from,to){
   const rows=this.db.prepare(`SELECT a.device_id,a.state,a.error FROM attempts a WHERE a.finished BETWEEN ? AND ?`).all(from,to);

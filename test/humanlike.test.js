@@ -63,9 +63,9 @@ test('profile visits come in short runs with a break, other operations keep the 
   f.pacer.started(REDMI,'profile.posts');f.pacer.finished(REDMI,null,f.now(),'profile.posts');n++;
  }
  assert.ok(run.length>=3,'breaks: '+run);
- // A general burst break can cut a run short; a run never exceeds 16.
- assert.ok(run.every(k=>k>=1&&k<=16),'runs of at most 16 profiles: '+run);
- assert.ok([...run].sort((a,b)=>a-b)[run.length>>1]>=10,'most runs are 10-16: '+run);
+ // A general burst break can cut a run short; a run never exceeds 12.
+ assert.ok(run.every(k=>k>=1&&k<=12),'runs of at most 12 profiles: '+run);
+ assert.ok([...run].sort((a,b)=>a-b)[run.length>>1]>=6,'most runs are 6-12: '+run);
  const g=pacing(t,afternoon);g.at(afternoon+60000);n=0;
  for(let i=0;i<40;i++){
   let st=g.pacer.state(REDMI);
@@ -83,8 +83,37 @@ test('the two phones sleep at different times so one phone is always awake',t=>{
   assert.ok(!(a&&b),'both phones asleep at '+new Date(now).toISOString());
   redmiSlept+=a;oneplusSlept+=b;
  }
- assert.ok(redmiSlept>60*30&&oneplusSlept>60*30,'each phone sleeps about six hours a day');
+ assert.ok(redmiSlept>60*22&&oneplusSlept>60*20,'each phone sleeps about four to five hours a day');
  assert.equal(f.pacer.sleepWindow('web:xhs:default',afternoon),null);
+});
+
+test('sleep windows move a little every day, around the same hours',t=>{
+ const f=pacing(t,afternoon),starts=new Set();
+ for(let day=1;day<=20;day++){
+  const base=localDay(afternoon)+day*DAY;let from=null;
+  for(let m=3*HOUR;m<12*HOUR;m+=MIN)if(f.pacer.sleepWindow(REDMI,base+m)){from=m;break;}
+  assert.ok(from>=4.8*HOUR&&from<=6.2*HOUR,'Redmi falls asleep near 05:30: '+from/HOUR);
+  starts.add(from);
+ }
+ assert.ok(starts.size>=10,'not the same minute every day');
+ assert.ok(f.pacer.sleepWindow('web:xhs:default',localDay(afternoon)+DAY+5*HOUR),'the web account sleeps too');
+});
+
+test('a phone uses the App in 25-50 minute sessions, then puts it down for 5-20 minutes',t=>{
+ const f=pacing(t,afternoon);f.at(afternoon+60000);
+ const sessions=[],rests=[];let start=null;
+ for(let i=0;i<600&&rests.length<4;i++){
+  let st=f.pacer.state(REDMI);
+  while(st.state!=='ready'){
+   if(st.state==='rest'){sessions.push(f.now()-start);rests.push(st.until-f.now());start=null;}
+   f.at(st.until);st=f.pacer.state(REDMI);
+  }
+  if(start===null)start=f.now();
+  f.pacer.started(REDMI,'profile.posts');f.pacer.finished(REDMI,null,f.now(),'profile.posts');
+ }
+ assert.ok(rests.length>=3,'rests: '+rests.length);
+ assert.ok(sessions.every(s=>s>=25*MIN&&s<=55*MIN),'sessions (min): '+sessions.map(s=>Math.round(s/MIN)));
+ assert.ok(rests.every(r=>r>=5*MIN&&r<=20*MIN),'rests (min): '+rests.map(r=>Math.round(r/MIN)));
 });
 
 test('a detection signal brakes the device, slows it afterwards, and a repeat stops it for the day',t=>{
@@ -126,6 +155,31 @@ test('the XHS update prompt is dismissed with "later" and never installed',async
  assert.deepEqual(nodes.map(n=>n.text),['笔记','粉丝']);
  assert.deepEqual(f.commands,[['tap','稍后再说']]);
  assert.equal(f.incidents[0].dialog,'xhs_update_prompt');
+});
+
+test('an XHS notice with one "Got it" is acknowledged and its text recorded',async()=>{
+ const notice=screen(['New feature','You can now pin notes','Got it']),grid=screen(['Notes','Followers']);
+ const f=fakeAdb([notice,grid]);
+ const nodes=await new XhsNavigation(f.adb,{guard:()=>{}}).ui();
+ assert.deepEqual(nodes.map(n=>n.text),['Notes','Followers']);
+ assert.deepEqual(f.commands,[['tap','Got it']]);
+ assert.equal(f.incidents[0].dialog,'xhs_notice');
+ assert.deepEqual(f.incidents[0].labels,['New feature','You can now pin notes','Got it']);
+});
+
+test('a risk notice is acknowledged, recorded and stops collection as a restriction',async()=>{
+ const f=fakeAdb([screen(['账号异常提醒','检测到你的账号操作频繁','知道了']),screen(['笔记','粉丝'])]);
+ await assert.rejects(new XhsNavigation(f.adb,{guard:()=>{}}).ui(),{code:'XHS_ACCESS_RESTRICTED'});
+ assert.deepEqual(f.commands,[['tap','知道了']]);
+ assert.ok(f.incidents[0].labels.includes('检测到你的账号操作频繁'));
+});
+
+test('a login or verification prompt is never acknowledged automatically',async()=>{
+ const prompt=screen(['安全验证','请完成滑块验证','知道了']);
+ const f=fakeAdb([prompt]);
+ const nodes=await new XhsNavigation(f.adb,{guard:()=>{}}).ui();
+ assert.equal(nodes,prompt);
+ assert.deepEqual(f.commands,[]);
 });
 
 test('pagination stops after two swipes leave the screen unchanged and names the overlay',async()=>{

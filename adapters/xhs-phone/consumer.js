@@ -47,7 +47,11 @@ function makeTransport({gateway,store,claim,context,cleanup=false,drainOnStop=fa
  const adb=new AndroidAdb(device.serial,{execute,signal:cleanup?undefined:context.signal});
  // Humanized touch/waits and incident evidence only for XHS phone work.
  adb.humanize=context.random||Math.random;
- adb.logIncident=event=>gateway.inputLog?.(device.id,event);
+ adb.logIncident=event=>{
+  gateway.inputLog?.(device.id,event);
+  // Dismissed notices and platform signals are events too, for the watcher.
+  if(['dialog_dismissed','platform_signal'].includes(event.kind))try{store.event(null,'device.incident',{device_id:device.id,...event});}catch{}
+ };
  // Discovery and forward listing are host reads, but still bound to this lease.
  adb.devices=async()=>{store.assertLease(claim.lease);return [{serial:device.serial,state:device.health==='disconnected'?'offline':'device'}];};
  adb.command=async(args,options)=>{
@@ -273,7 +277,14 @@ class PhoneConsumer {
     if(noGrowth>=2)throw failure('PHONE_PAGINATION_STALLED','device');
    }
    if(operation==='post.comments'&&context.discovery)await restoreDiscoveryProfile();
-  }catch(error){failureCaught=error;if(['ACCOUNT_REQUIRED','LOGIN_OR_VERIFICATION_REQUIRED','LOGIN_REQUIRED','VERIFICATION_REQUIRED','APP_VERSION_MISMATCH'].includes(error.code))error.scope='platform';throw error;}
+  }catch(error){failureCaught=error;if(['ACCOUNT_REQUIRED','LOGIN_OR_VERIFICATION_REQUIRED','LOGIN_REQUIRED','VERIFICATION_REQUIRED','APP_VERSION_MISMATCH','XHS_ACCESS_RESTRICTED'].includes(error.code))error.scope='platform';
+   // What was on screen when the platform objected: the watcher explains it later.
+   if(error.scope==='platform')try{
+    const nodes=await Promise.race([adb.ui(),new Promise((_,reject)=>setTimeout(()=>reject(new Error('UI_TIMEOUT')),8000))]);
+    const screen={ui_labels:nodes.map(n=>String(n.text||n['content-desc']||'').trim()).filter(Boolean).slice(0,30),ui_packages:[...new Set(nodes.map(n=>n.package).filter(Boolean))]};
+    error.diagnostics={...(error.diagnostics||{}),...screen};adb.logIncident({kind:'platform_signal',code:error.code,...screen});
+   }catch{}
+   throw error;}
   finally{
    try{
     await this.gateway.drain(claim.lease);

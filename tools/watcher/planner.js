@@ -69,8 +69,11 @@ class Planner {
   const day=localDay(now),key=String(day);
   if(now-day<PLAN_AT||this.state.days[key])return null;
   const follows=[],drafts=[],errors=[];
+  // Top up to FOLLOWS_PER_DAY waiting follows; never pile proposals up.
+  let waiting=0;
+  try{waiting=(await this.api('GET','/v1/activities?state=proposed,approved')).activities.filter(a=>a.kind==='follow').length;}catch(e){errors.push(e.code);}
   for(const c of this.candidates()){
-   if(follows.length>=FOLLOWS_PER_DAY)break;
+   if(waiting+follows.length>=FOLLOWS_PER_DAY)break;
    try{
     const a=await this.api('POST','/v1/activities',{kind:'follow',device_id:WEB,payload:{user_id:c.uid,nickname:c.nickname,followers:c.followers},note:c.project});
     if(a.state==='proposed'&&a.created>=day)follows.push(a);

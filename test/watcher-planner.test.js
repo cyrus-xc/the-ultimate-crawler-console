@@ -13,10 +13,11 @@ function fixture(t,{approver=null,draft='{"title":"上海一人食小馆","conte
  fs.writeFileSync(path.join(decide,'list_food.json'),JSON.stringify(rows));
  const set=path.join(root,'posts','inbox','2026-11-20-noodles');fs.mkdirSync(set,{recursive:true});
  fs.writeFileSync(path.join(set,'a.jpg'),'x');fs.writeFileSync(path.join(set,'note.txt'),'静安一家面馆');
- let now=day+10*HOUR,id=0;const posted=[],sent=[],decided=[];let messages=[];
+ let now=day+10*HOUR,id=0;const posted=[],sent=[],decided=[];let messages=[],waiting=[];
  const fetchImpl=async(url,opts={})=>{
   const ok=v=>({ok:true,status:200,json:async()=>v});
   if(url.includes('/v1/activities/')){const [,aid,action]=url.match(/activities\/(\d+)\/(\w+)/);decided.push([aid,action]);return ok({id:Number(aid),state:action==='approve'?'approved':'rejected'});}
+  if(url.includes('/v1/activities?state=')&&(!opts.method||opts.method==='GET'))return ok({activities:waiting});
   if(url.endsWith('/v1/activities')){const b=JSON.parse(opts.body);posted.push(b);id++;return ok({id,kind:b.kind,state:'proposed',created:now,auto_at:now+2*HOUR,payload:b.payload});}
   if(url.includes('/im/v1/messages?container_id_type'))return ok({code:0,data:{items:messages}});
   throw new Error('unexpected '+url);
@@ -25,7 +26,7 @@ function fixture(t,{approver=null,draft='{"title":"上海一人食小馆","conte
   ask:async()=>draft,feishu:async text=>{sent.push(text);return true;},feishuToken:async()=>'tok',journal:()=>{},
   env:()=>({FEISHU_CHAT_ID:'c',...(approver?{FEISHU_APPROVER_OPEN_ID:approver}:{})})};
  const planner=new Planner(w,{publishRoot:path.join(root,'posts')});
- return {planner,posted,sent,decided,setNow:v=>{now=v;},setMessages:m=>{messages=m;}};
+ return {planner,posted,sent,decided,setNow:v=>{now=v;},setMessages:m=>{messages=m;},setWaiting:w=>{waiting=w;}};
 }
 
 test('the daily plan proposes five 50k+ follows, Shanghai first, and one draft, then reports in English once',async t=>{
@@ -45,6 +46,13 @@ test('the daily plan proposes five 50k+ follows, Shanghai first, and one draft, 
  assert.match(f.sent[0],/- F1 k4 /);assert.match(f.sent[0],/reject F<id>/);assert.match(f.sent[0],/needs "approve P6"/);
  assert.equal(await f.planner.daily(day+11*HOUR),null,'once a day');
  assert.equal(f.planner.photoSets().length,0,'a drafted set is not drafted again');
+});
+
+test('waiting follows are topped up to five, never piled up',async t=>{
+ const f=fixture(t);
+ f.setWaiting([{kind:'follow'},{kind:'follow'},{kind:'follow'},{kind:'publish'}]);
+ await f.planner.daily(day+10*HOUR);
+ assert.equal(f.posted.filter(p=>p.kind==='follow').length,2);
 });
 
 test('a model answer that is not a draft creates no post',async t=>{
