@@ -30,7 +30,7 @@ test('gaps between items vary within the profile bounds and a device waits for i
   f.pacer.started(REDMI);f.pacer.finished(REDMI);
   assert.equal(f.pacer.ready(REDMI),false);
   const st=f.pacer.state(REDMI);gaps.push(st.until-f.now());f.at(st.until);
-  if(f.pacer.state(REDMI).state==='break')f.at(f.pacer.state(REDMI).until);
+  while(!f.pacer.ready(REDMI))f.at(f.pacer.state(REDMI).until);
  }
  const real=gaps.filter(g=>g<=30000);
  assert.ok(real.every(g=>g>=3000&&g<=30000));
