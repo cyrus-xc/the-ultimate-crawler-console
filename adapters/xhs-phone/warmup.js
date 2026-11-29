@@ -109,7 +109,11 @@ async function browseFeed(adb,{guard,dwell,random,motion=Math.random,likeOk=()=>
    await nav.shell('monkey','-p',XHS,'-c','android.intent.category.LAUNCHER','1');
    for(let attempt=0;attempt<6&&!feed(nodes);attempt++){await adb.wait(1000);nodes=await ui().catch(error=>{if(error.code==='APP_NOT_READY')return [];throw error;});}
   }
-  if(!feed(nodes))fail('WARMUP_HOME_UNCONFIRMED');
+  if(!feed(nodes)){
+   // Keep what was on screen, so the next miss can be fixed from evidence.
+   adb.logIncident?.({kind:'warmup_lost',labels:nodes.map(label).filter(Boolean).slice(0,30)});
+   fail('WARMUP_HOME_UNCONFIRMED');
+  }
   return nodes;
  };
  await nav.shell('monkey','-p',XHS,'-c','android.intent.category.LAUNCHER','1');
@@ -118,7 +122,9 @@ async function browseFeed(adb,{guard,dwell,random,motion=Math.random,likeOk=()=>
  let empty=0;
  for(;;){
   let nodes=await ui();
-  if(!feed(nodes))fail('WARMUP_HOME_UNCONFIRMED');
+  // A swipe can land on a tab switch, an animation or a sheet: go back to
+  // Home the way a person would before calling the session failed.
+  if(!feed(nodes))nodes=await returnToFeed(nodes);
   const cards=feedCards(nodes);
   if(!cards.length){
    if(++empty>3)fail('WARMUP_FEED_CARDS_UNAVAILABLE');

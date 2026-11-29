@@ -221,3 +221,20 @@ test('an account held for a person check is never warmed up, even by a manual st
  assert.equal(warmup.active.has(phone),false);
  assert.equal(warmup.change(phone,false).state,'stopped');
 });
+
+test('a screen the browser cannot place is retried a few minutes later, three times a day at most',async t=>{
+ let runs=0;
+ const {warmup,advance}=fixture(t,{browse:async()=>{runs++;throw Object.assign(Error('WARMUP_HOME_UNCONFIRMED'),{code:'WARMUP_HOME_UNCONFIRMED'});}});
+ warmup.change(phone,true);
+ for(let i=0;i<4;i++){
+  warmup.tick();await warmup.active.get(phone)?.done;
+  if(i<3){
+   assert.equal(warmup.latest(phone).state,'paused','retry '+i);
+   warmup.tick();assert.equal(warmup.active.has(phone),false,'not straight away');
+   advance(7*60000);
+  }
+ }
+ assert.equal(runs,4);
+ assert.equal(warmup.latest(phone).state,'failed');
+ assert.equal(warmup.latest(phone).error,'WARMUP_HOME_UNCONFIRMED');
+});

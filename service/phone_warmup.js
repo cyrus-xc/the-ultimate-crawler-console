@@ -10,12 +10,13 @@ const accountFaults=new Set(['ACCOUNT_REQUIRED','LOGIN_REQUIRED','VERIFICATION_R
 // by an operator resume, never by starting warm-up.
 const heldFaults=new Set(['XHS_ACCOUNT_RESTRICTED']);
 const readyStates=new Set(['queued','running','paused']);
+const transientUi=new Set(['WARMUP_HOME_UNCONFIRMED','WARMUP_FEED_CARDS_UNAVAILABLE','WARMUP_VIEWPORT_UNAVAILABLE','APP_NOT_READY']),UI_RETRIES=3;
 const warmupFault=code=>problem(code,409);
 
 class PhoneWarmup {
  constructor(store,gateway,{browse,random=Math.random,wait=sleep,now=store.now,activeNow=()=>performance.now(),onError=()=>{},pacer=null,likesPerDay=8,sessions=false}={}){
   Object.assign(this,{store,gateway,browse,random,wait,now,activeNow,onError,pacer,likesPerDay,sessions});
-  this.likes=new Map();
+  this.likes=new Map();this.uiMisses=new Map();
   this.active=new Map();this.handoff=new Map();this.closing=false;
   store.db.exec(`CREATE TABLE IF NOT EXISTS phone_warmup (
     device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
@@ -185,8 +186,13 @@ class PhoneWarmup {
    }catch(error){
     checkpoint(abortedAt);
     const code=(signal.aborted?signal.reason:error)?.code;
+    // A screen the browser could not place (an animation, a sheet) is retried
+    // a few minutes later, up to UI_RETRIES a day, instead of ending the day.
+    const missKey=id+':'+row.day,misses=this.uiMisses.get(missKey)||0;
+    const retry=transientUi.has(code)&&!signal.aborted&&misses<UI_RETRIES;
+    if(retry){this.uiMisses.set(missKey,misses+1);this.handoff.set(id,this.now()+Math.round((3+3*this.random())*MIN));}
     const state=code==='WARMUP_COMPLETED'?'completed':code==='WARMUP_EXPIRED'?'expired':
-     ['WARMUP_PREEMPTED','WARMUP_PHONE_UNAVAILABLE'].includes(code)?'paused':
+     retry||['WARMUP_PREEMPTED','WARMUP_PHONE_UNAVAILABLE'].includes(code)?'paused':
      code==='WARMUP_STOPPED'?'stopped':'failed';
     update.run(state,state==='failed'&&/^[A-Z_0-9]+$/.test(code||'')?code:state==='failed'?'WARMUP_FAILED':null,id,row.day);
     if(accountFaults.has(code)){
