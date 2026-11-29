@@ -96,8 +96,8 @@ class Pacer {
   this.store.db.prepare('UPDATE device_pacing SET count=count+1,burst_left=burst_left-1 WHERE device_id=?').run(id);
   // A usage session starts with the first item; an old one that ended while
   // the device was idle anyway is simply replaced.
-  const session=this.settings(id).session_min;
-  if(session&&(!row.session_end||now>=row.session_end))
+  const {session_min:session,session_off_min:off=[0,0]}=this.settings(id);
+  if(session&&(!row.session_end||now>=row.session_end+off[1]*MIN))
    this.store.db.prepare('UPDATE device_pacing SET session_end=? WHERE device_id=?').run(Math.round(now+this.between(session)*MIN),id);
   if(run){
    const left=row.run_op===op&&row.run_left!==null?row.run_left:Math.round(this.between(run.run));
