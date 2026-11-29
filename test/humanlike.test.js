@@ -116,6 +116,21 @@ test('a phone uses the App in 25-50 minute sessions, then puts it down for 5-20 
  assert.ok(rests.every(r=>r>=5*MIN&&r<=20*MIN),'rests (min): '+rests.map(r=>Math.round(r/MIN)));
 });
 
+test('after a break the first item waits 10-25 seconds more',t=>{
+ const f=pacing(t,afternoon);f.at(afternoon+60000);
+ for(let i=0;i<200;i++){
+  let st=f.pacer.state(REDMI);
+  if(st.state==='break'){
+   f.at(st.until);const next=f.pacer.state(REDMI);
+   assert.equal(next.state,'gap');assert.ok(next.until-f.now()>=10000&&next.until-f.now()<=25000,'resume wait '+(next.until-f.now()));
+   return;
+  }
+  while(st.state!=='ready'){f.at(st.until);st=f.pacer.state(REDMI);}
+  f.pacer.started(REDMI,'profile.posts');f.pacer.finished(REDMI,null,f.now(),'profile.posts');
+ }
+ assert.fail('no break seen');
+});
+
 test('a detection signal brakes the device, slows it afterwards, and a repeat stops it for the day',t=>{
  const f=pacing(t,afternoon);f.at(afternoon+60000);
  f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS,'XHS_ACCESS_RESTRICTED');

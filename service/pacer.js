@@ -117,12 +117,20 @@ class Pacer {
   const runEnded=run&&row.run_op===op&&row.run_left!==null&&row.run_left<=0;
   if(runEnded)update.break_until=Math.max(update.break_until,Math.round(now+this.between(run.break_s)*1000));
   // Any break, from a run or the general burst, starts the next run afresh.
-  if(update.break_until>now&&update.break_until!==row.break_until)this.store.db.prepare('UPDATE device_pacing SET run_left=NULL WHERE device_id=?').run(id);
+  if(update.break_until>now&&update.break_until!==row.break_until){
+   this.store.db.prepare('UPDATE device_pacing SET run_left=NULL WHERE device_id=?').run(id);
+   // Back from a break, a person looks around before opening the next thing.
+   update.next_at=Math.max(update.next_at,Math.round(update.break_until+this.between(settings.resume_s||[0,0])*1000));
+  }
   this.store.db.prepare('UPDATE device_pacing SET next_at=?,burst_left=?,break_until=? WHERE device_id=?').run(update.next_at,update.burst_left,update.break_until,id);
   // Session over: put the phone down for a while, then a new session.
   const fresh=this.store.db.prepare('SELECT session_end FROM device_pacing WHERE device_id=?').get(id);
   if(settings.session_off_min&&fresh?.session_end&&now>=fresh.session_end)
-   this.store.db.prepare('UPDATE device_pacing SET rest_until=?,session_end=NULL,run_left=NULL WHERE device_id=?').run(Math.round(now+this.between(settings.session_off_min)*MIN),id);
+  {
+   const rest=Math.round(now+this.between(settings.session_off_min)*MIN);
+   this.store.db.prepare('UPDATE device_pacing SET rest_until=?,session_end=NULL,run_left=NULL,next_at=? WHERE device_id=?')
+    .run(rest,Math.round(rest+this.between(settings.resume_s||[0,0])*1000),id);
+  }
   if(code&&this.brakeCodes.has(code))this.brake(id,code,row,now);
  }
  brake(id,code,row,now){

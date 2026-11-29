@@ -1,7 +1,8 @@
 {
   "human_v1": {
     "android": {
-      "gap_s": {"median": 8, "sigma": 0.6, "min": 3, "max": 30},
+      "gap_s": {"median": 8, "sigma": 0.6, "min": 5, "max": 30},
+      "resume_s": [10, 25],
       "burst": [20, 35],
       "break_s": [90, 240],
       "runs": {
