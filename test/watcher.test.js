@@ -125,6 +125,14 @@ test('a failure outside the whitelist is never fixed and alerts a person',async 
  assert.equal(repairs.length,0);assert.match(messages()[0],/<at user_id="all">.*PHONE_NEEDS_REPAIR:CAPTURE_TIMEOUT/s);
 });
 
+test('keyword (item) failures do not count toward three in a row',async t=>{
+ const f=setup(t);const {w,repairs,messages}=fixWatcher(f);
+ for(let i=0;i<2;i++){f.store.submit(input({idempotency_key:'item'+i+key,targets:[{post_id:'i'+i}]}));const c=f.store.claim();f.at(f.now()+5000);f.store.fail(c,{code:'QUICK_FILTER_RESET_UNAVAILABLE',scope:'item'});}
+ assert.equal(failPhone(f,'APP_MAIN_PROCESS_MISMATCH'),'unavailable');
+ f.at(f.now()+10*60000);await w.cycle();
+ assert.equal(repairs.length,1,'the phone fault is fixed');assert.deepEqual(messages(),[]);
+});
+
 test('three failures in a row alert instead of fixing',async t=>{
  const f=setup(t);const {w,repairs,messages}=fixWatcher(f);
  for(let i=0;i<3;i++){f.store.db.prepare("UPDATE devices SET health='ready' WHERE id='android:p'").run();failPhone(f,'APP_NOT_READY');}

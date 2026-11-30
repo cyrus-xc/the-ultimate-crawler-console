@@ -155,7 +155,9 @@ class Watcher {
  }
  // Decide for one unavailable phone: rest, fix now, or alert a person.
  fixPlan(d,now){
-  const rows=this.db.prepare('SELECT rowid seq,state,error,finished FROM attempts WHERE device_id=? AND finished IS NOT NULL ORDER BY rowid DESC LIMIT 3').all(d.id);
+  // A failure of one keyword/profile (scope "item") says nothing about the
+  // phone, so it neither counts toward three in a row nor hides a phone fault.
+  const rows=this.db.prepare("SELECT rowid seq,state,error,finished FROM attempts WHERE device_id=? AND finished IS NOT NULL AND NOT (state='failed' AND coalesce(json_extract(error,'$.scope'),'')='item') ORDER BY rowid DESC LIMIT 3").all(d.id);
   const last=rows[0];if(!last||last.state!=='failed')return {alert:'PHONE_NEEDS_REPAIR'};
   let code=null;try{code=JSON.parse(last.error).code;}catch{}
   if(!SELF_FIX.has(code))return {alert:'PHONE_NEEDS_REPAIR:'+(code||'UNKNOWN')};
