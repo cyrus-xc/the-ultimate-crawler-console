@@ -1,0 +1,98 @@
+'use strict';
+// Follow / DM / post / inbox scheduling across the web account and phones.
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const {Store}=require('../service/store');
+const {Pacer,loadProfile,localDay}=require('../service/pacer');
+const {DeviceModes}=require('../service/device_modes');
+const {WebActivity}=require('../service/web_activity');
+
+const MIN=60000,HOUR=60*MIN,DAY=24*HOUR;
+const web='web:xhs:default',phone='android:c7dee0b3';
+const uid=n=>String(n).padStart(24,'a').slice(-24).replace(/[^a-f0-9]/g,'b');
+function fixture(t,{replies=[]}={}){
+ // 20:30 local: inside both accounts' active hours.
+ let now=localDay(Date.UTC(2026,10,20,6))+20.5*HOUR;
+ const store=new Store(':memory:',{now:()=>now});
+ store.register({id:web,kind:'web',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
+ store.register({id:phone,kind:'android',serial:'c7dee0b3',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
+ store.modes=new DeviceModes(store);
+ const profile=loadProfile('human_v1');delete profile.android.usage;delete profile.android.speed;delete profile.web.speed;
+ const pacer=new Pacer(store,profile,{now:()=>now,random:()=>.5});
+ const calls=[];
+ const adapter=id=>({activity:async(route,body)=>{calls.push([id,route,body]);now+=5000;
+  if(route==='/inbox')return {threads:replies.map(r=>({nickname:r.nickname,unread:true,last_text:r.text}))};
+  if(route==='/thread'){const r=replies.find(x=>x.nickname===body.nickname);return {messages:[{dir:'out',text:'hi'},{dir:'in',text:r.text}]};}
+  return route==='/browse'?{scrolls:1,opened:0}:{state:'ok'};}});
+ const activity=new WebActivity(store,new Map([[web,adapter(web)],[phone,adapter(phone)]]),{pacer,random:()=>.5});
+ t.after(async()=>{await activity.close();store.close();});
+ return {store,pacer,activity,calls,advance:ms=>{now+=ms;},now:()=>now,set:v=>{now=v;}};
+}
+const settle=async a=>{await Promise.allSettled([...a.running.values()].map(r=>r.task));};
+
+test('daily follow targets are averages that change from day to day',t=>{
+ const f=fixture(t),webDays=[],phoneDays=[];
+ for(let d=0;d<200;d++){const day=localDay(f.now())+d*DAY;webDays.push(f.activity.target(web,'follow',day));phoneDays.push(f.activity.target(phone,'follow',day));}
+ const avg=a=>a.reduce((x,y)=>x+y,0)/a.length;
+ assert.ok(webDays.every(n=>n>=2&&n<=8)&&phoneDays.every(n=>n>=0&&n<=5));
+ assert.ok(Math.abs(avg(webDays)-5)<.6,'web average '+avg(webDays));
+ assert.ok(Math.abs(avg(phoneDays)-3)<.7,'phone average '+avg(phoneDays));
+ assert.ok(new Set(webDays).size>=4&&new Set(phoneDays).size>=4,'not the same number every day');
+});
+
+test('a phone follows inside its usage time, never two in a row without a 20-120 min gap',async t=>{
+ const f=fixture(t);
+ for(let i=0;i<3;i++){const a=f.activity.propose('follow',phone,{user_id:uid(i),nickname:'k'+i});f.activity.decide(a.id,true);}
+ f.activity.tick();await settle(f.activity);
+ const follows=()=>f.calls.filter(c=>c[1]==='/follow');
+ if(f.activity.target(phone,'follow',localDay(f.now()))===0)return;
+ assert.equal(follows().length,1);
+ assert.equal(follows()[0][2].read_notes,3,'the phone reads notes before following');
+ f.advance(10*MIN);f.activity.idleAt.clear();f.activity.tick();await settle(f.activity);
+ assert.equal(follows().length,1,'not again within 20 minutes');
+});
+
+test('the opening DM waits 1-3 days after the follow and goes out once per creator',async t=>{
+ const f=fixture(t);
+ const fo=f.activity.propose('follow',web,{user_id:uid(7),nickname:'kol'});f.activity.decide(fo.id,true);
+ f.store.db.prepare("UPDATE activities SET state='done',done_at=? WHERE id=?").run(f.now(),fo.id);
+ const dm=f.activity.propose('dm',web,{user_id:uid(7),nickname:'kol',message:'你好呀'});
+ assert.equal(f.activity.get(dm.id).auto_at,null,'a DM is never approved by silence');
+ assert.equal(f.activity.propose('dm',web,{user_id:uid(7),nickname:'kol',message:'again'}).id,dm.id,'one opening message per creator');
+ f.activity.decide(dm.id,true);
+ assert.notEqual(f.activity.due(web,f.now())?.kind,'dm','not on the day of the follow');
+ f.set(f.now()+3*DAY);
+ const job=f.activity.due(web,f.now());
+ if(f.activity.target(web,'dm',localDay(f.now()))>0)assert.equal(job.kind,'dm');
+});
+
+test('a reply in the inbox is saved with the thread and announced; a person\'s answer is sent as written',async t=>{
+ const f=fixture(t,{replies:[{nickname:'kol',text:'可以呀，怎么联系你'}]});
+ const dm=f.activity.propose('dm',phone,{user_id:uid(9),nickname:'kol',message:'你好'});f.activity.decide(dm.id,true);
+ f.store.db.prepare("UPDATE activities SET state='done',done_at=? WHERE id=?").run(f.now(),dm.id);
+ f.store.db.prepare("INSERT INTO dm_threads(device_id,user_id,nickname,messages,checked_at) VALUES (?,?,?,?,0)").run(phone,uid(9),'kol','[{"dir":"out","text":"你好"}]');
+ assert.equal(f.activity.due(phone,f.now(),{phone:true}).kind,'inbox');
+ f.activity.run(f.store.devices().find(d=>d.id===phone),{kind:'inbox'},5*MIN);await settle(f.activity);
+ const [thread]=f.activity.threads();
+ assert.equal(thread.messages.at(-1).text,'可以呀，怎么联系你');
+ assert.ok(thread.last_in_at);
+ assert.ok(f.store.db.prepare("SELECT 1 FROM events WHERE type='dm.replied'").get());
+ const r=f.activity.reply(phone,uid(9),'太好了！','feishu:ou_x');
+ assert.equal(r.state,'approved');assert.equal(r.payload.message,'太好了！');
+ assert.equal(f.activity.due(phone,f.now(),{phone:true}).activity.id,r.id,'a person\'s reply goes out first');
+});
+
+test('posts go out at most every 3-7 days and only after approval; publish is an alias of post',async t=>{
+ const f=fixture(t);
+ const p=f.activity.propose('publish',web,{title:'t',content:'c',images:['/x/a.jpg']});
+ assert.equal(p.kind,'post');
+ assert.notEqual(f.activity.due(web,f.now())?.kind,'post','not without approval');
+ f.activity.decide(p.id,true);
+ assert.equal(f.activity.due(web,f.now()).kind,'post');
+ f.store.db.prepare("UPDATE activities SET state='done',done_at=? WHERE id=?").run(f.now(),p.id);
+ const q=f.activity.propose('post',web,{title:'t2',content:'c',images:['/x/b.jpg']});f.activity.decide(q.id,true);
+ f.set(f.now()+2*DAY);
+ assert.notEqual(f.activity.due(web,f.now())?.kind,'post','not within 3 days');
+ f.set(f.now()+6*DAY);
+ assert.equal(f.activity.due(web,f.now())?.kind,'post');
+});
