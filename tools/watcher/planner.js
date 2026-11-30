@@ -139,12 +139,15 @@ class Planner {
    errors.length?`Problems: ${[...new Set(errors)].join(', ')}`:'',
    'Browsing runs in the crawl breaks. Commands also work on hpc: node tools/fleetctl.js approve P<id>'].filter(Boolean).join('\n');
   this.w.journal('activity plan',text);
-  await this.w.feishu(text);
+  // With the Feishu bridge running, people see cards with buttons instead.
+  if(!this.bridge())await this.w.feishu(text);
   return {follows:follows.length,drafts:drafts.length,dms:dms.length};
  }
  // Feishu replies from the approver only. Without the read scope or approver
  // id this does nothing; fleetctl approve/reject always works.
+ bridge(){return (this.w.env?this.w.env():{}).FEISHU_BRIDGE==='1';}
  async approvals(){
+  if(this.bridge())return 0;   // decisions arrive through the bridge
   const env=this.w.env?this.w.env():{};
   if(!env.FEISHU_APPROVER_OPEN_ID)return 0;
   const token=await this.w.feishuToken?.();if(!token)return 0;

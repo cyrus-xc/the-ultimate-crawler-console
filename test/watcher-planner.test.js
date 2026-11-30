@@ -92,3 +92,11 @@ test('Feishu approvals come only from the approver and only after the first look
  assert.deepEqual(f.decided,[['7','reject']]);
  assert.equal(await f.planner.approvals(),0,'a message is handled once');
 });
+
+test('with the Feishu bridge on, the plan is journaled only and chat replies are not polled',async t=>{
+ const f=fixture(t,{approver:'ou_a'});
+ const env=f.planner.w.env;f.planner.w.env=()=>({...env(),FEISHU_BRIDGE:'1'});
+ await f.planner.daily(day+10*HOUR);
+ assert.equal(f.sent.length,0);
+ assert.equal(await f.planner.approvals(),0);
+});
