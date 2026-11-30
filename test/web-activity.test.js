@@ -8,14 +8,14 @@ const {WebActivity}=require('../service/web_activity');
 
 const MIN=60000,HOUR=60*MIN;
 const web='web:xhs:default',uid='5a8abefce8ac2b469601edea';
-function fixture(t,{fail=null}={}){
+function fixture(t,{fail=null,detail=null,scope='platform'}={}){
  let now=Date.parse('2026-11-20T06:00:00Z');
  const store=new Store(':memory:',{now:()=>now});
  store.register({id:web,kind:'web',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
  store.modes=new DeviceModes(store);
  const pacer=new Pacer(store,loadProfile('human_v1'),{now:()=>now,random:()=>.5});
  const calls=[];
- const adapter={activity:async(route,body)=>{calls.push([route,body]);if(fail)throw Object.assign(Error(fail),{code:fail,scope:'platform'});
+ const adapter={activity:async(route,body)=>{calls.push([route,body]);if(fail)throw Object.assign(Error(fail),{code:fail,scope,...(detail?{detail}:{})});
   now+=5000;return route==='/follow'?{state:'followed'}:{scrolls:3,opened:1};}};
  const activity=new WebActivity(store,new Map([[web,adapter]]),{pacer,random:()=>.5});
  t.after(async()=>{await activity.close();store.close();});
@@ -113,4 +113,11 @@ test('after the daily cap the web account browses now and then, not continuously
  assert.equal(f.calls.length,1,'not again within 30 minutes');
  f.advance(60*MIN);f.activity.tick();await settle(f.activity);
  assert.equal(f.calls.length,2);
+});
+
+test('a failed follow keeps the raw cause next to its code',async t=>{
+ const f=fixture(t,{fail:'ACTIVITY_FAILED',detail:'navigation failed: net::ERR_ABORTED',scope:'item'});
+ const a=f.activity.propose('follow',web,{user_id:uid});f.activity.decide(a.id,true);
+ f.breakNow();f.activity.tick();await settle(f.activity);
+ assert.deepEqual(JSON.parse(f.activity.get(a.id).result),{code:'ACTIVITY_FAILED',detail:'navigation failed: net::ERR_ABORTED'});
 });

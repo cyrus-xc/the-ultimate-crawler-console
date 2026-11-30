@@ -67,7 +67,9 @@ class XhsWebAdapter{
   for await(const chunk of response){text+=chunk;if(text.length>65536)throw error('XHS_SESSION_PROTOCOL');}
   let result;try{result=JSON.parse(text);}catch{throw error('XHS_SESSION_PROTOCOL');}
   if(!result.success){const code=/^[A-Z][A-Z0-9_]+$/.test(result.error||'')?result.error:'ACTIVITY_FAILED';
-   throw error(code,/LOGIN|CAPTCHA|VERIFICATION|ACCOUNT|RESTRICTED|RATE_LIMITED/.test(code)?'platform':'item');}
+   const e=error(code,/LOGIN|CAPTCHA|VERIFICATION|ACCOUNT|RESTRICTED|RATE_LIMITED/.test(code)?'platform':'item');
+   if(typeof result.detail==='string')e.detail=result.detail.slice(0,300);
+   throw e;}
   guard();return result.data;
  }
  async desktop({guard=()=>{},signal}={}){guard();const session=await this.ensure();guard();const response=await this.request(session,'/desktop',{},signal);for await(const _ of response){}guard();return {opened:true};}

@@ -208,7 +208,13 @@ func serveSession() int {
 			dec.DisallowUnknownFields()
 			data, err := run(runCtx, dec)
 			if err != nil {
-				_ = enc.Encode(map[string]any{"success": false, "error": xiaohongshu.ActivityError(err)})
+				// Keep the raw cause next to the stable code: "ACTIVITY_FAILED" alone
+				// cannot be diagnosed later.
+				detail := err.Error()
+				if len(detail) > 300 {
+					detail = detail[:300]
+				}
+				_ = enc.Encode(map[string]any{"success": false, "error": xiaohongshu.ActivityError(err), "detail": detail})
 				return
 			}
 			_ = enc.Encode(map[string]any{"success": true, "data": data})
