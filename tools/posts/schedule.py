@@ -98,7 +98,19 @@ class Schedule:
         nxt = draw_next(p, last_at, self._taken(account), self.rng, self.now())
         lo, hi = p.get('posting', {}).get('draft_lead_hours', [6, 18])
         lead = timedelta(minutes=self.rng.randint(lo * 60, hi * 60))
-        s.update(next_at=nxt.isoformat(), draft_at=(nxt - lead).isoformat(), drafted_id=None)
+        s.update(next_at=nxt.isoformat(), draft_at=(nxt - lead).isoformat(), drafted_id=None, activity_id=None)
+        self._save()
+        return s
+
+    def release(self, account, reason='rejected'):
+        """The current draft will not be posted: draft a fresh one now, in the same slot if it is still ahead."""
+        s = self.state.setdefault(account, {})
+        s.setdefault('released', []).append({'draft_id': s.get('drafted_id'), 'reason': reason,
+                                             'at': self.now().isoformat()})
+        s['released'] = s['released'][-20:]
+        if not s.get('next_at') or datetime.fromisoformat(s['next_at']) <= self.now():
+            return self.redraw(account)
+        s.update(drafted_id=None, activity_id=None, draft_at=self.now().isoformat())
         self._save()
         return s
 
@@ -107,8 +119,8 @@ class Schedule:
         self.state.setdefault(account, {})['last_post_at'] = at.isoformat()
         return self.redraw(account, at)
 
-    def mark_drafted(self, account, draft_id):
-        self.state.setdefault(account, {})['drafted_id'] = draft_id
+    def mark_drafted(self, account, draft_id, activity_id=None):
+        self.state.setdefault(account, {}).update(drafted_id=draft_id, activity_id=activity_id)
         self._save()
 
     def due(self):

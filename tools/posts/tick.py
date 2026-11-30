@@ -1,0 +1,95 @@
+"""One scheduler pass (run hourly by deploy/systemd/crawler-posts-tick.timer).
+
+1. reconcile with the service: a done post redraws the next one 3-7 days later;
+   a rejected or expired draft frees the account so this pass drafts a fresh one
+   (same slot if it is still ahead, a new slot if it has passed)
+2. retry proposals that failed to reach the service (same draft, no new text)
+3. draft + propose for every account whose draft time has come
+"""
+import random
+from datetime import datetime
+
+from .client import ServiceError
+from .common import TZ, posts_root, read_json, slug, write_json
+from .comfy_lease import ComfyLease
+from .validate import History
+
+CLOSED = ('rejected', 'expired')
+
+
+def reconcile(schedule, activities):
+    """Apply service-side outcomes to the schedule. Returns [(account, what)]."""
+    changes = []
+    acts = sorted((a for a in activities if a.get('device_id') in schedule.personas), key=lambda a: a.get('id') or 0)
+    for a in acts:
+        acc, state = a['device_id'], a.get('state')
+        s = schedule.state.get(acc, {})
+        if state == 'done' and a.get('done_at'):
+            at = datetime.fromtimestamp(a['done_at'] / 1000, TZ)
+            last = s.get('last_post_at')
+            if not last or datetime.fromisoformat(last) < at:
+                schedule.record_post(acc, at)
+                changes.append((acc, 'posted'))
+        elif state in CLOSED:
+            mine = s.get('drafted_id') and (a.get('payload') or {}).get('draft_id') == s.get('drafted_id')
+            if mine or (s.get('activity_id') and s.get('activity_id') == a.get('id')):
+                schedule.release(acc, reason=state)
+                changes.append((acc, state))
+    return changes
+
+
+def retry_proposals(schedule, client, root):
+    out = []
+    for acc, s in schedule.state.items():
+        if not s.get('drafted_id') or s.get('activity_id') or acc not in schedule.personas:
+            continue
+        path = root / 'drafts' / slug(acc) / s['drafted_id'] / 'meta.json'
+        meta = read_json(path, None)
+        if not meta:
+            continue
+        try:
+            act = client.propose_post(acc, meta['payload'], meta.get('note'))
+            meta['proposal'] = {'ok': True, 'activity': act}
+            schedule.mark_drafted(acc, s['drafted_id'], act.get('id'))
+            out.append((acc, 'proposed'))
+        except ServiceError as e:
+            meta['proposal'] = {'ok': False, 'code': e.code, 'status': e.status}
+            out.append((acc, 'retry failed: ' + e.code))
+        write_json(path, meta)
+    return out
+
+
+def run(schedule, client=None, root=None, rng=None, lease=None, draft_fn=None, log=print):
+    from .draft import choose_image_kind, make_draft  # Pillow; keep reconcile importable without it
+    draft_fn = draft_fn or make_draft
+    root = root or posts_root()
+    rng = rng or random.Random()
+    if client:
+        try:
+            for acc, what in reconcile(schedule, client.post_activities()):
+                log(f'{acc}: {what}')
+        except ServiceError as e:
+            log(f'reconcile skipped: {e.code}')
+        for acc, what in retry_proposals(schedule, client, root):
+            log(f'{acc}: {what}')
+    results = []
+    for acc in schedule.due():
+        persona = schedule.personas[acc]
+        kind = choose_image_kind(persona, History(acc, root).load(30), rng)
+        use_comfy = False
+        lease_ctx = lease or ComfyLease()
+        if kind == 'scenery':
+            use_comfy = lease_ctx.__enter__()
+        try:
+            meta = draft_fn(persona, schedule.next_at(acc), root=root, rng=rng, image_kind=kind,
+                            use_comfy=use_comfy, client=client)
+        finally:
+            if kind == 'scenery':
+                lease_ctx.__exit__(None, None, None)
+        if meta.get('id'):
+            act = (meta.get('proposal') or {}).get('activity') or {}
+            schedule.mark_drafted(acc, meta['id'], act.get('id'))
+        results.append(meta)
+        log(f"{acc}: draft {meta.get('id') or 'skipped: ' + str(meta.get('skipped'))}"
+            f" proposal={'ok' if (meta.get('proposal') or {}).get('ok') else (meta.get('proposal') or {}).get('code')}")
+    return results

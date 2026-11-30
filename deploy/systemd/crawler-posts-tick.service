@@ -1,0 +1,19 @@
+[Unit]
+Description=Crawler post drafts: one scheduler pass (sync done/rejected posts, draft + propose what is due)
+After=ultimate-crawler.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Development/the-ultimate-crawler-console
+# System python3 on purpose: it has Pillow; the repo .venv does not.
+ExecStart=/usr/bin/python3 -B -m tools.posts tick
+Environment=PYTHONUNBUFFERED=1
+# ComfyUI is started only when GPU free memory >= this (DeepSeek shares the GPU), then stopped again.
+# Set POSTS_COMFY_AUTOSTART=0 to never start it (Pillow stylize only).
+Environment=POSTS_COMFY_MIN_FREE_MIB=14000
+EnvironmentFile=-%h/.config/crawler-posts.env
+TimeoutStartSec=40min
+Nice=10
+UMask=0077
+MemoryMax=3G
