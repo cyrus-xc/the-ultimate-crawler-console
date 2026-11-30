@@ -210,6 +210,9 @@ function validate(route,body){
  }
  if(route==='/thread')nick();
  if(route==='/publish'){
+  // Publishing is public and cannot be taken back: every call, dry run
+  // included, must say so explicitly.
+  if(body.confirm_publish!==true)fail('PUBLISH_CONFIRMATION_REQUIRED');
   if(typeof body.title!=='string'||!body.title.trim()||[...body.title].length>20)fail('INVALID_TITLE');
   if(typeof body.content!=='string'||!body.content.trim()||[...body.content].length>900)fail('INVALID_CONTENT');
   const tags=body.tags??[];
@@ -250,6 +253,15 @@ class XhsSocial {
  async tap(node,min=500,max=1400){this.guard();await this.adb.tap(node);await this.pause(min,max);}
  async key(...codes){this.guard();await this.adb.shell('input','keyevent',...codes.map(String));}
  async back(){await this.key(4);await this.pause(500,1300);}
+ // Text keys go only into the expected EditText while it holds focus. Keys
+ // that move focus or click (DPAD, TAB, ENTER) are never sent: a focused
+ // button would take them (a DPAD walk once reached 发笔记 and published).
+ async keysInto(find,codes,code='TEXT_FOCUS_LOST'){
+  if(codes.some(k=>[19,20,21,22,23,61,66].includes(Number(k))))fail('UNSAFE_KEY');
+  const nodes=await this.ui(),input=find(nodes);
+  if(!input||!/EditText$/.test(input.class||'')||input.focused!=='true')fail(code);
+  await this.key(...codes);
+ }
  async launch(){this.guard();await this.adb.shell('monkey','-p',XHS,'-c','android.intent.category.LAUNCHER','1');await this.pause(700,1600);}
  async waitFor(predicate,code,{tries=5,min=500,max=1300}={}){
   let nodes;
@@ -293,7 +305,7 @@ class XhsSocial {
   // where a later key press clicks them (this published two test notes).
   if(toEnd){if(input.focused!=='true')fail('TEXT_CURSOR_UNCONFIRMED');}
   else await this.tap(input,300,800);
-  await this.key(279);await this.pause(400,1000);
+  await this.keysInto(find,[279]);await this.pause(400,1000);
   return this.ui();
  }
 
@@ -418,7 +430,7 @@ class XhsSocial {
   const typed=chatInput(nodes);
   if(!typed||normalizeText(typed.text)!==wanted){
    // Leave nothing half-typed behind.
-   if(typed)await this.key(123,...Array(Math.min(600,[...String(typed.text||'')].length+5)).fill(67));
+   if(typed)await this.keysInto(chatInput,[123,...Array(Math.min(600,[...String(typed.text||'')].length+5)).fill(67)]);
    fail('DM_TEXT_MISMATCH');
   }
   await this.pause(1200,4000);
@@ -426,7 +438,7 @@ class XhsSocial {
   if(!send)fail('DM_SEND_CONTROL_UNAVAILABLE');
   if(dry_run){
    // Smoke runs stop here: clear the text and leave without sending.
-   await this.key(123,...Array(Math.min(600,[...String(chatInput(nodes)?.text||'')].length+5)).fill(67));
+   await this.keysInto(chatInput,[123,...Array(Math.min(600,[...String(chatInput(nodes)?.text||'')].length+5)).fill(67)]);
    nodes=await this.ui();
    if(normalizeText(chatInput(nodes)?.text)===wanted)fail('DM_DRY_RUN_CLEAR_FAILED');
    this.trace.push('dry_run_ready');await this.back();await this.back();
@@ -562,8 +574,7 @@ class XhsSocial {
    if(exact.length)await this.tap(exact[0],600,1400);
    else{
     // A space only into the focused text field, never onto a focused button.
-    if(editorFields(nodes).content?.focused!=='true')fail('PUBLISH_FOCUS_LOST');
-    await this.key(62);
+    await this.keysInto(n=>editorFields(n).content,[62],'PUBLISH_FOCUS_LOST');
    }
   }
   nodes=await this.ui();

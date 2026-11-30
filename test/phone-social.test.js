@@ -29,8 +29,15 @@ class FakePhone{
  constructor(screen,{screens,taps,state={}}){
   Object.assign(this,{current:screen,screens,taps,state,stack:[],log:[],clipboard:null,focus:null,serial:'fake'});
  }
- render(){const s=this.screens[this.current];if(!s)throw Error('no screen '+this.current);return typeof s==='function'?s(this):clone(load(s));}
- go(name){this.stack.push(this.current);this.current=name;}
+ render(){
+  const s=this.screens[this.current];if(!s)throw Error('no screen '+this.current);
+  const nodes=typeof s==='function'?s(this):clone(load(s));
+  // A tapped single text field holds focus, as on the phone.
+  const edits=nodes.filter(n=>/EditText$/.test(n.class||''));
+  if(this.focus&&edits.length===1&&!this.state.blur)edits[0].focused='true';
+  return nodes;
+ }
+ go(name){this.stack.push(this.current);this.current=name;this.focus=null;}
  async ui(){this.log.push(['ui',this.current]);return this.render();}
  async tap(n){
   this.log.push(['tap',this.current,lbl(n)||n.bounds]);
@@ -46,7 +53,7 @@ class FakePhone{
   return this.respond?.(a)??'';
  }
  key(k){
-  if(k==='4'){if(this.stack.length)this.current=this.stack.pop();}
+  if(k==='4'){if(this.stack.length){this.current=this.stack.pop();this.focus=null;}}
   else if(k==='279')this.onPaste?.(this.clipboard);
   else if(k==='66')this.onEnter?.();
   else if(k==='62')this.onSpace?.();
@@ -270,10 +277,11 @@ test('request validation refuses contact details, links and bad payloads before 
  assert.throws(()=>validate('/follow',{nickname:NICK,read_notes:9}),{code:'INVALID_READ_NOTES'});
  assert.throws(()=>validate('/thread',{user_id:'643ebe90000000000f0052d2'}),{code:'NICKNAME_REQUIRED'});
  assert.throws(()=>validate('/browse',{}),{code:'ACTIVITY_UNSUPPORTED'});
- assert.throws(()=>validate('/publish',{title:'这个标题一共有二十一个字这个标题一共有二十',content:'x',images:['/tmp/a.jpg']}),{code:'INVALID_TITLE'});
- assert.throws(()=>validate('/publish',{title:'t',content:'x',tags:['有 空格'],images:['/tmp/a.jpg']}),{code:'INVALID_TAGS'});
- assert.throws(()=>validate('/publish',{title:'t',content:'x',images:['relative.jpg']}),{code:'INVALID_IMAGES'});
- assert.throws(()=>validate('/publish',{title:'t',content:'x',images:['/nonexistent/a.jpg']}),{code:'IMAGE_MISSING'});
+ assert.throws(()=>validate('/publish',{title:'t',content:'x',images:['/tmp/a.jpg'],dry_run:true}),{code:'PUBLISH_CONFIRMATION_REQUIRED'});
+ assert.throws(()=>validate('/publish',{confirm_publish:true,title:'这个标题一共有二十一个字这个标题一共有二十',content:'x',images:['/tmp/a.jpg']}),{code:'INVALID_TITLE'});
+ assert.throws(()=>validate('/publish',{confirm_publish:true,title:'t',content:'x',tags:['有 空格'],images:['/tmp/a.jpg']}),{code:'INVALID_TAGS'});
+ assert.throws(()=>validate('/publish',{confirm_publish:true,title:'t',content:'x',images:['relative.jpg']}),{code:'INVALID_IMAGES'});
+ assert.throws(()=>validate('/publish',{confirm_publish:true,title:'t',content:'x',images:['/nonexistent/a.jpg']}),{code:'IMAGE_MISSING'});
 });
 
 // ---- inbox / thread ---------------------------------------------------------------
@@ -328,7 +336,7 @@ function editorScreen(f){
  return clone(load(base)).map(n=>{
   if(!/EditText$/.test(n.class))return n;
   const field=box(n)[1]<(base==='editor'?877:765)?'title':'content';
-  const value=f.state[field],focused=f.focus&&(box(f.focus)[3]<=877?'title':'content')===field?'true':'false';
+  const value=f.state[field],focused=f.state.blur?'false':f.focus&&(box(f.focus)[3]<=877?'title':'content')===field?'true':'false';
   return {...n,focused,text:value||(field==='title'?'添加标题':'添加正文')};
  });
 }
@@ -368,7 +376,7 @@ function publishWorld({published=true,order}={}){
  };
  return phone;
 }
-const POST={title:'周末的甜品小记',content:'测试正文第一行',tags:['甜品','上海美食']};
+const POST={title:'周末的甜品小记',content:'测试正文第一行',tags:['甜品','上海美食'],confirm_publish:true};
 test('publish dry run fills the real editor, stops before 发笔记 and discards everything',async t=>{
  const phone=publishWorld();
  const {s}=social(phone);
@@ -392,6 +400,15 @@ test('publish never sends DPAD keys and refuses a space when focus left the text
  const editor=lost.screens.editor;lost.screens.editor=f=>editor(f).map(n=>f.state.content.endsWith('#甜品')&&/EditText$/.test(n.class)?{...n,focused:'false'}:n);
  await assert.rejects(social(lost).s.run('/publish',{...POST,images:images(t),dry_run:true}),{code:/PUBLISH_FOCUS_LOST|TEXT_CURSOR_UNCONFIRMED/});
  assert.equal(lost.state.publishTaps,undefined);
+});
+
+test('text keys need the expected EditText focused; DPAD/ENTER are refused outright',async()=>{
+ const phone=profileWorld();phone.state.blur=true;
+ phone.screens.dm=f=>dmScreen(f).map(n=>/EditText$/.test(n.class)?{...n,focused:'false'}:n);
+ await assert.rejects(social(phone).s.run('/dm',{nickname:NICK,message:MESSAGE}),{code:'TEXT_FOCUS_LOST'});
+ assert.equal(phone.log.filter(e=>e[0]==='input'&&e[1]==='keyevent'&&e.includes('279')&&e!==undefined).length,1,'only the search field paste');
+ const {s}=social(profileWorld());
+ for(const k of [20,23,66,61])await assert.rejects(s.keysInto(()=>null,[k]),{code:'UNSAFE_KEY'});
 });
 
 test('publish taps 发笔记 once and confirms the note on the 我 tab; images stay',async t=>{
