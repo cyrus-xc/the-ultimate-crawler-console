@@ -673,6 +673,8 @@ async function runPhoneActivity({store,gateway,deviceId,transportFactory,searchI
   return data;
  }catch(error){throw normalize(error);}
  finally{
+  // A caller lease stays the caller's, but no phone command may outlive this call.
+  if(!heartbeat)try{await gateway.drain?.(lease);}catch{}
   if(heartbeat){
    clearInterval(heartbeat);
    try{await gateway.retire(lease);store.releaseExternal(lease);gateway.forgetReleased(lease);}

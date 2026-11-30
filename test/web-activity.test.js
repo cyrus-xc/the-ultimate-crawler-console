@@ -121,3 +121,29 @@ test('a failed follow keeps the raw cause next to its code',async t=>{
  f.breakNow();f.activity.tick();await settle(f.activity);
  assert.deepEqual(f.activity.get(a.id).result,{code:'ACTIVITY_FAILED',detail:'navigation failed: net::ERR_ABORTED'});
 });
+
+test('a phone follow runs under the activity lease instead of finding its own device busy',async t=>{
+ const {runPhoneActivity}=require('../adapters/xhs-phone/social');
+ let now=Date.parse('2026-11-20T06:00:00Z');
+ const store=new Store(':memory:',{now:()=>now,leaseMs:30000});
+ const phone='android:fake';
+ store.register({id:phone,kind:'android',serial:'fake',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
+ store.modes=new DeviceModes(store);
+ const pacer=new Pacer(store,loadProfile('human_v1'),{now:()=>now,random:()=>.5});
+ const drained=[];let seen=null;
+ const gateway={drain:async lease=>{drained.push(lease.token);},retire:async()=>{},forgetReleased:()=>{}};
+ const adapter={activity:(route,body,options)=>runPhoneActivity({store,gateway,deviceId:phone,
+  transportFactory:({claim})=>{seen={owner:store.devices()[0].owner,lease:claim.lease};return {};},
+  socialFactory:()=>({run:async(r,b)=>({state:'followed',notes_read:b.read_notes})})},route,body,options)};
+ const activity=new WebActivity(store,new Map([[phone,adapter]]),{pacer,random:()=>.5,plan:{devices:{}}});
+ t.after(async()=>{await activity.close();store.close();});
+ const a=activity.decide(activity.propose('follow',phone,{user_id:uid,nickname:'x'}).id,true);
+ activity.run(store.devices()[0],{kind:'follow',activity:a},15*MIN);
+ await settle(activity);
+ const done=activity.get(a.id);
+ assert.equal(done.state,'done',JSON.stringify(done.result));
+ assert.deepEqual(done.result,{state:'followed',notes_read:3});
+ assert.equal(seen.owner,'local:web-activity','the phone used the activity lease');
+ assert.equal(drained.length,1,'phone commands drained before the lease is released');
+ assert.equal(store.devices()[0].owner,null,'lease released');
+});

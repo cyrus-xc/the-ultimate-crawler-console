@@ -209,6 +209,7 @@ class WebActivity {
   let lease;
   try{lease=this.store.externalLease(device.id,OWNER);}catch{return;}
   const controller=new AbortController(),started=this.now(),adapter=this.adapters.get(device.id);
+  // Adapters work under this lease; a phone adapter would otherwise find its device busy.
   // Keep the lease alive through a multi-minute browse; a lost lease stops it.
   const heartbeat=setInterval(()=>{try{this.store.heartbeat(lease);}catch{controller.abort();}},Math.max(10,Math.floor(this.store.leaseMs/3)));
   heartbeat.unref();
@@ -216,17 +217,17 @@ class WebActivity {
    try{
     if(job.kind==='browse'){
      const seconds=Math.max(30,Math.min(240,Math.floor((Math.min(windowMs,job.leftMs)-20000)/1000)));
-     const data=await adapter.activity('/browse',{seconds,opens:1+Math.floor(this.random()*3)},{signal:controller.signal});
+     const data=await adapter.activity('/browse',{seconds,opens:1+Math.floor(this.random()*3)},{signal:controller.signal,lease});
      this.store.db.prepare(`INSERT INTO web_browse(device_id,day,ms) VALUES (?,?,?) ON CONFLICT(device_id,day) DO UPDATE SET ms=ms+excluded.ms`)
       .run(device.id,localDay(started),this.now()-started);
      this.store.event(null,'activity.browsed',{device_id:device.id,...data,ms:this.now()-started});
     }else if(job.kind==='inbox'){
-     const {threads=[]}=await adapter.activity('/inbox',{},{signal:controller.signal})||{};
+     const {threads=[]}=await adapter.activity('/inbox',{},{signal:controller.signal,lease})||{};
      const known=new Map(this.store.db.prepare('SELECT user_id,nickname FROM dm_threads WHERE device_id=?').all(device.id).map(t=>[t.nickname,t.user_id]));
      for(const t of threads){
       const uid=t.user_id||known.get(t.nickname);
       if(!uid||!t.unread)continue;
-      const {messages}=await adapter.activity('/thread',{user_id:uid,nickname:t.nickname},{signal:controller.signal});
+      const {messages}=await adapter.activity('/thread',{user_id:uid,nickname:t.nickname},{signal:controller.signal,lease});
       this.saveThread(device.id,{user_id:uid,nickname:t.nickname,messages});
      }
      this.store.db.prepare('UPDATE dm_threads SET checked_at=? WHERE device_id=?').run(this.now(),device.id);
@@ -238,7 +239,7 @@ class WebActivity {
       {title:p.title,content:p.content,tags:p.tags||[],images:p.images,visibility:p.visibility||'',
        // Only an approved post reaches here; the phone refuses to publish without this.
        ...(device.kind==='android'?{confirm_publish:true}:{})};
-     const data=await adapter.activity(a.kind==='post'?'/publish':'/'+a.kind,body,{signal:controller.signal});
+     const data=await adapter.activity(a.kind==='post'?'/publish':'/'+a.kind,body,{signal:controller.signal,lease});
      if(a.kind==='dm'){
       const t=this.store.db.prepare('SELECT messages FROM dm_threads WHERE device_id=? AND user_id=?').get(device.id,p.user_id);
       const messages=[...JSON.parse(t?.messages||'[]'),{dir:'out',text:p.message,at:this.now()}];
