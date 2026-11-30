@@ -109,8 +109,9 @@ class Planner {
   try{waiting=(await this.api('GET','/v1/activities?state=proposed,approved&kind=follow&limit=200')).activities;}catch(e){errors.push(e.code);}
   const need=new Map(ACCOUNTS.map(id=>[id,Math.max(0,BUFFER[id]-waiting.filter(a=>a.device_id===id).length)]));
   const pool=this.candidates();
-  // Interleave the accounts in a different order every day.
-  const slots=ACCOUNTS.flatMap(id=>Array.from({length:need.get(id)},(_,k)=>[id,hash(id+':'+day+':'+k)])).sort((a,b)=>a[1]-b[1]).map(x=>x[0]);
+  // Round-robin over the accounts, starting with a different one every day.
+  const order=[...ACCOUNTS].sort((x,y)=>hash(x+day)-hash(y+day)),slots=[];
+  for(let k=0;k<Math.max(...need.values());k++)for(const id of order)if(need.get(id)>k)slots.push(id);
   for(const id of slots){
    while(pool.length){
     const c=pool.shift();
