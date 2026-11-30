@@ -119,5 +119,5 @@ test('a failed follow keeps the raw cause next to its code',async t=>{
  const f=fixture(t,{fail:'ACTIVITY_FAILED',detail:'navigation failed: net::ERR_ABORTED',scope:'item'});
  const a=f.activity.propose('follow',web,{user_id:uid});f.activity.decide(a.id,true);
  f.breakNow();f.activity.tick();await settle(f.activity);
- assert.deepEqual(JSON.parse(f.activity.get(a.id).result),{code:'ACTIVITY_FAILED',detail:'navigation failed: net::ERR_ABORTED'});
+ assert.deepEqual(f.activity.get(a.id).result,{code:'ACTIVITY_FAILED',detail:'navigation failed: net::ERR_ABORTED'});
 });
