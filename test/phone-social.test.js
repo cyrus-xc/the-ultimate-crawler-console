@@ -1,0 +1,479 @@
+'use strict';
+// Phone human-activity flows (/follow, /dm, /inbox, /thread, /publish) driven
+// through uiautomator dumps captured on the GM1910 (XHS 9.56.0, 2026-11-30)
+// in test/fixtures/xhs-phone-social. Screens marked "synthetic" were derived
+// from a real dump because the test account has no such state (no DM thread,
+// no published note); their layout is the real one, their content is not.
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
+const {nodesFromXml}=require('../android/android_adb');
+const {XhsSocial,runPhoneActivity,validate,normalize,parsers:p,OWNER}=require('../adapters/xhs-phone/social');
+const {Store}=require('../service/store');
+
+const XHS='com.xingin.xhs',NICK='一条司康',NOW=Date.parse('2026-11-30T15:45:00Z');
+const FIX=path.join(__dirname,'fixtures','xhs-phone-social');
+const cache={};
+const load=name=>(cache[name]??=nodesFromXml(fs.readFileSync(path.join(FIX,name+'.xml'),'utf8')));
+const clone=nodes=>nodes.map(n=>({...n,center:n.center&&[...n.center]}));
+const lbl=n=>String(n.text||n['content-desc']||'').trim();
+const box=n=>n.bounds.match(/\d+/g).map(Number);
+function node(text,r,extra={}){
+ return {index:'0',text,'resource-id':'','class':'android.widget.TextView',package:XHS,'content-desc':'',clickable:'false',enabled:'true',selected:'false',
+  bounds:`[${r[0]},${r[1]}][${r[2]},${r[3]}]`,center:[(r[0]+r[2])>>1,(r[1]+r[3])>>1],width:r[2]-r[0],height:r[3]-r[1],...extra};
+}
+function move(n,dy){const r=box(n);return {...n,bounds:`[${r[0]},${r[1]+dy}][${r[2]},${r[3]+dy}]`,center:[n.center[0],n.center[1]+dy]};}
+
+// A phone that renders fixture screens and follows taps/keys like XHS did.
+class FakePhone{
+ constructor(screen,{screens,taps,state={}}){
+  Object.assign(this,{current:screen,screens,taps,state,stack:[],log:[],clipboard:null,focus:null,serial:'fake'});
+ }
+ render(){const s=this.screens[this.current];if(!s)throw Error('no screen '+this.current);return typeof s==='function'?s(this):clone(load(s));}
+ go(name){this.stack.push(this.current);this.current=name;}
+ async ui(){this.log.push(['ui',this.current]);return this.render();}
+ async tap(n){
+  this.log.push(['tap',this.current,lbl(n)||n.bounds]);
+  if(/EditText$/.test(n.class||'')){this.focus=n;return;}
+  const rule=this.taps.find(r=>r.from===this.current&&r.when(n,this));
+  if(!rule){this.log.push(['unhandled',this.current,lbl(n)||n.bounds]);return;}
+  rule.do?.(this,n);if(rule.to)this.go(rule.to);
+ }
+ async shell(...a){
+  this.log.push(a);
+  if(a[0]==='input'&&a[1]==='keyevent')for(const k of a.slice(2))this.key(String(k));
+  if(a[0]==='input'&&a[1]==='swipe')this.onSwipe?.(+a[3],+a[5]);
+  return this.respond?.(a)??'';
+ }
+ key(k){
+  if(k==='4'){if(this.stack.length)this.current=this.stack.pop();}
+  else if(k==='279')this.onPaste?.(this.clipboard);
+  else if(k==='66')this.onEnter?.();
+  else if(k==='62')this.onSpace?.();
+ }
+ async command(args){this.log.push(['command',...args]);return '';}
+ async wait(){}
+ count(kind,value){return this.log.filter(e=>e[0]===kind&&(value===undefined||e.includes(value))).length;}
+}
+function social(phone,overrides={}){
+ const slept=[];
+ const s=new XhsSocial(phone,{random:()=>.3,sleep:async ms=>{slept.push(ms);},now:()=>NOW,
+  writeClipboard:async(_,text)=>{phone.clipboard=text;phone.log.push(['clipboard',text]);},...overrides});
+ return {s,slept};
+}
+
+// ---- search -> profile world ------------------------------------------------
+function profileScreen(f){
+ // Real dump: grid scrolled back part-way, header still under the title bar.
+ if(f.state.partial)return clone(load('profile_partial'));
+ let nodes=load('profile');
+ if(f.state.followed)nodes=nodes.map(n=>n.text==='关注'&&n.bounds==='[285,1352][391,1427]'?{...n,text:'已关注'}:n);
+ // Scrolled grid: the header leaves the screen; the lower cards move up.
+ if(f.state.grid)nodes=[...nodes.filter(n=>box(n)[1]===0&&box(n)[3]>=3000),...nodes.filter(n=>box(n)[1]>=1500).map(n=>{
+  const moved=move(n,-1250),r=box(moved);
+  // Cards cut by the screen edge become whole once scrolled into view.
+  return r[3]===1810?{...moved,bounds:`[${r[0]},${r[1]}][${r[2]},${r[1]+1246}]`,center:[moved.center[0],r[1]+623],height:1246}:moved;})];
+ return clone(nodes);
+}
+function searchInput(f){
+ return clone(load('search_input')).map(n=>/EditText$/.test(n.class)&&f.state.query?{...n,text:f.state.query}:n);
+}
+function profileWorld(extra={}){
+ const phone=new FakePhone('home',{state:{opened:[]},screens:{home:'home_feed',search_input:searchInput,search_all:'search_all',search_users:'search_users',
+  profile:profileScreen,note:'note',dm:dmScreen,...extra.screens},taps:[
+  {from:'home',when:n=>lbl(n)==='搜索',to:'search_input'},
+  {from:'search_all',when:n=>n.bounds==='[285,332][495,497]',to:'search_users'},
+  {from:'search_all',when:n=>lbl(n)===NICK&&n.bounds==='[311,748][551,840]',to:'profile'},
+  {from:'search_users',when:n=>lbl(n)===NICK&&n.bounds==='[270,546][1095,623]',to:'profile'},
+  {from:'profile',when:n=>/^笔记,/.test(lbl(n)),do:(f,n)=>f.state.opened.push(lbl(n)),to:'note'},
+  {from:'profile',when:n=>n.bounds==='[45,1329][630,1449]',do:f=>{f.state.followTaps=(f.state.followTaps||0)+1;f.state.followed=!f.state.refuse;if(f.state.refuse)f.current='refused';}},
+  {from:'profile',when:n=>lbl(n)==='发私信',to:'dm'},
+  {from:'dm',when:n=>lbl(n)==='发送'&&n.bounds==='[1223,1809][1365,1929]',do:f=>{if(f.state.sendFails){f.state.toast='发送失败';return;}f.state.sent=[...(f.state.sent||[]),f.state.dm];f.state.dm='';}},
+  ...(extra.taps||[])]});
+ phone.onPaste=text=>{
+  if(phone.current==='search_input')phone.state.query=text;
+  if(phone.current==='dm')phone.state.dm=phone.state.typo?text+'!':text;
+ };
+ phone.onEnter=()=>{if(phone.current==='search_input')phone.go(phone.state.results||'search_all');};
+ phone.onSwipe=(y0,y1)=>{
+  if(phone.current!=='profile')return;
+  if(y1<y0){phone.state.grid=true;phone.state.partial=false;}
+  else if(phone.state.grid){phone.state.grid=false;phone.state.partial=true;}
+  else phone.state.partial=false;
+ };
+ return phone;
+}
+// The real empty chat and typed chat; sent bubbles are synthetic (right side).
+function dmScreen(f){
+ let nodes=f.state.dm?clone(load('dm_typed')).map(n=>/EditText$/.test(n.class)?{...n,text:f.state.dm}:n):clone(load('dm_empty'));
+ (f.state.sent||[]).forEach((text,i)=>nodes.push(node(text,[560,520+i*170,1250,640+i*170])));
+ if(f.state.toast)nodes.push(node(f.state.toast,[420,1400,1020,1500]));
+ return nodes;
+}
+
+test('fixture parsers read the real GM1910 screens',()=>{
+ assert.equal(p.isHome(load('home_feed')),true);
+ assert.equal(p.isHome(load('me')),false,'the 我 tab has its own 搜索 icon');
+ assert.deepEqual(p.userRows(load('search_all'),NICK).map(r=>r.row.bounds),['[19,681][1421,981]']);
+ assert.deepEqual(p.userRows(load('search_users'),NICK).map(r=>r.row.bounds),['[0,497][1440,844]']);
+ assert.deepEqual(p.userRows(load('search_users'),'一条'),[],'only an exact nickname matches');
+ const profile=load('profile');
+ assert.equal(p.isProfile(profile),true);
+ assert.equal(p.followState(profile).state,'not_followed');
+ assert.equal(p.followState(profile).node.bounds,'[45,1329][630,1449]','not the "194关注" count');
+ assert.equal(p.profileControls(profile).message.bounds,'[660,1329][1245,1449]');
+ assert.deepEqual(p.noteCards(profile).map(c=>c.title),['上海的巴黎时区…晚8人永远有谈资……','上海新店…务实主义的漂亮饭乌托邦🍽️']);
+ assert.equal(p.isNote(load('note')),true);assert.equal(p.isNote(profile),false);
+ assert.equal(p.sendButton(load('dm_empty')),null,'the viewed-note share card is never the send button');
+ assert.equal(p.sendButton(load('dm_typed')).bounds,'[1223,1809][1365,1929]');
+ assert.deepEqual(p.chatMessages(load('dm_empty'),NOW),[]);
+ assert.deepEqual(p.inboxThreads(load('inbox'),NOW).map(({_row,...t})=>t),[{nickname:'点点',last_text:'',unread:0,at_text:'11-20',at:Date.parse('2026-11-19T16:00:00Z')}]);
+ assert.deepEqual(p.pickerTiles(load('album')).slice(0,2).map(t=>[t.circle.bounds,t.order]),[['[284,470][472,658]',null],['[767,470][955,658]',null]]);
+ assert.deepEqual(p.pickerTiles(load('album_selected')).slice(0,3).map(t=>t.order),[1,2,null]);
+ assert.equal(p.isEditor(load('editor')),true);
+ assert.equal(p.isPicker(load('album')),true);
+});
+
+test('XHS relative times resolve in phone-local (Shanghai) time',()=>{
+ const at=t=>new Date(p.parseXhsTime(t,NOW)).toISOString();
+ assert.equal(at('14:03'),'2026-11-30T06:03:00.000Z');
+ assert.equal(at('昨天 09:10'),'2026-11-29T01:10:00.000Z');
+ assert.equal(at('11-20'),'2026-11-19T16:00:00.000Z');
+ assert.equal(at('2025-11-18'),'2025-11-17T16:00:00.000Z');
+ assert.equal(at('3分钟前'),'2026-11-30T15:42:00.000Z');
+ assert.equal(at('12-25'),'2025-12-24T16:00:00.000Z','a future month-day is last year');
+ assert.equal(p.parseXhsTime('Sponsored',NOW),null);
+});
+
+test('follow searches, reads notes 15-60 s each, then follows from the profile',async()=>{
+ const phone=profileWorld();
+ const {s,slept}=social(phone);
+ const result=await s.run('/follow',{nickname:NICK,read_notes:3});
+ assert.deepEqual(result,{state:'followed',notes_read:3});
+ assert.equal(phone.state.followTaps,1);
+ assert.equal(new Set(phone.state.opened).size,3,'three different notes');
+ assert.equal(phone.count('clipboard',NICK),1,'nickname typed through the clipboard');
+ assert.ok(!phone.log.some(e=>e.some(v=>/xhsdiscover:\/\/(?:user|item)/.test(String(v)))),'no profile/note deep link');
+ assert.equal(phone.log.filter(e=>e[0]==='tap'&&e[1]==='profile'&&/^笔记,/.test(e[2])).length,3);
+ assert.equal(phone.current,'profile');
+ const swipes=phone.log.filter(e=>e[0]==='input'&&e[1]==='swipe');
+ assert.ok(swipes.length>=6,'notes are scrolled and image-swiped');
+ assert.ok(slept.every(ms=>ms>0&&ms<=60000));
+});
+
+test('note reading time stays inside 15-60 s for any random draw',async()=>{
+ for(const value of [0,.5,.99]){
+  const phone=profileWorld();const marks=[];
+  const {s}=social(phone,{random:()=>value,sleep:async ms=>{marks.push([phone.current,ms]);}});
+  await s.run('/follow',{nickname:NICK,read_notes:1});
+  const onNote=marks.filter(([screen])=>screen==='note').reduce((a,[,ms])=>a+ms,0);
+  assert.ok(onNote>=15000&&onNote<=60000+2200,`read ${onNote} ms at random=${value}`);
+ }
+});
+
+test('half-way up the profile is not the top: the title bar 关注 is never tapped',async()=>{
+ const partial=load('profile_partial');
+ assert.equal(p.isProfile(partial),false);
+ assert.equal(p.onProfile(partial,NICK),true);
+ assert.throws(()=>p.followState(partial),{code:'FOLLOW_CONTROL_AMBIGUOUS'});
+ const phone=profileWorld();
+ assert.equal((await social(phone).s.run('/follow',{nickname:NICK,read_notes:3})).state,'followed');
+ assert.ok(phone.log.some(e=>e[0]==='ui'&&e[1]==='profile')&&phone.state.partial===false);
+ assert.equal(phone.log.filter(e=>e[0]==='unhandled').length,0);
+});
+
+test('an already followed user is not tapped again',async()=>{
+ const phone=profileWorld();phone.state.followed=true;
+ const {s}=social(phone);
+ assert.deepEqual(await s.run('/follow',{nickname:NICK}),{state:'already',notes_read:0});
+ assert.equal(phone.state.followTaps,undefined);
+ assert.equal(phone.count('tap','profile'),0);
+});
+
+test('the user card on the 全部 tab is used when the draw says so',async()=>{
+ const phone=profileWorld();
+ const {s}=social(phone,{random:()=>.9});
+ await s.run('/follow',{nickname:NICK,read_notes:0});
+ assert.ok(phone.log.some(e=>e[0]==='tap'&&e[1]==='search_all'&&e[2]===NICK));
+ assert.equal(phone.log.some(e=>e[0]==='tap'&&e[1]==='search_all'&&e[2]==='[285,332][495,497]'),false);
+});
+
+test('a missing or ambiguous user is an item failure before any follow',async()=>{
+ const phone=profileWorld();
+ const {s}=social(phone);
+ await assert.rejects(s.run('/follow',{nickname:'不存在的人'}),{code:'USER_NOT_FOUND',scope:'item'});
+ const twin=profileWorld({screens:{search_users:()=>{const nodes=clone(load('search_users'));const row=nodes.filter(n=>box(n)[1]>=497&&box(n)[3]<=844);return [...nodes,...row.map(n=>move(n,400))];}}});
+ await assert.rejects(social(twin).s.run('/follow',{nickname:NICK}),{code:'USER_AMBIGUOUS',scope:'item'});
+ assert.equal(twin.state.followTaps,undefined);
+});
+
+test('a restriction toast after the follow tap brakes the account (platform scope)',async()=>{
+ const phone=profileWorld({screens:{refused:f=>[...profileScreen(f),node('操作太频繁，请稍后再试',[400,1500,1040,1600])]}});
+ phone.state.refuse=true;
+ await assert.rejects(social(phone).s.run('/follow',{nickname:NICK,read_notes:0}),{code:'XHS_ACCESS_RESTRICTED',scope:'platform'});
+});
+
+test('note body text that mentions restrictions does not brake the account',async()=>{
+ const phone=profileWorld({screens:{note:()=>[...clone(load('note')),node('账号异常怎么办？功能被限制了',[56,2519,1384,2700])]}});
+ assert.equal((await social(phone).s.run('/follow',{nickname:NICK,read_notes:1})).state,'followed');
+});
+
+// ---- DM -------------------------------------------------------------------------
+const MESSAGE='你好呀～很喜欢你的探店笔记，我们最近在做一些餐厅的免费品鉴，想问问你有没有兴趣来试试？';
+test('dm opens the chat from the profile, pastes, taps the input-row send and sees its bubble',async()=>{
+ const phone=profileWorld();
+ const {s}=social(phone);
+ assert.deepEqual(await s.run('/dm',{nickname:NICK,message:MESSAGE}),{state:'sent'});
+ assert.deepEqual(phone.state.sent,[MESSAGE]);
+ assert.equal(phone.count('clipboard',MESSAGE),1);
+ assert.equal(phone.log.filter(e=>e[0]==='tap'&&e[2]==='发送').length,1,'exactly one send');
+});
+
+test('dm dry run types and verifies the text, then clears it without sending',async()=>{
+ const phone=profileWorld();
+ phone.onPaste=text=>{if(phone.current==='search_input')phone.state.query=text;if(phone.current==='dm')phone.state.dm=text;};
+ const keys=phone.key.bind(phone);let deleted=0;
+ phone.key=k=>{if(k==='67'&&phone.current==='dm'&&phone.state.dm){deleted++;if(deleted>=[...phone.state.dm].length)phone.state.dm='';}keys(k);};
+ assert.deepEqual(await social(phone).s.run('/dm',{nickname:NICK,message:MESSAGE,dry_run:true}),{state:'ready'});
+ assert.equal(phone.state.sent,undefined);
+ assert.equal(phone.state.dm,'');
+ assert.equal(phone.log.filter(e=>e[0]==='tap'&&e[2]==='发送').length,0);
+});
+
+test('dm is not sent twice when the bubble is already there',async()=>{
+ const phone=profileWorld();phone.state.sent=[MESSAGE];
+ assert.deepEqual(await social(phone).s.run('/dm',{nickname:NICK,message:MESSAGE}),{state:'already'});
+ assert.equal(phone.count('clipboard'),1,'only the nickname search was typed');
+});
+
+test('dm text that did not paste exactly is cleared, never sent',async()=>{
+ const phone=profileWorld();phone.state.typo=true;
+ await assert.rejects(social(phone).s.run('/dm',{nickname:NICK,message:MESSAGE}),{code:'DM_TEXT_MISMATCH',scope:'item'});
+ assert.equal(phone.log.filter(e=>e[0]==='tap'&&e[2]==='发送').length,0);
+ assert.ok(phone.log.some(e=>e[0]==='input'&&e[1]==='keyevent'&&e.filter(k=>k==='67').length>=MESSAGE.length));
+});
+
+test('dm send failure is reported with its detail',async()=>{
+ const phone=profileWorld();phone.state.sendFails=true;
+ await assert.rejects(social(phone).s.run('/dm',{nickname:NICK,message:MESSAGE}),e=>e.code==='DM_SEND_REFUSED'&&e.scope==='item'&&e.detail==='发送失败');
+});
+
+test('dm and publish never run on a phone without clipboard text input',async()=>{
+ await assert.rejects(social(profileWorld(),{searchInput:'deeplink'}).s.run('/dm',{nickname:NICK,message:MESSAGE}),{code:'PHONE_TEXT_INPUT_UNSUPPORTED'});
+});
+
+test('request validation refuses contact details, links and bad payloads before touching the phone',()=>{
+ for(const message of ['加我微信聊','vx: abc','发我手机号','https://x.com','QQ 12345'])
+  assert.throws(()=>validate('/dm',{nickname:NICK,message}),{code:'DM_CONTACT_FORBIDDEN'});
+ assert.throws(()=>validate('/follow',{}),{code:'NICKNAME_REQUIRED'});
+ assert.throws(()=>validate('/follow',{nickname:NICK,user_id:'nope'}),{code:'INVALID_USER_ID'});
+ assert.throws(()=>validate('/follow',{nickname:NICK,read_notes:9}),{code:'INVALID_READ_NOTES'});
+ assert.throws(()=>validate('/thread',{user_id:'643ebe90000000000f0052d2'}),{code:'NICKNAME_REQUIRED'});
+ assert.throws(()=>validate('/browse',{}),{code:'ACTIVITY_UNSUPPORTED'});
+ assert.throws(()=>validate('/publish',{title:'这个标题一共有二十一个字这个标题一共有二十',content:'x',images:['/tmp/a.jpg']}),{code:'INVALID_TITLE'});
+ assert.throws(()=>validate('/publish',{title:'t',content:'x',tags:['有 空格'],images:['/tmp/a.jpg']}),{code:'INVALID_TAGS'});
+ assert.throws(()=>validate('/publish',{title:'t',content:'x',images:['relative.jpg']}),{code:'INVALID_IMAGES'});
+ assert.throws(()=>validate('/publish',{title:'t',content:'x',images:['/nonexistent/a.jpg']}),{code:'IMAGE_MISSING'});
+});
+
+// ---- inbox / thread ---------------------------------------------------------------
+// Synthetic inbox: the real list with one extra conversation row (real row
+// geometry), recommendations pushed down below it.
+function inboxWithThread(){
+ const nodes=clone(load('inbox')).map(n=>box(n)[1]>=1023&&box(n)[1]<2891?move(n,270):n);
+ nodes.push(node('',[0,1023,1440,1293],{class:'android.widget.RelativeLayout',clickable:'true'}),
+  node(NICK,[240,1023,700,1147]),node('好呀，可以的，具体怎么安排呢',[240,1160,1100,1240]),
+  node('15:20',[1263,1023,1380,1147]),node('2',[1300,1170,1360,1230]));
+ return nodes;
+}
+// Synthetic thread: the real chat screen with a time separator, our bubble
+// (right) and their reply (left).
+function threadScreen(){
+ const nodes=clone(load('dm_empty'));
+ nodes.push(node('15:18',[620,480,820,540]),node(MESSAGE,[480,560,1250,760]),node('好呀，可以的，具体怎么安排呢',[180,800,960,900]));
+ return nodes;
+}
+function inboxWorld(inbox='inbox'){
+ return new FakePhone('home',{screens:{home:'home_feed',inbox:typeof inbox==='string'?inbox:inbox,thread:threadScreen},taps:[
+  {from:'home',when:n=>n['content-desc']==='消息',to:'inbox'},
+  {from:'inbox',when:n=>n.bounds==='[0,1023][1440,1293]',to:'thread'}]});
+}
+test('inbox reads conversation rows only (not recommendations) and taps nothing in them',async()=>{
+ const phone=inboxWorld(inboxWithThread);
+ const {threads}=await social(phone).s.run('/inbox',{max_scrolls:0});
+ assert.deepEqual(threads,[
+  {nickname:'点点',last_text:'',unread:0,at_text:'11-20',at:Date.parse('2026-11-19T16:00:00Z')},
+  {nickname:NICK,last_text:'好呀，可以的，具体怎么安排呢',unread:2,at_text:'15:20',at:Date.parse('2026-11-30T07:20:00Z')}]);
+ assert.deepEqual(phone.log.filter(e=>e[0]==='tap').map(e=>e[1]),['home']);
+});
+test('inbox on the real (single-row) screen',async()=>{
+ const {threads}=await social(inboxWorld()).s.run('/inbox',{});
+ assert.deepEqual(threads.map(t=>t.nickname),['点点']);
+});
+test('thread opens the conversation from the inbox and returns both directions',async()=>{
+ const phone=inboxWorld(inboxWithThread);
+ const {messages}=await social(phone).s.run('/thread',{nickname:NICK});
+ const at=Date.parse('2026-11-30T07:18:00Z');
+ assert.deepEqual(messages,[{dir:'out',text:MESSAGE,at},{dir:'in',text:'好呀，可以的，具体怎么安排呢',at}]);
+ assert.equal(phone.count('clipboard'),0,'read-only: nothing typed');
+});
+
+// ---- publish ------------------------------------------------------------------------
+function images(t,count=2){
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'phone-social-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ return Array.from({length:count},(_,i)=>{const f=path.join(dir,`p${i}.jpg`);fs.writeFileSync(f,Buffer.alloc(2048,i));return f;});
+}
+function editorScreen(f){
+ const base=f.state.suggest?'editor_topic_suggest':'editor';
+ return clone(load(base)).map(n=>{
+  if(!/EditText$/.test(n.class))return n;
+  const field=box(n)[1]<(base==='editor'?877:765)?'title':'content';
+  const value=f.state[field],focused=f.focus&&(box(f.focus)[3]<=877?'title':'content')===field?'true':'false';
+  return {...n,focused,text:value||(field==='title'?'添加标题':'添加正文')};
+ });
+}
+function publishWorld({published=true,order}={}){
+ const touched=new Map();
+ const phone=new FakePhone('home',{state:{title:'',content:''},screens:{home:'home_feed',sheet:'publish_sheet',album:'album',album_one:()=>{
+   const nodes=clone(load('album'));nodes.push(node('1',[363,489,453,579],{selected:'true'}));return nodes;},
+  album_selected:'album_selected',edit:'image_edit',editor:editorScreen,confirm:'publish_exit_confirm',
+  me:()=>published?[...clone(load('me')),node('',[18,1687,711,2933],{class:'android.widget.FrameLayout',clickable:'true','content-desc':'笔记,周末的甜品小记,来自小红薯6AFF255D,0赞，',text:''})]:clone(load('me'))},
+ taps:[
+  {from:'home',when:n=>n['content-desc']==='发布',to:'sheet'},
+  {from:'sheet',when:n=>lbl(n)==='从相册选择',to:'album'},
+  {from:'album',when:n=>n.bounds==='[284,470][472,658]',do:f=>{f.current='album_one';}},
+  {from:'album_one',when:n=>n.bounds==='[767,470][955,658]',do:f=>{f.current='album_selected';}},
+  {from:'album_selected',when:n=>lbl(n)==='下一步(2)',to:'edit'},
+  {from:'album_selected',when:n=>n['content-desc']==='关闭',to:'confirm'},
+  {from:'confirm',when:n=>lbl(n)==='退出',do:f=>{f.stack=[];f.current='home';}},
+  {from:'edit',when:n=>lbl(n)==='下一步',to:'editor'},
+  {from:'editor',when:n=>lbl(n)==='上海美食'||n.bounds==='[0,1228][1440,1364]',do:f=>{f.state.content+=' ';f.state.suggest=false;}},
+  {from:'editor',when:n=>lbl(n)==='发笔记',do:f=>{f.state.publishTaps=(f.state.publishTaps||0)+1;f.stack=[];f.current='home';}},
+  {from:'home',when:n=>n['content-desc']==='我',to:'me'},
+ ]});
+ phone.onPaste=text=>{
+  if(phone.current!=='editor'||!phone.focus)return;
+  const field=box(phone.focus)[3]<=877?'title':'content';
+  phone.state[field]+=text;
+  if(field==='content'&&/#上海美食$/.test(phone.state.content))phone.state.suggest=true;
+ };
+ phone.onSpace=()=>{if(phone.current==='editor')phone.state.content+=' ';};
+ phone.respond=a=>{
+  if(a[0]==='touch')touched.set(a[4],+a[3].slice(1));
+  if(a[0]==='content'){
+   const rows=[['/storage/emulated/0/DCIM/Camera/IMG_20261103_211158.jpg',order??1793711520],...[...touched].map(([f,at])=>[f.replace('/sdcard/','/storage/emulated/0/'),at])];
+   return rows.map(([f,at],i)=>`Row: ${i} _data=${f}, date_modified=${at}`).join('\n');
+  }
+  return '';
+ };
+ return phone;
+}
+const POST={title:'周末的甜品小记',content:'测试正文第一行',tags:['甜品','上海美食']};
+test('publish dry run fills the real editor, stops before 发笔记 and discards everything',async t=>{
+ const phone=publishWorld();
+ const {s}=social(phone);
+ assert.deepEqual(await s.run('/publish',{...POST,images:images(t),dry_run:true}),{state:'ready'});
+ assert.equal(phone.state.title,'周末的甜品小记');
+ assert.equal(phone.state.content,'测试正文第一行\n#甜品 #上海美食 ','first tag on a new line, exact topic picked');
+ assert.equal(phone.state.publishTaps,undefined,'发笔记 never tapped');
+ assert.equal(phone.current,'home','editor left through the exit confirmation');
+ const pushed=phone.log.filter(e=>e[0]==='command'&&e[1]==='push').map(e=>e[3]);
+ assert.equal(pushed.length,2);
+ assert.ok(pushed.every(f=>/^\/sdcard\/DCIM\/Camera\/IMG_\d{8}_\d{6}_\d\.jpg$/.test(f)));
+ assert.deepEqual(phone.log.filter(e=>e[0]==='rm').map(e=>e[2]),pushed,'dry-run images removed');
+ assert.ok(!phone.log.some(e=>e[0]==='tap'&&/存草稿|发日常/.test(e[2])));
+});
+
+test('publish never sends DPAD keys and refuses a space when focus left the text field',async t=>{
+ const phone=publishWorld();
+ await social(phone).s.run('/publish',{...POST,images:images(t),dry_run:true});
+ assert.ok(!phone.log.some(e=>e[0]==='input'&&e[1]==='keyevent'&&e.slice(2).some(k=>['19','20','21','22','23','66'].includes(String(k)))));
+ const lost=publishWorld();lost.onSpace=()=>{throw Error('space reached a button');};
+ const editor=lost.screens.editor;lost.screens.editor=f=>editor(f).map(n=>f.state.content.endsWith('#甜品')&&/EditText$/.test(n.class)?{...n,focused:'false'}:n);
+ await assert.rejects(social(lost).s.run('/publish',{...POST,images:images(t),dry_run:true}),{code:/PUBLISH_FOCUS_LOST|TEXT_CURSOR_UNCONFIRMED/});
+ assert.equal(lost.state.publishTaps,undefined);
+});
+
+test('publish taps 发笔记 once and confirms the note on the 我 tab; images stay',async t=>{
+ const phone=publishWorld();
+ assert.deepEqual(await social(phone).s.run('/publish',{...POST,images:images(t)}),{state:'published'});
+ assert.equal(phone.state.publishTaps,1);
+ assert.equal(phone.log.filter(e=>e[0]==='rm').length,0);
+});
+
+test('an unconfirmed publish is reported, never retried and never cleaned up',async t=>{
+ const phone=publishWorld({published:false});
+ await assert.rejects(social(phone).s.run('/publish',{...POST,images:images(t)}),e=>e.code==='PUBLISH_UNCONFIRMED'&&e.scope==='item');
+ assert.equal(phone.state.publishTaps,1);
+ assert.equal(phone.log.filter(e=>e[0]==='rm').length,0);
+});
+
+test('images are pushed newest-first and refused when another photo would sort before them',async t=>{
+ const phone=publishWorld({order:Math.floor(NOW/1000)+3600});
+ await assert.rejects(social(phone).s.run('/publish',{...POST,images:images(t)}),{code:'PUBLISH_MEDIA_ORDER_UNCONFIRMED'});
+ assert.equal(phone.log.filter(e=>e[0]==='rm').length,2);
+ assert.equal(phone.count('tap'),0,'album never opened');
+ const ok=publishWorld();const s=social(ok).s;
+ const remote=await s.pushImages(images(t,3));
+ const at=remote.map(f=>+ok.log.find(e=>e[0]==='touch'&&e[4]===f)[3].slice(1));
+ assert.ok(at[0]>at[1]&&at[1]>at[2],'first image newest');
+});
+
+// ---- adapter boundary -------------------------------------------------------------------
+function leaseFixture(t){
+ const store=new Store(':memory:',{now:()=>NOW,leaseMs:30000});
+ store.register({id:'android:fake',kind:'android',serial:'fake',capabilities:[{platform:'xiaohongshu',operation:'search.posts'}]});
+ const gateway={retired:[],retire:async lease=>{gateway.retired.push(lease.token);},forgetReleased:()=>{}};
+ t.after(()=>store.close());
+ return {store,gateway};
+}
+test('an activity takes and releases its own external lease around the phone work',async t=>{
+ const {store,gateway}=leaseFixture(t);let seen;
+ const data=await runPhoneActivity({store,gateway,deviceId:'android:fake',transportFactory:({claim,context})=>{seen={claim,context};return {clipboardPort:1};},
+  socialFactory:()=>({run:async()=>{assert.equal(store.devices()[0].owner,OWNER);seen.context.guard();return {threads:[]};}})},'/inbox',{});
+ assert.deepEqual(data,{threads:[]});
+ assert.equal(store.devices()[0].owner,null);
+ assert.equal(gateway.retired.length,1);
+ assert.equal(seen.claim.device_id,'android:fake');
+});
+test('a busy phone, an invalid body and platform signals map to contract errors',async t=>{
+ const {store,gateway}=leaseFixture(t);
+ const deps={store,gateway,deviceId:'android:fake',transportFactory:()=>({})};
+ await assert.rejects(runPhoneActivity(deps,'/dm',{nickname:NICK,message:'加微信'}),{code:'DM_CONTACT_FORBIDDEN',scope:'item'});
+ assert.equal(store.devices()[0].owner,null,'validation happens before the lease');
+ const held=store.externalLease('android:fake','local:phone-warmup');
+ await assert.rejects(runPhoneActivity(deps,'/inbox',{}),{code:'DEVICE_BUSY',scope:'item'});
+ store.releaseExternal(held);
+ const failWith=error=>runPhoneActivity({...deps,socialFactory:()=>({run:async()=>{throw error;}})},'/inbox',{});
+ await assert.rejects(failWith(Object.assign(Error('x'),{code:'ACCOUNT_REQUIRED',pause:true})),{code:'ACCOUNT_REQUIRED',scope:'platform'});
+ await assert.rejects(failWith(Object.assign(Error('x'),{code:'CLIPBOARD_REQUIRED',pause:true})),{code:'CLIPBOARD_REQUIRED',scope:'device'});
+ await assert.rejects(failWith(Object.assign(Error('x'),{code:'PROFILE_UNCONFIRMED',scope:'item',detail:'a|b'})),e=>e.scope==='item'&&e.detail==='a|b');
+ await assert.rejects(failWith(new TypeError('boom')),{code:'ACTIVITY_FAILED',scope:'item'});
+ assert.equal(store.devices()[0].owner,null);
+});
+test('a caller lease is used as is and left to the caller',async t=>{
+ const {store,gateway}=leaseFixture(t);
+ const lease=store.externalLease('android:fake','local:web-activity');
+ let claim;
+ await runPhoneActivity({store,gateway,deviceId:'android:fake',transportFactory:o=>{claim=o.claim;return {};},socialFactory:()=>({run:async()=>({threads:[]})})},'/inbox',{},{lease});
+ assert.equal(claim.lease,lease);
+ assert.equal(store.devices()[0].owner,'local:web-activity');
+ assert.equal(gateway.retired.length,0);
+});
+test('a stop request ends the activity at the next phone command',async t=>{
+ const {store,gateway}=leaseFixture(t);const controller=new AbortController();
+ const run=runPhoneActivity({store,gateway,deviceId:'android:fake',transportFactory:({context})=>({context}),
+  socialFactory:adb=>({run:async()=>{controller.abort();adb.context.guard();}})},'/inbox',{},{signal:controller.signal});
+ await assert.rejects(run,{code:'STOP_REQUESTED'});
+ assert.equal(store.devices()[0].owner,null);
+});
+test('PhoneConsumer exposes activity() through the same transport factory',async t=>{
+ const {store,gateway}=leaseFixture(t);
+ const {PhoneConsumer}=require('../adapters/xhs-phone/consumer');
+ const phone=inboxWorld();
+ const consumer=new PhoneConsumer({store,gateway,deviceId:'android:fake',contractPath:path.join(__dirname,'..','contracts','xhs-app-9.56.0.json'),capture:async()=>{},
+  transportFactory:({cleanup})=>cleanup?{}:Object.assign(phone,{clipboardPort:undefined})});
+ const data=await consumer.activity('/inbox',{max_scrolls:0},{sleep:async()=>{}});
+ assert.deepEqual(data.threads.map(t=>t.nickname),['点点']);
+ assert.equal(normalize({code:'XHS_ACCESS_RESTRICTED'}).scope,'platform');
+});

@@ -86,7 +86,12 @@ class PhoneConsumer {
   this.capture=capture||(options=>this.observer.capture(options));this.transportFactory=transportFactory;this.timeoutSeconds=timeoutSeconds;this.verifiedOperations=new Set(verifiedOperations);
   this.runtimeFactory=runtimeFactory||((adb,cleanup)=>new PhoneRuntime(adb,{binary,sha256,contract:this.contract,cleanupAdb:cleanup,state:this.runtimeState}));
   this.navFactory=navFactory||((adb,guard)=>new XhsNavigation(adb,{guard,clipboardPort:adb.clipboardPort,searchInput,locator:new UiLocator({serial:adb.serial,appVersion:this.contract.version,root:selectorRoot})}));
-  this.version=VERSION;
+  this.version=VERSION;this.searchInput=searchInput;
+ }
+ // Human activity (/follow, /dm, /inbox, /thread, /publish) on this phone,
+ // under the caller's lease or an external one taken for the call.
+ async activity(route,body={},options={}){
+  return require('./social').runPhoneActivity({store:this.store,gateway:this.gateway,deviceId:this.deviceId,transportFactory:this.transportFactory,searchInput:this.searchInput},route,body,options);
  }
  async execute(context){
   const {claim}=context,{operation,params,limits}=claim.payload;
