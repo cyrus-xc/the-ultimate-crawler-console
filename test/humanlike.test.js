@@ -98,7 +98,8 @@ test('the two phones sleep at different times so one phone is always awake',t=>{
   assert.ok(!(a&&b),'both phones asleep at '+new Date(now).toISOString());
   redmiSlept+=a;oneplusSlept+=b;
  }
- assert.ok(redmiSlept>60*22&&oneplusSlept>60*20,'each phone sleeps about four to five hours a day');
+ // 10-minute ticks over 60 days: about five hours a night on average.
+ assert.ok(redmiSlept/60>=24&&oneplusSlept/60>=27&&oneplusSlept/60<=33,'about five hours a night: '+redmiSlept/60+' '+oneplusSlept/60);
  assert.equal(f.pacer.sleepWindow('web:xhs:default',afternoon),null);
 });
 
@@ -107,10 +108,11 @@ test('sleep windows move a little every day, around the same hours',t=>{
  for(let day=1;day<=20;day++){
   const base=localDay(afternoon)+day*DAY;let from=null;
   for(let m=3*HOUR;m<12*HOUR;m+=MIN)if(f.pacer.sleepWindow(REDMI,base+m)){from=m;break;}
-  assert.ok(from>=4.8*HOUR&&from<=6.2*HOUR,'Redmi falls asleep near 05:30: '+from/HOUR);
+  assert.ok(from>=3.2*HOUR&&from<=7*HOUR,'Redmi falls asleep around 05:00: '+from/HOUR);
   starts.add(from);
  }
  assert.ok(starts.size>=10,'not the same minute every day');
+ assert.ok(Math.max(...starts)-Math.min(...starts)>=HOUR,'bed time moves by an hour or more across days');
  assert.ok(f.pacer.sleepWindow('web:xhs:default',localDay(afternoon)+DAY+5*HOUR),'the web account sleeps too');
 });
 

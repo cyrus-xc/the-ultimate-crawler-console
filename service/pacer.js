@@ -64,16 +64,29 @@ class Pacer {
   return row;
  }
  // [from,to) sleep windows that may contain `now` (yesterday's can run past midnight).
- sleepWindow(id,now=this.now()){
+ // The night planned for `day`: the whole night shifts by up to
+ // sleep_shift_min (bed time and wake time move together, like a person who
+ // stays up late), and each edge moves a little more on its own.
+ night(id,day){
   const settings=this.settings(id),spec=settings.sleep?.[id];
   if(!spec)return null;
-  const jitter=(settings.sleep_jitter_min||0)*MIN;
-  // Each edge moves on its own every day, so the night is a few hours, not a fixed block.
+  const j=(salt,span)=>Math.round((seeded(id+':'+day+':'+salt)*2-1)*span*MIN);
+  const shift=j('shift',settings.sleep_shift_min||0),edge=settings.sleep_jitter_min||0;
+  let from=day+clock(spec[0])+shift+j('from',edge),to=day+clock(spec[1])+shift+j('to',edge);
+  if(clock(spec[1])<=clock(spec[0]))to+=DAY;
+  // A device that sleeps after a partner never falls asleep before the
+  // partner wakes, so one of the two is always awake.
+  const partner=settings.sleep_after?.[id];
+  if(partner)for(const d of [day,day-DAY]){
+   const p=this.night(partner,d);
+   if(p&&p[0]<to&&p[1]>from)from=Math.max(from,p[1]);
+  }
+  return from<to?[from,to]:null;
+ }
+ sleepWindow(id,now=this.now()){
   for(const day of [localDay(now),localDay(now)-DAY]){
-   const j=salt=>Math.round((seeded(id+':'+day+':'+salt)*2-1)*jitter);
-   const from=day+clock(spec[0])+j('from');let to=day+clock(spec[1])+j('to');
-   if(to<=from)to+=DAY;
-   if(now>=from&&now<to)return [from,to];
+   const w=this.night(id,day);
+   if(w&&now>=w[0]&&now<w[1])return w;
   }
   return null;
  }
