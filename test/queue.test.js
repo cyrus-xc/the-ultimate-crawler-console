@@ -152,3 +152,17 @@ test('v3 pending decisions survive schema upgrade with page semantics',t=>{
  assert.equal(restored.decision(d.id).phase,'page');assert.equal(restored.decision(d.id).capture_share,null);
  assert.equal(restored.request(r.id).units[0].state,'waiting_decision');assert.equal(restored.decision(d.id).checkpoint_hash,d.checkpoint_hash);
 });
+test('a keyword whose search page has no filter bar fails as an item after its first miss, not the phone',t=>{
+  const s=setup(t);
+  s.register({id:'phone1',serial:'s1',kind:'android',capabilities:[{platform:'xiaohongshu',operation:'search.posts',sorts:['general','time_descending']}]});
+  const one=s.submit(input({idempotency_key:'a',operation:'search.posts',targets:[{keyword:'上海精酿'}],params:{sort:'general'}}));
+  const two=s.submit(input({idempotency_key:'b',operation:'search.posts',targets:[{keyword:'上海精酿'}],params:{sort:'time_descending'}}));
+  s.fail(s.claim(),{code:'QUICK_FILTER_RESET_UNAVAILABLE',scope:'device'});
+  assert.equal(s.devices()[0].health,'unavailable','the first miss may be the phone: repair it');
+  s.db.prepare("UPDATE devices SET health='ready'").run();
+  const c=s.claim();assert.ok(c);
+  s.fail(c,{code:'QUICK_FILTER_RESET_UNAVAILABLE',scope:'device'});
+  assert.equal(s.devices()[0].health,'ready','the same keyword again: the phone stays in service');
+  assert.equal(s.db.prepare('SELECT state FROM units WHERE id=?').get(c.unit_id).state,'failed');
+  assert.ok([one.id,two.id].includes(c.request_id));
+});

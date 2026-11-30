@@ -295,7 +295,15 @@ class Store {
       this.active(claim);
       if(error.scope==='device'){
         const device=this.db.prepare('SELECT kind,quarantined FROM devices WHERE id=?').get(claim.device_id);
-        if(!device.quarantined&&profilePageMiss(error,claim.payload.platform,claim.payload.operation,device.kind)){
+        // A search page that lacks its filter bar for one keyword fails every
+        // sort order of that keyword: after the first miss it is that item's
+        // problem, not the phone's (上海精酿 took both phones down overnight).
+        const target=this.db.prepare('SELECT target FROM units WHERE id=?').get(claim.unit_id)?.target;
+        const keyword=parse(target)?.keyword;
+        const repeat=error.code==='QUICK_FILTER_RESET_UNAVAILABLE'&&keyword&&this.db.prepare(`SELECT 1 FROM attempts a JOIN units u ON u.id=a.unit_id
+          WHERE a.state='failed' AND json_extract(a.error,'$.code')=? AND json_extract(u.target,'$.keyword')=? AND a.id<>?`).get(error.code,keyword,claim.attempt_id);
+        if(repeat)error={...error,scope:'item'};
+        else if(!device.quarantined&&profilePageMiss(error,claim.payload.platform,claim.payload.operation,device.kind)){
           this.db.prepare('INSERT OR IGNORE INTO unit_device_exclusions VALUES (?,?)').run(claim.unit_id,claim.device_id);
           error={...error,scope:'operation'};
         }else this.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(claim.device_id);
