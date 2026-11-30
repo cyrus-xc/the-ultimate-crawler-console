@@ -185,12 +185,12 @@ test('a detection signal ends the day: the device rests until shortly after its 
  assert.equal(brake.state,'brake');
  assert.ok(wake>f.now()+6*HOUR,'the next wake is after tonight\'s sleep');
  assert.ok(brake.until>=wake+10*MIN&&brake.until<=wake+40*MIN,'rests until 10-40 min after waking');
+ f.pacer.started(REDMI);f.pacer.finished(REDMI,'NATIVE_DETAIL_BODY_UNOBSERVED');
+ assert.equal(f.pacer.state(REDMI).state,'gap','ordinary item errors do not brake');
  f.at(brake.until);
  assert.notEqual(f.pacer.state(ONEPLUS).state,'brake');
  f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS);
  assert.ok(f.pacer.state(ONEPLUS).until-f.now()<=30000,'no 1.5x slowed phase after a brake');
- f.pacer.started(REDMI);f.pacer.finished(REDMI,'NATIVE_DETAIL_BODY_UNOBSERVED');
- assert.equal(f.pacer.state(REDMI).state,'gap','ordinary item errors do not brake');
 });
 
 test('profile reads never exceed 60 x speed level in any rolling hour and are spread, not burst',t=>{
