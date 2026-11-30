@@ -96,3 +96,11 @@ test('posts go out at most every 3-7 days and only after approval; publish is an
  f.set(f.now()+6*DAY);
  assert.equal(f.activity.due(web,f.now())?.kind,'post');
 });
+
+test('an approved post waits for its planned time',async t=>{
+ const f=fixture(t);
+ const p=f.activity.propose('post',web,{title:'t',content:'c',images:['/x/a.jpg'],not_before:f.now()+3*HOUR});f.activity.decide(p.id,true);
+ assert.notEqual(f.activity.due(web,f.now())?.kind,'post');
+ f.set(f.now()+3*HOUR+MIN);
+ if(f.activity.active(web,f.now()))assert.equal(f.activity.due(web,f.now())?.kind,'post');
+});

@@ -146,7 +146,8 @@ class WebActivity {
   const posts=done('post',now-30*DAY);
   const [p0,p1]=this.plan.post_every_days||[3,7];
   if(active&&(!posts.last||now-posts.last>=(p0+seeded('post:'+posts.lastId)*(p1-p0))*DAY)){
-   const p=first('post');
+   // The draft carries its planned time (not_before); never earlier.
+   const p=this.store.db.prepare("SELECT id FROM activities WHERE kind='post' AND device_id=? AND state='approved' AND coalesce(json_extract(payload,'$.not_before'),0)<=? ORDER BY id LIMIT 1").get(deviceId,now);
    if(p)return {kind:'post',activity:this.get(p.id)};
   }
   // Opening messages 1-3 days (drawn per creator) after the follow.
