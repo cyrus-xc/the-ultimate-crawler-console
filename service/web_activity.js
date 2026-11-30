@@ -235,7 +235,9 @@ class WebActivity {
      const a=job.activity,p=a.payload;
      const body=a.kind==='follow'?{user_id:p.user_id,nickname:p.nickname,read_notes:3,...(p.xsec_token?{xsec_token:p.xsec_token}:{})}:
       a.kind==='dm'?{user_id:p.user_id,nickname:p.nickname,message:p.message}:
-      {title:p.title,content:p.content,tags:p.tags||[],images:p.images,visibility:p.visibility||''};
+      {title:p.title,content:p.content,tags:p.tags||[],images:p.images,visibility:p.visibility||'',
+       // Only an approved post reaches here; the phone refuses to publish without this.
+       ...(device.kind==='android'?{confirm_publish:true}:{})};
      const data=await adapter.activity(a.kind==='post'?'/publish':'/'+a.kind,body,{signal:controller.signal});
      if(a.kind==='dm'){
       const t=this.store.db.prepare('SELECT messages FROM dm_threads WHERE device_id=? AND user_id=?').get(device.id,p.user_id);

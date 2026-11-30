@@ -104,3 +104,12 @@ test('an approved post waits for its planned time',async t=>{
  f.set(f.now()+3*HOUR+MIN);
  if(f.activity.active(web,f.now()))assert.equal(f.activity.due(web,f.now())?.kind,'post');
 });
+
+test('an approved post sent to a phone carries confirm_publish; the web body does not',async t=>{
+ const f=fixture(t);
+ for(const id of [web,phone]){const p=f.activity.propose('post',id,{title:'t',content:'c',images:['/x/a.jpg']});f.activity.decide(p.id,true);
+  f.activity.run(f.store.devices().find(d=>d.id===id),{kind:'post',activity:f.activity.get(p.id)},5*MIN);await settle(f.activity);}
+ const bodies=Object.fromEntries(f.calls.filter(c=>c[1]==='/publish').map(c=>[c[0],c[2]]));
+ assert.equal(bodies[phone].confirm_publish,true);
+ assert.equal('confirm_publish' in bodies[web],false);
+});
