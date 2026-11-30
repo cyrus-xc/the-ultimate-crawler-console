@@ -11,6 +11,7 @@
     "node": ">=22"
   },
   "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.77.0",
     "better-sqlite3": "^12.2.0",
     "ws": "8.18.3"
   },
