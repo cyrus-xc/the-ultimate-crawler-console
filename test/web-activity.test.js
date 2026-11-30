@@ -17,7 +17,7 @@ function fixture(t,{fail=null,detail=null,scope='platform'}={}){
  const calls=[];
  const adapter={activity:async(route,body)=>{calls.push([route,body]);if(fail)throw Object.assign(Error(fail),{code:fail,scope,...(detail?{detail}:{})});
   now+=5000;return route==='/follow'?{state:'followed'}:{scrolls:3,opened:1};}};
- const activity=new WebActivity(store,new Map([[web,adapter]]),{pacer,random:()=>.5});
+ const activity=new WebActivity(store,new Map([[web,adapter]]),{pacer,random:()=>.5,plan:{devices:{}}});
  t.after(async()=>{await activity.close();store.close();});
  const breakNow=()=>store.db.prepare('INSERT OR REPLACE INTO device_pacing(device_id,day,count,burst_left,next_at,break_until) VALUES (?,?,?,?,?,?)')
   .run(web,0,0,20,0,now+5*MIN);
