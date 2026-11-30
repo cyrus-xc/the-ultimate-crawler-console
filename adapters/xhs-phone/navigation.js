@@ -65,14 +65,23 @@ class XhsNavigation {
     for(let round=0;round<2;round++){
       const dialog=KNOWN_DIALOGS.find(d=>d.match(nodes));
       if(!dialog)return nodes;
-      const control=choose(nodes,n=>dialog.dismiss(n)&&n.clickable==='true'&&n.enabled!=='false'&&n.center,'APP_WARNING_CANCEL_UNAVAILABLE');
       const labels=nodes.map(label).filter(Boolean).slice(0,30);
+      const risk=dialog.id==='xhs_notice'&&labels.some(t=>RISK_WORDS.test(t));
+      let control;
+      try{control=choose(nodes,n=>dialog.dismiss(n)&&n.clickable==='true'&&n.enabled!=='false'&&n.center,'APP_WARNING_CANCEL_UNAVAILABLE');}
+      catch(error){
+       // Record what was on screen so the next look can tell which dialog it was.
+       this.adb.logIncident?.({kind:'dialog_unhandled',dialog:dialog.id,labels});
+       // A risk notice we cannot acknowledge is still a restriction, never a repairable UI miss.
+       if(risk)throw new DevicePause('XHS_ACCESS_RESTRICTED','XHS_ACCESS_RESTRICTED');
+       throw error;
+      }
       await this.tap(control);this.adb.logIncident?.({kind:'dialog_dismissed',dialog:dialog.id,labels});
       await this.adb.wait(600);await this.guard();nodes=await this.adb.ui();
       if(dialog.match(nodes))failed('APP_WARNING_DISMISS_FAILED');
       // A notice about the account (unusual activity, too frequent, ...) stops
       // collection like any other restriction signal, after it is recorded.
-      if(dialog.id==='xhs_notice'&&labels.some(t=>RISK_WORDS.test(t)))throw new DevicePause('XHS_ACCESS_RESTRICTED','XHS_ACCESS_RESTRICTED');
+      if(risk)throw new DevicePause('XHS_ACCESS_RESTRICTED','XHS_ACCESS_RESTRICTED');
     }
     return nodes;
   }

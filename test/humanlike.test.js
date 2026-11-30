@@ -313,3 +313,18 @@ test('warm-up closes and reopens XHS once when Back cannot reach Home through st
  assert.equal(commands.filter(c=>c==='am force-stop com.xingin.xhs').length,1);
  assert.ok(commands.filter(c=>c==='input keyevent 4').length>=6);
 });
+
+test('a known dialog we cannot dismiss is recorded with its text before stopping',async()=>{
+ const notice=screen(['New feature','Got it']).map(n=>n.text==='Got it'?{...n,clickable:'false'}:n);
+ const f=fakeAdb([notice]);
+ await assert.rejects(new XhsNavigation(f.adb,{guard:()=>{}}).ui(),{code:'APP_WARNING_CANCEL_UNAVAILABLE'});
+ assert.deepEqual(f.commands,[]);
+ assert.equal(f.incidents[0].kind,'dialog_unhandled');assert.deepEqual(f.incidents[0].labels,['New feature','Got it']);
+});
+
+test('a risk notice whose button cannot be tapped is a restriction, not a repairable miss',async()=>{
+ const notice=screen(['账号异常提醒','检测到你的账号操作频繁','知道了']).map(n=>n.text==='知道了'?{...n,clickable:'false'}:n);
+ const f=fakeAdb([notice]);
+ await assert.rejects(new XhsNavigation(f.adb,{guard:()=>{}}).ui(),{code:'XHS_ACCESS_RESTRICTED'});
+ assert.deepEqual(f.commands,[]);
+});

@@ -113,6 +113,12 @@ test('a transient App crash rests 2-5 minutes, then the guarded repair returns t
  assert.equal(status.agent,'crawler');assert.equal(status.until,null);assert.deepEqual(status.self_fixes_today,{'android:p':1});
 });
 
+test('a warning dialog that could not be dismissed is fixed by the watcher',async t=>{
+ const f=setup(t);const {w,repairs,messages}=fixWatcher(f);
+ failPhone(f,'APP_WARNING_CANCEL_UNAVAILABLE');f.at(f.now()+10*60000);await w.cycle();
+ assert.equal(repairs.length,1);assert.deepEqual(messages(),[]);
+});
+
 test('a failure outside the whitelist is never fixed and alerts a person',async t=>{
  const f=setup(t);const {w,repairs,messages}=fixWatcher(f);
  failPhone(f,'CAPTURE_TIMEOUT');f.at(f.now()+10*60000);await w.cycle();
