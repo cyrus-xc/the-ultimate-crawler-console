@@ -11,12 +11,16 @@ const {PhoneWarmup}=require('../service/phone_warmup');
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR;
 const REDMI='android:7e9c701e',ONEPLUS='android:c7dee0b3';
 const profile=loadProfile('human_v1');
-function pacing(t,start){
+// Usage blocks and speed levels are off unless a test asks for them, so the
+// other pacing rules can be checked at any hour.
+function pacing(t,start,{usage=false,speed=false}={}){
  let now=start;const store=new Store(':memory:',{now:()=>now});
  store.register({id:REDMI,kind:'android',serial:'7e9c701e'});store.register({id:ONEPLUS,kind:'android',serial:'c7dee0b3'});
  store.register({id:'web:xhs:default',kind:'web'});
  t.after(()=>store.close());
- const pacer=new Pacer(store,profile,{now:()=>now});
+ const prof=JSON.parse(JSON.stringify(profile));
+ for(const k of ["android","web"]){if(!usage)delete prof[k].usage;if(!speed)delete prof[k].speed;}
+ const pacer=new Pacer(store,prof,{now:()=>now});
  return {store,pacer,at:value=>{now=value;},now:()=>now};
 }
 // 14:00 local on an ordinary day: both phones awake.
@@ -116,21 +120,47 @@ test('sleep windows move a little every day, around the same hours',t=>{
  assert.ok(f.pacer.sleepWindow('web:xhs:default',localDay(afternoon)+DAY+5*HOUR),'the web account sleeps too');
 });
 
-test('a phone uses the App in 25-50 minute sessions, then puts it down for 5-20 minutes',t=>{
- const f=pacing(t,afternoon);f.at(afternoon+60000);
- const sessions=[],rests=[];let start=null;
- for(let i=0;i<600&&rests.length<4;i++){
-  let st=f.pacer.state(REDMI);
-  while(st.state!=='ready'){
-   if(st.state==='rest'){sessions.push(f.now()-start);rests.push(st.until-f.now());start=null;}
-   f.at(st.until);st=f.pacer.state(REDMI);
-  }
-  if(start===null)start=f.now();
-  f.pacer.started(REDMI,'profile.posts');f.pacer.finished(REDMI,null,f.now(),'profile.posts');
+test('a phone is used 7-9 hours a day in 30-120 minute blocks, never while asleep',t=>{
+ const f=pacing(t,afternoon,{usage:true});
+ for(let day=1;day<=20;day++){
+  const noon=localDay(afternoon)+day*DAY+12*HOUR,use=f.pacer.usage(REDMI,noon);
+  const total=use.blocks.reduce((a,[x,y])=>a+y-x,0);
+  assert.ok(total>=7*HOUR-1&&total<=9*HOUR+1,'daily use '+total/HOUR);
+  assert.ok(use.blocks.every(([x,y])=>y-x>=30*MIN-1&&y-x<=120*MIN+1),'block lengths');
+  assert.ok(use.blocks.every(([x,y],k)=>x>=use.wake&&y<=use.bed&&(k===0||x>use.blocks[k-1][1])),'blocks inside the waking day, in order');
+  const lengths=new Set(use.blocks.map(([x,y])=>Math.round((y-x)/MIN)));
+  assert.ok(lengths.size>=Math.min(3,use.blocks.length),'blocks differ in length');
+  for(let m=0;m<DAY;m+=7*MIN){const at=localDay(noon)+m;if(f.pacer.sleepWindow(REDMI,at))assert.notEqual(f.pacer.state(REDMI,at).state,'ready');}
  }
- assert.ok(rests.length>=3,'rests: '+rests.length);
- assert.ok(sessions.every(s=>s>=25*MIN&&s<=55*MIN),'sessions (min): '+sessions.map(s=>Math.round(s/MIN)));
- assert.ok(rests.every(r=>r>=5*MIN&&r<=20*MIN),'rests (min): '+rests.map(r=>Math.round(r/MIN)));
+ const at=f.pacer.usage(REDMI,localDay(afternoon)+DAY+12*HOUR);
+ const between=at.blocks[0][1]+60000;
+ if(between<at.blocks[1][0])assert.equal(f.pacer.state(REDMI,between).state,'rest','put down between blocks');
+ assert.equal(f.pacer.usage('web:xhs:default',afternoon),null,'the web account has no usage blocks');
+});
+
+test('a clean day speeds a device up 5%, a brake returns to the last clean level and caps the failed one',t=>{
+ const f=pacing(t,afternoon,{speed:true});f.at(afternoon+60000);
+ f.pacer.state(ONEPLUS);
+ assert.equal(f.pacer.pace(ONEPLUS),1);
+ f.at(f.now()+25*HOUR);assert.ok(Math.abs(f.pacer.pace(ONEPLUS)-1.05)<1e-9);
+ f.at(f.now()+25*HOUR);assert.ok(Math.abs(f.pacer.pace(ONEPLUS)-1.1025)<1e-9);
+ f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS,'XHS_ACCESS_RESTRICTED');
+ assert.ok(Math.abs(f.pacer.pace(ONEPLUS)-1.05)<1e-9,'back to the last clean level');
+ f.at(f.now()+25*HOUR);assert.ok(Math.abs(f.pacer.pace(ONEPLUS)-1.05)<1e-9,'no speed-up for 48 h');
+ f.at(f.now()+30*HOUR);assert.ok(Math.abs(f.pacer.pace(ONEPLUS)-1.05)<1e-9,'the failed level stays capped for 7 days');
+ f.at(f.now()+7*DAY);f.pacer.pace(ONEPLUS);f.at(f.now()+25*HOUR);
+ assert.ok(f.pacer.pace(ONEPLUS)>1.05,'after the cap expires it may try again');
+});
+
+test('a faster level shortens the gaps between items',t=>{
+ const f=pacing(t,afternoon,{speed:true});f.at(afternoon+60000);f.pacer.state(REDMI);
+ f.store.db.prepare('UPDATE device_pacing SET pace=2,pace_since=? WHERE device_id=?').run(f.now(),REDMI);
+ const gaps=[];
+ for(let i=0;i<50;i++){let st=f.pacer.state(REDMI);while(st.state!=='ready'){f.at(st.until);st=f.pacer.state(REDMI);}
+  f.pacer.started(REDMI);f.pacer.finished(REDMI);const g=f.pacer.state(REDMI);if(g.state==='gap')gaps.push(g.until-f.now());}
+ const sorted=gaps.sort((a,b)=>a-b),median=sorted[sorted.length>>1];
+ assert.ok(median<6000,'median gap at double speed: '+median);
+ assert.ok(sorted[0]>=3000,'never below 3 s');
 });
 
 test('after a break the first item waits 10-25 seconds more',t=>{

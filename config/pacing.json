@@ -41,14 +41,6 @@
           ]
         }
       },
-      "session_min": [
-        25,
-        50
-      ],
-      "session_off_min": [
-        5,
-        20
-      ],
       "daily_cap": 400,
       "start_stagger_s": [
         5,
@@ -68,7 +60,23 @@
       "sleep_after": {
         "android:7e9c701e": "android:c7dee0b3"
       },
-      "sleep_shift_min": 80
+      "sleep_shift_min": 80,
+      "usage": {
+        "hours": 8,
+        "jitter_h": 1,
+        "block_min": [
+          30,
+          120
+        ]
+      },
+      "speed": {
+        "step": 0.05,
+        "min": 0.5,
+        "max": 3,
+        "clean_h": 24,
+        "freeze_h": 48,
+        "ceiling_days": 7
+      }
     },
     "web": {
       "gap_s": {
@@ -98,7 +106,15 @@
         ]
       },
       "sleep_jitter_min": 20,
-      "sleep_shift_min": 80
+      "sleep_shift_min": 80,
+      "speed": {
+        "step": 0.05,
+        "min": 0.5,
+        "max": 3,
+        "clean_h": 24,
+        "freeze_h": 48,
+        "ceiling_days": 7
+      }
     },
     "brake": {
       "codes": [
