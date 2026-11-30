@@ -105,7 +105,7 @@ class WebActivity {
    // After the daily collection cap, or with no collection work, the account
    // still looks at its feed now and then: one short activity every 30-60
    // minutes. Never in its sleep window.
-   else if((st.state==='daily_cap'||idle)&&now>=(this.idleAt.get(d.id)||0)){
+   else if((st.state==='daily_cap'||st.state==='hourly_cap'||idle)&&now>=(this.idleAt.get(d.id)||0)){
     windowMs=5*MIN;this.idleAt.set(d.id,now+Math.round((30+30*this.random())*MIN));
    }else continue;
    const job=this.due(d.id,now);

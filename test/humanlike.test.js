@@ -54,6 +54,21 @@ test('a run of items is followed by a short break and the daily cap stops the de
  assert.equal(f.pacer.state(REDMI).state,'ready','a new day resets the cap');
 });
 
+test('the web account spreads its daily items: at most 12 per hour',t=>{
+ const f=pacing(t,afternoon),WEB='web:xhs:default';f.at(afternoon+60000);
+ const starts=[];let capped=0;
+ for(let i=0;i<100;i++){
+  let st=f.pacer.state(WEB);
+  while(st.state!=='ready'){if(st.state==='hourly_cap')capped++;f.at(st.until);st=f.pacer.state(WEB);}
+  starts.push(f.now());f.pacer.started(WEB);f.pacer.finished(WEB);
+ }
+ assert.ok(capped>0,'the hourly cap was reached');
+ for(let i=0;i+12<starts.length;i++)assert.ok(starts[i+12]-starts[i]>=45*MIN,'13 items bunched at '+i);
+ assert.ok(f.now()-afternoon>=7*HOUR,'100 items take most of the day, not two hours');
+ const st=f.pacer.state(REDMI);
+ assert.notEqual(st.state,'hourly_cap','phones have no hourly cap');
+});
+
 test('profile visits come in short runs with a break, other operations keep the long burst',t=>{
  const f=pacing(t,afternoon);f.at(afternoon+60000);
  const run=[],other=[];let n=0;

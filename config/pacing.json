@@ -24,6 +24,7 @@
       "burst": [15, 25],
       "break_s": [180, 360],
       "daily_cap": 100,
+      "hourly_cap": 12,
       "start_stagger_s": [5, 30],
       "sleep": {"web:xhs:default": ["03:00", "07:30"]},
       "sleep_jitter_min": 40

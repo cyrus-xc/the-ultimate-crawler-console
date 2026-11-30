@@ -32,7 +32,7 @@ class Pacer {
     next_at INTEGER NOT NULL DEFAULT 0, break_until INTEGER NOT NULL DEFAULT 0,
     brake_until INTEGER NOT NULL DEFAULT 0, slow_until INTEGER NOT NULL DEFAULT 0,
     last_brake_at INTEGER, stopped_day INTEGER, reason TEXT)`);
-  for(const [name,type] of [['run_op','TEXT'],['run_left','INTEGER'],['session_end','INTEGER'],['rest_until','INTEGER']])
+  for(const [name,type] of [['run_op','TEXT'],['run_left','INTEGER'],['session_end','INTEGER'],['rest_until','INTEGER'],['hour_start','INTEGER'],['hour_count','INTEGER']])
    if(!store.db.pragma('table_info(device_pacing)').some(c=>c.name===name))store.db.exec(`ALTER TABLE device_pacing ADD COLUMN ${name} ${type}`);
  }
  // Optional per-operation runs: e.g. at most 10-16 profile visits in a row,
@@ -85,6 +85,10 @@ class Pacer {
   // Between usage sessions the App is closed: no collection, no browsing.
   if(row.rest_until&&now<row.rest_until)return {state:'rest',until:row.rest_until};
   if(row.count>=settings.daily_cap)return {state:'daily_cap',until:localDay(now)+DAY};
+  // Spread the day's items over the waking hours instead of spending them all
+  // right after midnight.
+  if(settings.hourly_cap&&row.hour_start&&now<row.hour_start+HOUR&&row.hour_count>=settings.hourly_cap)
+   return {state:'hourly_cap',until:row.hour_start+HOUR};
   if(now<row.break_until)return {state:'break',until:row.break_until};
   if(now<row.next_at)return {state:'gap',until:row.next_at};
   return {state:'ready',until:null};
@@ -94,6 +98,8 @@ class Pacer {
  started(id,op=null,now=this.now()){
   const row=this.row(id,now),run=this.runFor(id,op);
   this.store.db.prepare('UPDATE device_pacing SET count=count+1,burst_left=burst_left-1 WHERE device_id=?').run(id);
+  if(!row.hour_start||now>=row.hour_start+HOUR)this.store.db.prepare('UPDATE device_pacing SET hour_start=?,hour_count=1 WHERE device_id=?').run(now,id);
+  else this.store.db.prepare('UPDATE device_pacing SET hour_count=hour_count+1 WHERE device_id=?').run(id);
   // A usage session starts with the first item; an old one that ended while
   // the device was idle anyway is simply replaced.
   const {session_min:session,session_off_min:off=[0,0]}=this.settings(id);
