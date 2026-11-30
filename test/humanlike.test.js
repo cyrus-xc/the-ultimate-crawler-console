@@ -178,21 +178,37 @@ test('after a break the first item waits 10-25 seconds more',t=>{
  assert.fail('no break seen');
 });
 
-test('a detection signal brakes the device, slows it afterwards, and a repeat stops it for the day',t=>{
+test('a detection signal ends the day: the device rests until shortly after its next wake-up, with no slowed phase',t=>{
  const f=pacing(t,afternoon);f.at(afternoon+60000);
  f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS,'XHS_ACCESS_RESTRICTED');
- const brake=f.pacer.state(ONEPLUS);
- assert.equal(brake.state,'brake');assert.ok(brake.until-f.now()>=45*MIN&&brake.until-f.now()<=90*MIN);
+ const brake=f.pacer.state(ONEPLUS),wake=f.pacer.nextWake(ONEPLUS,f.now());
+ assert.equal(brake.state,'brake');
+ assert.ok(wake>f.now()+6*HOUR,'the next wake is after tonight\'s sleep');
+ assert.ok(brake.until>=wake+10*MIN&&brake.until<=wake+40*MIN,'rests until 10-40 min after waking');
  f.at(brake.until);
+ assert.notEqual(f.pacer.state(ONEPLUS).state,'brake');
  f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS);
- assert.ok(f.pacer.state(ONEPLUS).until-f.now()>=3000*1.5-1,'slowed gap after a brake');
- f.at(f.pacer.state(ONEPLUS).until);
- f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS,'UI_BLOCKED_BY_OVERLAY');
- const stopped=f.pacer.state(ONEPLUS);
- assert.equal(stopped.state,'brake');assert.ok(stopped.until>=localDay(f.now())+DAY);
- assert.equal(f.store.events(null).filter(e=>e.type==='device.pacing_brake').length,2);
+ assert.ok(f.pacer.state(ONEPLUS).until-f.now()<=30000,'no 1.5x slowed phase after a brake');
  f.pacer.started(REDMI);f.pacer.finished(REDMI,'NATIVE_DETAIL_BODY_UNOBSERVED');
  assert.equal(f.pacer.state(REDMI).state,'gap','ordinary item errors do not brake');
+});
+
+test('profile reads never exceed 60 x speed level in any rolling hour and are spread, not burst',t=>{
+ const f=pacing(t,afternoon,{speed:true});f.at(afternoon+60000);
+ const starts=[];
+ while(f.now()<afternoon+3*HOUR){
+  const st=f.pacer.state(REDMI);
+  if(st.state!=='ready'){f.at(Math.max(st.until,f.now()+1000));continue;}
+  starts.push(f.now());f.pacer.started(REDMI,'profile.posts');f.at(f.now()+15000);f.pacer.finished(REDMI,null,f.now(),'profile.posts');
+ }
+ const cap=Math.floor(60*f.pacer.pace(REDMI,f.now()));
+ for(const s of starts)assert.ok(starts.filter(x=>x>=s&&x<s+HOUR).length<=cap,'rolling hour within cap');
+ for(const s of starts)assert.ok(starts.filter(x=>x>=s&&x<s+10*MIN).length<=Math.ceil(cap/6*2),'no 10-minute burst');
+ const perHour=starts.length/3;
+ assert.ok(perHour>=25&&perHour<=cap,'still reads at a useful pace: '+perHour.toFixed(1)+'/h');
+ // Other operations are not spread this way.
+ const g=pacing(t,afternoon);g.at(afternoon+60000);g.pacer.started(REDMI,'search.posts');g.pacer.finished(REDMI,null,g.now(),'search.posts');
+ assert.ok(g.pacer.state(REDMI).until-g.now()<=30000);
 });
 
 test('pacing state survives a restart of the service',t=>{

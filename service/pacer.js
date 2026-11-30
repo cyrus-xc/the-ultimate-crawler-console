@@ -33,12 +33,20 @@ class Pacer {
     brake_until INTEGER NOT NULL DEFAULT 0, slow_until INTEGER NOT NULL DEFAULT 0,
     last_brake_at INTEGER, stopped_day INTEGER, reason TEXT)`);
   for(const [name,type] of [['run_op','TEXT'],['run_left','INTEGER'],['session_end','INTEGER'],['rest_until','INTEGER'],['hour_start','INTEGER'],['hour_count','INTEGER'],
-   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER']])
+   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT']])
    if(!store.db.pragma('table_info(device_pacing)').some(c=>c.name===name))store.db.exec(`ALTER TABLE device_pacing ADD COLUMN ${name} ${type}`);
  }
  // Optional per-operation runs: e.g. at most 10-16 profile visits in a row,
  // then a short break (filled by warm-up browsing on phones).
  runFor(id,op){return op?this.settings(id).runs?.[op]||null:null;}
+ // Rate-limited operations (profile reads): at most per_hour x speed level in
+ // any rolling hour, whoever submitted the work.
+ rateFor(id,op){const r=this.settings(id).rate;return r&&op&&r.ops.includes(op)?r:null;}
+ rateTimes(id,now){
+  let times=[];try{times=JSON.parse(this.store.db.prepare('SELECT rate_times FROM device_pacing WHERE device_id=?').get(id)?.rate_times||'[]');}catch{}
+  return times.filter(t=>t>now-HOUR);
+ }
+ rateCap(id,now){const r=this.settings(id).rate;return r?Math.max(1,Math.floor(r.per_hour*this.pace(id,now))):null;}
  between([min,max]){return min+this.random()*(max-min);}
  gap(settings){
   // Log-normal around the median, bounded; Box-Muller from the random source.
@@ -171,6 +179,8 @@ class Pacer {
   // right after midnight.
   if(settings.hourly_cap&&row.hour_start&&now<row.hour_start+HOUR&&row.hour_count>=settings.hourly_cap)
    return {state:'hourly_cap',until:row.hour_start+HOUR};
+  const cap=this.rateCap(id,now);
+  if(cap){const times=this.rateTimes(id,now);if(times.length>=cap)return {state:'rate_cap',until:times[times.length-cap]+HOUR};}
   if(now<row.break_until)return {state:'break',until:row.break_until};
   if(now<row.next_at)return {state:'gap',until:row.next_at};
   return {state:'ready',until:null};
@@ -182,6 +192,7 @@ class Pacer {
   this.store.db.prepare('UPDATE device_pacing SET count=count+1,burst_left=burst_left-1 WHERE device_id=?').run(id);
   if(!row.hour_start||now>=row.hour_start+HOUR)this.store.db.prepare('UPDATE device_pacing SET hour_start=?,hour_count=1 WHERE device_id=?').run(now,id);
   else this.store.db.prepare('UPDATE device_pacing SET hour_count=hour_count+1 WHERE device_id=?').run(id);
+  if(this.rateFor(id,op))this.store.db.prepare('UPDATE device_pacing SET rate_times=? WHERE device_id=?').run(JSON.stringify([...this.rateTimes(id,now),now]),id);
   // A usage session starts with the first item; an old one that ended while
   // the device was idle anyway is simply replaced.
   const {session_min:session,session_off_min:off=[0,0]}=this.settings(id);
@@ -196,7 +207,10 @@ class Pacer {
   const settings=this.settings(id),row=this.row(id,now),brake=this.profile.brake;
   const pace=this.pace(id,now),speed=ms=>Math.round(ms/pace);
   let gap=Math.max(3000,speed(this.gap(settings.gap_s)));
-  if(now<row.slow_until)gap*=brake.slow_factor;
+  // Profile reads are spread over the hour (rate x speed level), unevenly:
+  // never a burst of profiles even when the hourly allowance is unused.
+  const rate=this.rateFor(id,op);
+  if(rate)gap=Math.max(gap,speed(HOUR/rate.per_hour*this.between(rate.spread||[0.4,1.6])));
   const update={next_at:Math.round(now+gap),burst_left:row.burst_left,break_until:row.break_until};
   if(row.burst_left<=0){
    update.break_until=Math.round(now+speed(this.between(settings.break_s)*1000));
@@ -222,16 +236,22 @@ class Pacer {
   }
   if(code&&this.brakeCodes.has(code))this.brake(id,code,row,now);
  }
+ // The next wake-up after `now`: the end of the next sleep window.
+ nextWake(id,now=this.now()){
+  const ends=[];
+  for(let d=localDay(now)-DAY;d<=localDay(now)+2*DAY;d+=DAY){const w=this.night(id,d);if(w&&w[1]>now)ends.push(w[1]);}
+  return ends.length?Math.min(...ends):null;
+ }
  brake(id,code,row,now){
   const brake=this.profile.brake;
   const repeat=row.last_brake_at!==null&&now-row.last_brake_at<brake.repeat_window_h*HOUR;
-  let until,stopped=null;
-  if(repeat){
-   // Second signal within the window: rest this device until tomorrow.
-   stopped=localDay(now);until=Math.round(localDay(now)+DAY+this.between([0,60])*MIN);
-  }else until=Math.round(now+this.between(brake.pause_min)*MIN);
-  this.store.db.prepare('UPDATE device_pacing SET brake_until=?,slow_until=?,last_brake_at=?,stopped_day=?,reason=? WHERE device_id=?')
-   .run(until,until+brake.slow_hours*HOUR,now,stopped,code,id);
+  // Any verification/restriction signal ends this device's collection for
+  // the day: it rests until a little after its next wake-up (tomorrow
+  // without a sleep plan). Speed goes back one level (paceBrake).
+  const wake=this.nextWake(id,now);
+  const until=Math.round((wake??localDay(now)+DAY)+this.between(brake.after_wake_min||[10,40])*MIN);
+  this.store.db.prepare('UPDATE device_pacing SET brake_until=?,slow_until=0,last_brake_at=?,stopped_day=NULL,reason=? WHERE device_id=?')
+   .run(until,now,code,id);
   this.store.event(null,'device.pacing_brake',{device_id:id,code,until,repeat});
   this.paceBrake(id,now);
  }

@@ -76,6 +76,17 @@
         "clean_h": 24,
         "freeze_h": 48,
         "ceiling_days": 7
+      },
+      "rate": {
+        "ops": [
+          "profile.get",
+          "profile.posts"
+        ],
+        "per_hour": 60,
+        "spread": [
+          0.4,
+          1.6
+        ]
       }
     },
     "web": {
@@ -126,13 +137,11 @@
         "ACCESS_RESTRICTED",
         "UI_BLOCKED_BY_OVERLAY"
       ],
-      "pause_min": [
-        45,
-        90
-      ],
-      "slow_factor": 1.5,
-      "slow_hours": 2,
-      "repeat_window_h": 24
+      "repeat_window_h": 24,
+      "after_wake_min": [
+        10,
+        40
+      ]
     }
   }
 }
