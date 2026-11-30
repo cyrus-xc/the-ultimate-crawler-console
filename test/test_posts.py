@@ -303,8 +303,8 @@ class ServiceClientTest(unittest.TestCase):
             method, path, headers, body = srv.seen[0]
             self.assertEqual(headers['Authorization'], 'Bearer tok')
             self.assertEqual(json.loads(body), {'kind': 'post', 'device_id': WEB, 'payload': {'title': 't'}, 'note': 'n'})
-            self.assertEqual(c.done_posts()[0]['id'], 1)
-            self.assertIn('kind=post', srv.seen[1][1])
+            self.assertEqual(c.post_activities()[0]['id'], 1)
+            self.assertIn('state=done,rejected,expired&kind=post', srv.seen[1][1])
         finally:
             srv.close()
         srv = StubServer({('POST', '/v1/activities/propose'): js({'error': {'code': 'ACTIVITY_KIND_INVALID'}}, 400)})
@@ -399,7 +399,8 @@ class ImageTest(unittest.TestCase):
         img = Path(meta['payload']['images'][0])
         self.assertTrue(img.is_file() and img.is_relative_to(root / 'drafts' / 'web_xhs_default'))
         from PIL import Image
-        self.assertEqual(Image.open(img).size, (1080, 1440))
+        with Image.open(img) as im:
+            self.assertEqual(im.size, (1080, 1440))
         self.assertEqual(meta['text']['source'], 'fallback')
         self.assertEqual(meta['proposal'], {'ok': True, 'activity': {'id': 9, 'state': 'proposed'}})
         device, payload, note = c.calls[0]

@@ -69,8 +69,9 @@ def make_draft(persona, when=None, *, root=None, rng=None, chat_fn=text.chat, ht
              'quote': draft['quote'], 'caption': draft['caption'], 'tags': draft['tags'],
              'image_kind': image['kind'], 'scenery_title': (image.get('source') or {}).get('title'),
              'text_source': info['source']}
+    note = f"{persona['name']} · {draft['theme']} · text:{info['source']} · image:{image['kind']}"
+    meta['note'] = note
     if client is not None:
-        note = f"{persona['name']} · {draft['theme']} · text:{info['source']} · image:{image['kind']}"
         try:
             meta['proposal'] = {'ok': True, 'activity': client.propose_post(account, payload, note)}
         except ServiceError as e:

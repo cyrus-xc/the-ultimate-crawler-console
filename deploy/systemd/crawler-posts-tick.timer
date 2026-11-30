@@ -1,0 +1,12 @@
+[Unit]
+Description=Crawler post drafts roughly hourly (jittered)
+
+[Timer]
+OnBootSec=20min
+OnCalendar=hourly
+RandomizedDelaySec=25min
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
