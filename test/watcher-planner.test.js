@@ -6,53 +6,70 @@ const {Planner}=require('../tools/watcher/planner');
 
 const HOUR=3600000,OFFSET=8*HOUR;
 const day=Date.parse('2026-11-20T00:00:00+08:00');
-function fixture(t,{approver=null,draft='{"title":"上海一人食小馆","content":"今天去了…","tags":["上海美食"]}'}={}){
+function fixture(t,{approver=null,draft='{"title":"上海一人食小馆","content":"今天去了…","tags":["上海美食"]}',templates=null}={}){
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'planner-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
  const decide=path.join(root,'analysis','runtime','kol-runs','food-run','artifacts','decide');fs.mkdirSync(decide,{recursive:true});
- const rows=Array.from({length:9},(_,i)=>({uid:String(i).repeat(24).slice(0,24).replace(/[^0-9]/g,'a'),nickname:'k'+i,followers:[30000,2e6,80000,60000,120000,70000,90000,55000,65000][i],city_mentioned:i%2===0}));
+ const rows=Array.from({length:9},(_,i)=>({uid:String(i).repeat(24).slice(0,24).replace(/[^0-9]/g,'a'),nickname:'k'+i,followers:[30000,2e6,80000,60000,120000,70000,90000,55000,65000][i],city_mentioned:i%2===0,
+  profile_url:'https://www.xiaohongshu.com/user/profile/x'+i,recent_notes:[{title:'别的'+i,food:false},{title:'好吃的面'+i,food:true}]}));
+ const tfile=path.join(root,'dm_templates.json');if(templates)fs.writeFileSync(tfile,JSON.stringify(templates));
  fs.writeFileSync(path.join(decide,'list_food.json'),JSON.stringify(rows));
  const set=path.join(root,'posts','inbox','2026-11-20-noodles');fs.mkdirSync(set,{recursive:true});
  fs.writeFileSync(path.join(set,'a.jpg'),'x');fs.writeFileSync(path.join(set,'note.txt'),'静安一家面馆');
- let now=day+10*HOUR,id=0;const posted=[],sent=[],decided=[];let messages=[],waiting=[];
+ let now=day+10*HOUR,id=0;const posted=[],sent=[],decided=[];let messages=[],waiting=[],acts=[];
  const fetchImpl=async(url,opts={})=>{
   const ok=v=>({ok:true,status:200,json:async()=>v});
   if(url.includes('/v1/activities/')){const [,aid,action]=url.match(/activities\/(\d+)\/(\w+)/);decided.push([aid,action]);return ok({id:Number(aid),state:action==='approve'?'approved':'rejected'});}
   if(url.includes('/v1/activities?state=')&&(!opts.method||opts.method==='GET'))return ok({activities:waiting});
-  if(url.endsWith('/v1/activities')){const b=JSON.parse(opts.body);posted.push(b);id++;return ok({id,kind:b.kind,state:'proposed',created:now,auto_at:now+2*HOUR,payload:b.payload});}
+  if(url.includes('/v1/activities?kind=')&&(!opts.method||opts.method==='GET'))return ok({activities:acts});
+  if(url.endsWith('/v1/activities')){const b=JSON.parse(opts.body);posted.push(b);id++;return ok({id,kind:b.kind,device_id:b.device_id,state:'proposed',created:now,auto_at:now+2*HOUR,payload:b.payload});}
   if(url.includes('/im/v1/messages?container_id_type'))return ok({code:0,data:{items:messages}});
   throw new Error('unexpected '+url);
  };
  const w={state:{},analysisRoot:path.join(root,'analysis'),fetchImpl,now:()=>now,service:()=>({url:'http://svc',token:'t'}),
   ask:async()=>draft,feishu:async text=>{sent.push(text);return true;},feishuToken:async()=>'tok',journal:()=>{},
   env:()=>({FEISHU_CHAT_ID:'c',...(approver?{FEISHU_APPROVER_OPEN_ID:approver}:{})})};
- const planner=new Planner(w,{publishRoot:path.join(root,'posts')});
- return {planner,posted,sent,decided,setNow:v=>{now=v;},setMessages:m=>{messages=m;},setWaiting:w=>{waiting=w;}};
+ const planner=new Planner(w,{publishRoot:path.join(root,'posts'),templatesFile:tfile});
+ return {planner,posted,sent,decided,setNow:v=>{now=v;},setMessages:m=>{messages=m;},setWaiting:w=>{waiting=w;},setActs:a=>{acts=a;}};
 }
 
-test('the daily plan proposes five 50k+ follows, Shanghai first, and one draft, then reports in English once',async t=>{
+test('the daily plan spreads 50k+ creators over the three accounts, Shanghai first, plus one post draft, reported once',async t=>{
  const f=fixture(t);
  f.setNow(day+9*HOUR);
  assert.equal(await f.planner.daily(day+9*HOUR),null,'not before 09:30');
  const r=await f.planner.daily(day+10*HOUR);
- assert.deepEqual(r,{follows:5,drafts:1});
+ assert.equal(r.drafts,1);assert.equal(r.follows,8,'every 50k+ creator proposed once');
  const follows=f.posted.filter(p=>p.kind==='follow');
- assert.equal(follows.length,5);
  assert.ok(follows.every(p=>p.payload.followers>=50000));
+ assert.equal(new Set(follows.map(p=>p.payload.user_id)).size,follows.length,'one account per creator');
+ assert.equal(new Set(follows.map(p=>p.device_id)).size,3,'all three accounts get creators');
  assert.ok(follows.slice(0,3).every(p=>['k2','k4','k6','k8'].includes(p.payload.nickname)),'Shanghai creators first');
- const draft=f.posted.find(p=>p.kind==='publish');
+ const draft=f.posted.find(p=>p.kind==='post');
  assert.equal(draft.payload.title,'上海一人食小馆');
- assert.ok(draft.payload.images[0].endsWith('a.jpg'));
  assert.match(f.sent[0],/^Crawler activity plan/);
- assert.match(f.sent[0],/- F1 k4 /);assert.match(f.sent[0],/reject F<id>/);assert.match(f.sent[0],/needs "approve P6"/);
+ assert.match(f.sent[0],/- F\d+ \[(web|Redmi|OPPO)\] k4 /);assert.match(f.sent[0],/reject F<id>/);
  assert.equal(await f.planner.daily(day+11*HOUR),null,'once a day');
  assert.equal(f.planner.photoSets().length,0,'a drafted set is not drafted again');
 });
 
-test('waiting follows are topped up to five, never piled up',async t=>{
+test('waiting follows are topped up per account, never piled up',async t=>{
  const f=fixture(t);
- f.setWaiting([{kind:'follow'},{kind:'follow'},{kind:'follow'},{kind:'publish'}]);
+ f.setWaiting(Array.from({length:6},()=>({kind:'follow',device_id:'web:xhs:default'})));
  await f.planner.daily(day+10*HOUR);
- assert.equal(f.posted.filter(p=>p.kind==='follow').length,2);
+ assert.equal(f.posted.filter(p=>p.kind==='follow'&&p.device_id==='web:xhs:default').length,1);
+});
+
+test('a creator followed recently gets one opening-message draft mentioning a food note, on the same account',async t=>{
+ const f=fixture(t,{templates:[{id:'t01',text:'你好呀～看到你的《{title}》好喜欢！想请你来吃饭，有兴趣吗？'},{id:'t02',text:'嗨～《{title}》太棒了，我们请客试吃，来吗？'}]});
+ const uid='2'.repeat(24);
+ f.setActs([{id:40,kind:'follow',device_id:'android:c7dee0b3',state:'done',done_at:day+10*HOUR-20*HOUR,note:'food-run',payload:{user_id:uid,nickname:'k2'}}]);
+ const r=await f.planner.daily(day+10*HOUR);
+ assert.equal(r.dms,1);
+ const dm=f.posted.find(p=>p.kind==='dm');
+ assert.equal(dm.device_id,'android:c7dee0b3');
+ assert.match(dm.payload.message,/《好吃的面2》/);
+ assert.ok(!dm.payload.message.includes('{title}'));
+ assert.equal(dm.payload.followed_activity_id,40);
+ assert.match(f.sent[0],/approve D<id>/);
 });
 
 test('a model answer that is not a draft creates no post',async t=>{

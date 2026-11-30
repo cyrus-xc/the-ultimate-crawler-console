@@ -1,0 +1,23 @@
+{
+  "devices": {
+    "web:xhs:default": {
+      "follow": {"avg": 5, "min": 2, "max": 8},
+      "dm": {"avg": 5, "min": 2, "max": 8},
+      "active": [["12:00", "13:30"], ["19:00", "24:00"]]
+    },
+    "android:7e9c701e": {
+      "follow": {"avg": 3, "min": 0, "max": 5},
+      "dm": {"avg": 3, "min": 0, "max": 5},
+      "active": [["12:00", "13:30"], ["21:00", "25:00"]]
+    },
+    "android:c7dee0b3": {
+      "follow": {"avg": 3, "min": 0, "max": 5},
+      "dm": {"avg": 3, "min": 0, "max": 5},
+      "active": [["08:00", "09:30"], ["12:00", "13:30"], ["20:00", "23:30"]]
+    }
+  },
+  "gap_min": [20, 120],
+  "dm_after_days": [1, 3],
+  "post_every_days": [3, 7],
+  "inbox_every_min": [40, 120]
+}

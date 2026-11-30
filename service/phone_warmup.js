@@ -36,6 +36,13 @@ class PhoneWarmup {
  available(device,row){return device.health==='ready'&&!device.quarantined&&!heldFaults.has(device.faults.xiaohongshu)&&(row.manual||!device.faults.xiaohongshu);}
  plan(deviceId,day){
   if(this.store.db.prepare("SELECT 1 FROM phone_warmup WHERE device_id=? AND day=?").get(deviceId,day))return;
+  // The pacer's usage blocks decide when the phone is used; browsing fills
+  // the blocks that have no collection work, all day long.
+  if(this.pacer?.usage?.(deviceId,day+12*HOUR)){
+   this.store.db.prepare(`INSERT OR IGNORE INTO phone_warmup(device_id,day,starts_at,stops_at,target_ms,state)
+     VALUES(?,?,?,?,?,'scheduled')`).run(deviceId,day,day,day+DAY,10*HOUR);
+   return;
+  }
   if(!this.sessions){
    this.store.db.prepare(`INSERT OR IGNORE INTO phone_warmup(device_id,day,starts_at,stops_at,target_ms,state)
      VALUES(?,?,?,?,?,'scheduled')`).run(deviceId,day,day+13*HOUR+Math.floor(this.random()*7*HOUR),
@@ -58,6 +65,8 @@ class PhoneWarmup {
  inSession(id,row,now){
   const modes=this.store.modes;
   if(modes?.nurturing(id))return !this.pacer?.sleepWindow(id,now);
+  // With a daily usage plan the phone is picked up only inside its blocks.
+  if(this.pacer?.usage?.(id,now))return !this.pacer.sleepWindow(id,now)&&this.pacer.inUse(id,now);
   if(row.manual||!row.windows)return true;
   if(this.pacer?.inBreak(id,now))return true;
   return JSON.parse(row.windows).some(([from,to])=>now>=from&&now<to);

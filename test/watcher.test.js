@@ -146,3 +146,16 @@ test('the shared local model is asked at most six times an hour',async t=>{
  f.at(f.now()+61*60000);await w.ask('s','u');
  assert.equal(f.calls.filter(c=>c.url.includes('chat/completions')).length,7);
 });
+
+test('an unreachable local model is reported once after 10 minutes, and once when it is back',async t=>{
+ const f=setup(t);let up=false;
+ const fetchImpl=async(url,options={})=>{if(url.endsWith('/v1/models')){if(!up)throw new Error('ECONNREFUSED');return {ok:true,json:async()=>({})};}return f.fetchImpl(url,options);};
+ const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,now:f.now,fetchImpl});
+ const texts=()=>f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content||'{}').text||'');
+ await w.modelHealth(f.now());f.at(f.now()+5*60000);await w.modelHealth(f.now());
+ assert.equal(texts().length,0,'not before 10 minutes');
+ f.at(f.now()+6*60000);await w.modelHealth(f.now());await w.modelHealth(f.now());
+ assert.equal(texts().filter(x=>/offline/.test(x)).length,1);
+ up=true;await w.modelHealth(f.now());await w.modelHealth(f.now());
+ assert.equal(texts().filter(x=>/back online/.test(x)).length,1);
+});

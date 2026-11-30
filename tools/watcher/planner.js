@@ -16,10 +16,17 @@ const localDay=ms=>Math.floor((ms+OFFSET)/DAY)*DAY-OFFSET;
 const FOLLOWS_PER_DAY=5,PLAN_AT=9.5*HOUR,MIN_FANS=50000;
 const IMAGE=/\.(jpe?g|png|webp)$/i;
 const WEB='web:xhs:default';
+// Accounts that follow and message creators; each creator goes to one account only.
+const ACCOUNTS=[WEB,'android:7e9c701e','android:c7dee0b3'];
+// Waiting follows kept per account (its daily average + a little).
+const BUFFER={[WEB]:7,'android:7e9c701e':5,'android:c7dee0b3':5};
+const hash=key=>{let h=2166136261;for(const c of key){h^=c.charCodeAt(0);h=Math.imul(h,16777619);}return (h>>>0)/4294967296;};
+// A creator's note title to mention in the opening message: a food note first.
+const noteTitle=c=>{const notes=c.recent_notes||[];const n=notes.find(x=>x.food&&x.title)||notes.find(x=>x.title);return n?.title||null;};
 
 class Planner {
- constructor(watcher,{publishRoot=process.env.XHS_PUBLISH_ROOT||path.join(process.env.HOME||'.','xhs-posts')}={}){
-  this.w=watcher;this.publishRoot=publishRoot;
+ constructor(watcher,{publishRoot=process.env.XHS_PUBLISH_ROOT||path.join(process.env.HOME||'.','xhs-posts'),templatesFile=path.join(__dirname,'..','..','config','dm_templates.json')}={}){
+  this.w=watcher;this.publishRoot=publishRoot;this.templatesFile=templatesFile;
   const s=watcher.state;s.plan=s.plan||{days:{},drafted:{},feishuCursor:null};
  }
  get state(){return this.w.state.plan;}
@@ -65,37 +72,75 @@ class Planner {
     tags:Array.isArray(j.tags)?j.tags.filter(t=>typeof t==='string').slice(0,6):[],images:set.images,visibility:'公开可见',set:set.name};
   }catch{return null;}
  }
+ templates(){
+  try{const list=JSON.parse(fs.readFileSync(this.templatesFile,'utf8'));
+   return list.filter(t=>typeof t?.text==='string'&&t.text.split('{title}').length===2);}catch{return [];}
+ }
+ // Opening messages for creators followed 0-2 days ago that have none yet:
+ // drafts only, every one needs a person's approval before it is sent.
+ async dmDrafts(now,errors){
+  const templates=this.templates();
+  if(!templates.length){errors.push('DM_TEMPLATES_MISSING');return [];}
+  let acts=[];
+  try{acts=(await this.api('GET','/v1/activities?kind=follow,dm&limit=500')).activities;}catch(e){errors.push(e.code);return [];}
+  const messaged=new Set(acts.filter(a=>a.kind==='dm'&&!['failed','expired','rejected'].includes(a.state)).map(a=>a.payload.user_id));
+  const byUid=new Map(this.candidates().map(c=>[c.uid,c]));
+  const out=[];
+  for(const a of acts.filter(x=>x.kind==='follow'&&x.state==='done'&&now-x.done_at<3*DAY&&!messaged.has(x.payload.user_id))){
+   const c=byUid.get(a.payload.user_id),title=c&&noteTitle(c);
+   if(!title){errors.push('DM_NO_NOTE_TITLE');continue;}
+   // Different wording per creator, and not the same template twice in a row on one account.
+   const recent=acts.filter(x=>x.kind==='dm'&&x.device_id===a.device_id).slice(0,10).map(x=>x.payload.template_id);
+   const pool=templates.filter(t=>!recent.includes(t.id));const pick=(pool.length?pool:templates)[Math.floor(hash(a.payload.user_id)*(pool.length||templates.length))];
+   const message=pick.text.replace('{title}',title);
+   try{out.push(await this.api('POST','/v1/activities',{kind:'dm',device_id:a.device_id,note:a.note,
+    payload:{user_id:a.payload.user_id,nickname:a.payload.nickname,profile_url:c.profile_url||null,message,template_id:pick.id,followed_activity_id:a.id}}));}
+   catch(e){errors.push(e.code);}
+  }
+  return out;
+ }
  async daily(now){
   const day=localDay(now),key=String(day);
   if(now-day<PLAN_AT||this.state.days[key])return null;
   const follows=[],drafts=[],errors=[];
-  // Top up to FOLLOWS_PER_DAY waiting follows; never pile proposals up.
-  let waiting=0;
-  try{waiting=(await this.api('GET','/v1/activities?state=proposed,approved')).activities.filter(a=>a.kind==='follow').length;}catch(e){errors.push(e.code);}
-  for(const c of this.candidates()){
-   if(waiting+follows.length>=FOLLOWS_PER_DAY)break;
-   try{
-    const a=await this.api('POST','/v1/activities',{kind:'follow',device_id:WEB,payload:{user_id:c.uid,nickname:c.nickname,followers:c.followers},note:c.project});
-    if(a.state==='proposed'&&a.created>=day)follows.push(a);
-   }catch(e){errors.push(e.code);break;}
+  // Top up each account's waiting follows; never pile proposals up. The
+  // service keeps one proposal per creator, so a creator lands on one account.
+  let waiting=[];
+  try{waiting=(await this.api('GET','/v1/activities?state=proposed,approved&kind=follow&limit=200')).activities;}catch(e){errors.push(e.code);}
+  const need=new Map(ACCOUNTS.map(id=>[id,Math.max(0,BUFFER[id]-waiting.filter(a=>a.device_id===id).length)]));
+  const pool=this.candidates();
+  // Round-robin over the accounts, starting with a different one every day.
+  const order=[...ACCOUNTS].sort((x,y)=>hash(x+day)-hash(y+day)),slots=[];
+  for(let k=0;k<Math.max(...need.values());k++)for(const id of order)if(need.get(id)>k)slots.push(id);
+  for(const id of slots){
+   while(pool.length){
+    const c=pool.shift();
+    try{
+     const a=await this.api('POST','/v1/activities',{kind:'follow',device_id:id,payload:{user_id:c.uid,nickname:c.nickname,followers:c.followers},note:c.project});
+     if(a.state==='proposed'&&a.created>=day){follows.push(a);break;}
+    }catch(e){errors.push(e.code);if(e.code==='ACTIVITY_DEVICE_REQUIRED')break;}
+   }
   }
+  const dms=await this.dmDrafts(now,errors);
   for(const set of this.photoSets().slice(0,1)){
    const d=await this.draft(set);
    if(!d){errors.push('DRAFT_UNAVAILABLE');continue;}
-   try{drafts.push(await this.api('POST','/v1/activities',{kind:'publish',device_id:WEB,payload:d,note:'set '+set.name}));this.state.drafted[set.name]=day;}
+   try{drafts.push(await this.api('POST','/v1/activities',{kind:'post',device_id:WEB,payload:d,note:'set '+set.name}));this.state.drafted[set.name]=day;}
    catch(e){errors.push(e.code);}
   }
-  this.state.days[key]={follows:follows.map(a=>a.id),drafts:drafts.map(a=>a.id)};
+  this.state.days[key]={follows:follows.map(a=>a.id),drafts:drafts.map(a=>a.id),dms:dms.map(a=>a.id)};
+  const short={[WEB]:'web','android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO'};
   const when=a=>new Date(a.auto_at+OFFSET).toISOString().slice(11,16);
-  const text=['Crawler activity plan for today (web XHS account)',
+  const text=['Crawler activity plan for today',
    follows.length?'Follows (run automatically after the time shown unless you reply "reject F<id>"):':'Follows: none proposed today.',
-   ...follows.map(a=>`- F${a.id} ${a.payload.nickname||''} (${Math.round((a.payload.followers||0)/1000)}k fans) after ${when(a)}`),
+   ...follows.map(a=>`- F${a.id} [${short[a.device_id]||a.device_id}] ${a.payload.nickname||''} (${Math.round((a.payload.followers||0)/1000)}k fans) after ${when(a)}`),
+   ...(dms.length?['DM drafts (sent only after "approve D<id>"):',...dms.map(a=>`- D${a.id} [${short[a.device_id]||a.device_id}] to ${a.payload.nickname}: ${a.payload.message}`)]:[]),
    ...drafts.flatMap(a=>[`Post draft P${a.id} (needs "approve P${a.id}"; "reject P${a.id}" drops it):`,`  Title: ${a.payload.title}`,`  ${a.payload.content.slice(0,160).replace(/\n/g,' ')}…`,`  Tags: ${a.payload.tags.join(', ')} | ${a.payload.images.length} photos`]),
    errors.length?`Problems: ${[...new Set(errors)].join(', ')}`:'',
    'Browsing runs in the crawl breaks. Commands also work on hpc: node tools/fleetctl.js approve P<id>'].filter(Boolean).join('\n');
   this.w.journal('activity plan',text);
   await this.w.feishu(text);
-  return {follows:follows.length,drafts:drafts.length};
+  return {follows:follows.length,drafts:drafts.length,dms:dms.length};
  }
  // Feishu replies from the approver only. Without the read scope or approver
  // id this does nothing; fleetctl approve/reject always works.
@@ -116,7 +161,7 @@ class Planner {
    if(cursor&&Number(m.create_time)<=cursor)continue;
    this.state.feishuCursor=Number(m.create_time);
    let text='';try{text=JSON.parse(m.body?.content||'{}').text||'';}catch{}
-   const cmd=text.trim().match(/^(approve|reject)\s+([FP])(\d+)$/i);
+   const cmd=text.trim().match(/^(approve|reject)\s+([FPD])(\d+)$/i);
    if(!cmd)continue;
    try{const a=await this.api('POST',`/v1/activities/${cmd[3]}/${cmd[1].toLowerCase()}`,{by:'feishu'});
     await this.w.feishu(`${cmd[2].toUpperCase()}${a.id} ${a.state}.`);n++;}

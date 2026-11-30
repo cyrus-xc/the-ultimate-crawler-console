@@ -32,7 +32,8 @@ class Pacer {
     next_at INTEGER NOT NULL DEFAULT 0, break_until INTEGER NOT NULL DEFAULT 0,
     brake_until INTEGER NOT NULL DEFAULT 0, slow_until INTEGER NOT NULL DEFAULT 0,
     last_brake_at INTEGER, stopped_day INTEGER, reason TEXT)`);
-  for(const [name,type] of [['run_op','TEXT'],['run_left','INTEGER'],['session_end','INTEGER'],['rest_until','INTEGER'],['hour_start','INTEGER'],['hour_count','INTEGER']])
+  for(const [name,type] of [['run_op','TEXT'],['run_left','INTEGER'],['session_end','INTEGER'],['rest_until','INTEGER'],['hour_start','INTEGER'],['hour_count','INTEGER'],
+   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER']])
    if(!store.db.pragma('table_info(device_pacing)').some(c=>c.name===name))store.db.exec(`ALTER TABLE device_pacing ADD COLUMN ${name} ${type}`);
  }
  // Optional per-operation runs: e.g. at most 10-16 profile visits in a row,
@@ -90,11 +91,79 @@ class Pacer {
   }
   return null;
  }
+ // The waking period around `now`: from the last wake-up to the next bed time.
+ awake(id,now=this.now()){
+  const nights=[];
+  for(let d=localDay(now)-2*DAY;d<=localDay(now)+DAY;d+=DAY){const w=this.night(id,d);if(w)nights.push(w);}
+  if(!nights.length)return null;
+  nights.sort((a,b)=>a[0]-b[0]);
+  const prev=nights.filter(w=>w[1]<=now).pop(),next=nights.find(w=>w[0]>now);
+  return prev&&next?[prev[1],next[0]]:null;
+ }
+ // Phone use during one waking period: 8 h +- 1 h in blocks of 30-120 min
+ // with uneven gaps, the same all day (seeded by device and wake time).
+ usage(id,now=this.now()){
+  const settings=this.settings(id),spec=settings.usage;
+  const awake=spec&&this.awake(id,now);
+  if(!awake)return null;
+  const [wake,bed]=awake,key=id+':'+wake;let i=0;
+  const r=()=>seeded(key+':'+(i++));
+  const span=bed-wake,target=Math.min(span*.9,(spec.hours+(r()*2-1)*spec.jitter_h)*HOUR);
+  const lengths=[];
+  for(let total=0;total<target;){
+   let len=(spec.block_min[0]+r()*(spec.block_min[1]-spec.block_min[0]))*MIN;
+   if(target-total-len<spec.block_min[0]*MIN)len=target-total;
+   lengths.push(len);total+=len;
+  }
+  const free=span-lengths.reduce((a,b)=>a+b,0),weights=lengths.map(()=>.3+r()).concat([.3+r()]);
+  const sum=weights.reduce((a,b)=>a+b,0);
+  // The first gap is short: people pick up the phone soon after waking.
+  const gaps=weights.map((w,k)=>k===0?Math.min(free*w/sum,(5+r()*40)*MIN):free*w/sum);
+  const spare=free-gaps.reduce((a,b)=>a+b,0);gaps[gaps.length-1]+=spare;
+  const blocks=[];let at=wake;
+  lengths.forEach((len,k)=>{at+=gaps[k];blocks.push([Math.round(at),Math.round(at+len)]);at+=len;});
+  return {wake,bed,target:lengths.reduce((a,b)=>a+b,0),blocks};
+ }
+ // Speed level: >1 is faster. Clean days raise it a step; a brake returns to
+ // the last level that was clean and caps the failed one for a while.
+ pace(id,now=this.now()){
+  const sp=this.settings(id).speed;
+  if(!sp)return 1;
+  const row=this.store.db.prepare('SELECT pace,pace_prev,pace_since,pace_ceiling,ceiling_until,pace_freeze,last_brake_at FROM device_pacing WHERE device_id=?').get(id);
+  if(!row)return 1;
+  let pace=row.pace||1;
+  if(!row.pace_since){this.store.db.prepare('UPDATE device_pacing SET pace=?,pace_since=? WHERE device_id=?').run(pace,now,id);return pace;}
+  if(now-row.pace_since>=sp.clean_h*HOUR&&now>=(row.pace_freeze||0)){
+   const cap=row.ceiling_until>now?row.pace_ceiling/(1+sp.step):sp.max;
+   const next=Math.min(sp.max,cap,pace*(1+sp.step));
+   if(next>pace+1e-9){
+    this.store.db.prepare('UPDATE device_pacing SET pace_prev=?,pace=?,pace_since=? WHERE device_id=?').run(pace,next,now,id);
+    this.store.event(null,'device.pace_changed',{device_id:id,from:pace,to:next,reason:'clean'});
+    pace=next;
+   }else this.store.db.prepare('UPDATE device_pacing SET pace_since=? WHERE device_id=?').run(now,id);
+  }
+  return pace;
+ }
+ paceBrake(id,now){
+  const sp=this.settings(id).speed;
+  if(!sp)return;
+  const row=this.store.db.prepare('SELECT pace,pace_prev FROM device_pacing WHERE device_id=?').get(id);
+  const pace=row?.pace||1,back=Math.max(sp.min,Math.min(pace,row?.pace_prev||pace/(1+sp.step)));
+  this.store.db.prepare('UPDATE device_pacing SET pace=?,pace_prev=NULL,pace_since=?,pace_ceiling=?,ceiling_until=?,pace_freeze=? WHERE device_id=?')
+   .run(back,now,pace,now+sp.ceiling_days*DAY,now+sp.freeze_h*HOUR,id);
+  this.store.event(null,'device.pace_changed',{device_id:id,from:pace,to:back,reason:'brake'});
+ }
  state(id,now=this.now()){
   const settings=this.settings(id),row=this.row(id,now);
   if(row.stopped_day===localDay(now)||now<row.brake_until)return {state:'brake',until:row.brake_until,reason:row.reason};
   const sleep=this.sleepWindow(id,now);
   if(sleep)return {state:'sleep',until:sleep[1]};
+  // Outside today's usage blocks the phone is put down.
+  const use=this.usage(id,now);
+  if(use){
+   const block=use.blocks.find(([from,to])=>now>=from&&now<to);
+   if(!block)return {state:'rest',until:use.blocks.find(([from])=>from>now)?.[0]||use.bed};
+  }
   // Between usage sessions the App is closed: no collection, no browsing.
   if(row.rest_until&&now<row.rest_until)return {state:'rest',until:row.rest_until};
   if(row.count>=settings.daily_cap)return {state:'daily_cap',until:localDay(now)+DAY};
@@ -125,21 +194,22 @@ class Pacer {
  }
  finished(id,code=null,now=this.now(),op=null){
   const settings=this.settings(id),row=this.row(id,now),brake=this.profile.brake;
-  let gap=this.gap(settings.gap_s);
+  const pace=this.pace(id,now),speed=ms=>Math.round(ms/pace);
+  let gap=Math.max(3000,speed(this.gap(settings.gap_s)));
   if(now<row.slow_until)gap*=brake.slow_factor;
   const update={next_at:Math.round(now+gap),burst_left:row.burst_left,break_until:row.break_until};
   if(row.burst_left<=0){
-   update.break_until=Math.round(now+this.between(settings.break_s)*1000);
+   update.break_until=Math.round(now+speed(this.between(settings.break_s)*1000));
    update.burst_left=Math.round(this.between(settings.burst));
   }
   const run=this.runFor(id,op);
   const runEnded=run&&row.run_op===op&&row.run_left!==null&&row.run_left<=0;
-  if(runEnded)update.break_until=Math.max(update.break_until,Math.round(now+this.between(run.break_s)*1000));
+  if(runEnded)update.break_until=Math.max(update.break_until,Math.round(now+speed(this.between(run.break_s)*1000)));
   // Any break, from a run or the general burst, starts the next run afresh.
   if(update.break_until>now&&update.break_until!==row.break_until){
    this.store.db.prepare('UPDATE device_pacing SET run_left=NULL WHERE device_id=?').run(id);
    // Back from a break, a person looks around before opening the next thing.
-   update.next_at=Math.max(update.next_at,Math.round(update.break_until+this.between(settings.resume_s||[0,0])*1000));
+   update.next_at=Math.max(update.next_at,Math.round(update.break_until+speed(this.between(settings.resume_s||[0,0])*1000)));
   }
   this.store.db.prepare('UPDATE device_pacing SET next_at=?,burst_left=?,break_until=? WHERE device_id=?').run(update.next_at,update.burst_left,update.break_until,id);
   // Session over: put the phone down for a while, then a new session.
@@ -163,10 +233,18 @@ class Pacer {
   this.store.db.prepare('UPDATE device_pacing SET brake_until=?,slow_until=?,last_brake_at=?,stopped_day=?,reason=? WHERE device_id=?')
    .run(until,until+brake.slow_hours*HOUR,now,stopped,code,id);
   this.store.event(null,'device.pacing_brake',{device_id:id,code,until,repeat});
+  this.paceBrake(id,now);
  }
  view(id,now=this.now()){
   const settings=this.settings(id),row=this.row(id,now),state=this.state(id,now);
-  return {...state,count:row.count,cap:settings.daily_cap,stopped:row.stopped_day===localDay(now),reason:row.reason};
+  return {...state,count:row.count,cap:settings.daily_cap,stopped:row.stopped_day===localDay(now),reason:row.reason,pace:this.pace(id,now)};
  }
+ // Today's rhythm for one device, for the console and the activity scheduler.
+ plan(id,now=this.now()){
+  const use=this.usage(id,now),sleep=this.sleepWindow(id,now)||this.awake(id,now)&&[this.awake(id,now)[1],null];
+  return {now,state:this.state(id,now),sleep,wake:use?.wake??null,bed:use?.bed??null,blocks:use?.blocks||[],target_ms:use?.target??null,
+   speed_level:this.pace(id,now),count:this.row(id,now).count};
+ }
+ inUse(id,now=this.now()){const use=this.usage(id,now);return !use||use.blocks.some(([from,to])=>now>=from&&now<to);}
 }
 module.exports={Pacer,loadProfile,localDay,seeded};

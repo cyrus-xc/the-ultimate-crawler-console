@@ -18,7 +18,7 @@ const localDay=ms=>Math.floor((ms+OFFSET)/DAY)*DAY-OFFSET;
 const stamp=ms=>new Date(ms+OFFSET).toISOString().slice(0,16).replace('T',' ');
 const AGENT='crawler',FIX_PER_DAY=3,LLM_PER_HOUR=6;
 const SELF_FIX=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBSERVED','UI_BLOCKED_BY_OVERLAY',
- 'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED']);
+ 'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','QUICK_FILTER_RESET_UNAVAILABLE']);
 const DETECTION=new Set(['VERIFICATION_REQUIRED','CRAWLER_VERIFICATION_REQUIRED','LOGIN_OR_VERIFICATION_REQUIRED','LOGIN_REQUIRED',
  'XHS_ACCESS_RESTRICTED','CRAWLER_ACCESS_RESTRICTED','ACCESS_RESTRICTED','UI_BLOCKED_BY_OVERLAY','PHONE_CAPTCHA']);
 
@@ -267,8 +267,28 @@ class Watcher {
    }
   }
  }
+ // The brain must not go quiet unnoticed: tell people once when the local
+ // model has been unreachable for 10 minutes, and once when it is back.
+ async modelHealth(now){
+  const source=this.llmSource();
+  if(!source)return;
+  let up=false;
+  try{const res=await this.fetchImpl(source.base_url.replace(/\/$/,"")+"/v1/models",{method:"GET",signal:AbortSignal.timeout(8000)});up=!!res.ok;}catch{}
+  const m=this.state.model=this.state.model||{};
+  if(up){
+   if(m.alerted)await this.feishu("Local model "+source.model+" is back online ("+stamp(now).slice(11)+"). Analysis and drafting resume.");
+   this.state.model={up:true,checked:now};return;
+  }
+  m.downSince=m.downSince||now;m.up=false;m.checked=now;
+  if(!m.alerted&&now-m.downSince>=10*MIN){
+   m.alerted=true;
+   this.journal("모델 꺼짐",source.model+" 응답 없음, "+stamp(m.downSince)+"부터");
+   await this.feishu("Local model "+source.model+" has been offline since "+stamp(m.downSince).slice(11)+". Crawling continues; incident analysis, DM and post drafting are paused until it is back.");
+  }
+ }
  async cycle(){
   const now=this.now();
+  await this.modelHealth(now);this.save();
   // Save after each step so a stop never repeats a delivered alert or report.
   await this.alerts(now);this.save();
   await this.incidents(now);this.save();
@@ -279,7 +299,7 @@ class Watcher {
   const day=localDay(now);
   const status={agent:AGENT,at:now,until:Number.isFinite(this.until)?this.until:null,open_alerts:this.state.alerts,
    self_fixes_today:Object.fromEntries(Object.entries(this.state.fixes).filter(([,f])=>f.day===day).map(([id,f])=>[id,f.n])),
-   llm_calls_last_hour:this.state.llm.filter(t=>t>now-HOUR).length,rss_mb:Math.round(process.memoryUsage().rss/1048576)};
+   llm_calls_last_hour:this.state.llm.filter(t=>t>now-HOUR).length,model:{name:this.llmSource()?.model||null,up:this.state.model?.up??null,down_since:this.state.model?.downSince||null},rss_mb:Math.round(process.memoryUsage().rss/1048576)};
   fs.writeFileSync(path.join(this.dir,'status.json.tmp'),JSON.stringify(status));fs.renameSync(path.join(this.dir,'status.json.tmp'),path.join(this.dir,'status.json'));
  }
  async run({onError=()=>{}}={}){
