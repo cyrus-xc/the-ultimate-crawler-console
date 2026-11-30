@@ -273,7 +273,7 @@ class Watcher {
   const source=this.llmSource();
   if(!source)return;
   let up=false;
-  try{const res=await this.fetchImpl(source.base_url.replace(//$/,"")+"/v1/models",{method:"GET",signal:AbortSignal.timeout(8000)});up=!!res.ok;}catch{}
+  try{const res=await this.fetchImpl(source.base_url.replace(/\/$/,"")+"/v1/models",{method:"GET",signal:AbortSignal.timeout(8000)});up=!!res.ok;}catch{}
   const m=this.state.model=this.state.model||{};
   if(up){
    if(m.alerted)await this.feishu("Local model "+source.model+" is back online ("+stamp(now).slice(11)+"). Analysis and drafting resume.");
