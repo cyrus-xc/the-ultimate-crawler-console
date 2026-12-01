@@ -135,7 +135,7 @@ test('a phone follow runs under the activity lease instead of finding its own de
  const adapter={activity:(route,body,options)=>runPhoneActivity({store,gateway,deviceId:phone,
   transportFactory:({claim})=>{seen={owner:store.devices()[0].owner,lease:claim.lease};return {};},
   socialFactory:()=>({run:async(r,b)=>({state:'followed',notes_read:b.read_notes})})},route,body,options)};
- const activity=new WebActivity(store,new Map([[phone,adapter]]),{pacer,random:()=>.5,plan:{devices:{}}});
+ const activity=new WebActivity(store,new Map([[phone,adapter]]),{pacer,random:()=>.5,plan:{devices:{}},phoneActivity:true});
  t.after(async()=>{await activity.close();store.close();});
  const a=activity.decide(activity.propose('follow',phone,{user_id:uid,nickname:'x'}).id,true);
  activity.run(store.devices()[0],{kind:'follow',activity:a},15*MIN);
