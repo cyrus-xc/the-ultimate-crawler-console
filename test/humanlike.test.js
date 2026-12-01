@@ -13,14 +13,14 @@ const REDMI='android:7e9c701e',ONEPLUS='android:c7dee0b3';
 const profile=loadProfile('human_v1');
 // Usage blocks and speed levels are off unless a test asks for them, so the
 // other pacing rules can be checked at any hour.
-function pacing(t,start,{usage=false,speed=false}={}){
+function pacing(t,start,{usage=false,speed=false,random}={}){
  let now=start;const store=new Store(':memory:',{now:()=>now});
  store.register({id:REDMI,kind:'android',serial:'7e9c701e'});store.register({id:ONEPLUS,kind:'android',serial:'c7dee0b3'});
  store.register({id:'web:xhs:default',kind:'web'});
  t.after(()=>store.close());
  const prof=JSON.parse(JSON.stringify(profile));
  for(const k of ["android","web"]){if(!usage)delete prof[k].usage;if(!speed)delete prof[k].speed;}
- const pacer=new Pacer(store,prof,{now:()=>now});
+ const pacer=new Pacer(store,prof,{now:()=>now,...(random?{random}:{})});
  return {store,pacer,at:value=>{now=value;},now:()=>now};
 }
 // 14:00 local on an ordinary day: both phones awake.
@@ -164,7 +164,8 @@ test('a faster level shortens the gaps between items',t=>{
 });
 
 test('after a break the first item waits 10-25 seconds more',t=>{
- const f=pacing(t,afternoon);f.at(afternoon+60000);
+ // A fixed draw: with random gaps the next item's own gap can outlast the resume wait (flaky).
+ const f=pacing(t,afternoon,{random:()=>.5});f.at(afternoon+60000);
  for(let i=0;i<200;i++){
   let st=f.pacer.state(REDMI);
   if(st.state==='break'){
