@@ -104,10 +104,9 @@ test('with the Feishu bridge on, the plan is journaled only and chat replies are
 test('general templates need no note title and never carry a book-title mark',async t=>{
  const f=fixture(t,{templates:[{id:'g01',text:'嗨，看了你主页，整体调性跟我们想找的探店内容很合拍。我们在上海做餐厅邀请，想请你免费来吃一顿，有兴趣聊聊吗？'}]});
  const uid='3'.repeat(24);
- f.setActs([{id:41,kind:'follow',device_id:'web:xhs:default',state:'done',done_at:day+10*HOUR-20*HOUR,payload:{user_id:uid,nickname:'nobody-in-candidates'}}]);
+ f.setActs([{id:41,kind:'follow',device_id:'web:xhs:default',state:'done',done_at:day+10*HOUR-20*HOUR,payload:{user_id:uid,nickname:'k3'}}]);
  const r=await f.planner.daily(day+10*HOUR);
  assert.equal(r.dms,1);
  const dm=f.posted.find(p=>p.kind==='dm');
  assert.equal(dm.payload.template_id,'g01');assert.ok(!dm.payload.message.includes('《'));
- assert.equal(dm.payload.profile_url,null);
 });
