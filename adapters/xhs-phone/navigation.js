@@ -14,6 +14,25 @@ function isProfileUi(nodes){
  return labels.some(t=>/^(?:已选定)?笔记$|^(?:Selected )?Notes$|^노트$/i.test(t))
   &&labels.some(t=>/^粉丝$|^Followers$|^팔로워$|^小红书号[：:]|^RED ID[：:]/i.test(t));
 }
+const top=n=>n.center[1]-n.height/2,left=n=>n.center[0]-n.width/2;
+const RED_ID=/^小红书号[：:]\s*(\S+)$/;
+// Rows of the search 用户 tab: an exact nickname with the 小红书号 printed
+// under it in the same row. The query box (top of the screen) never counts.
+function searchUserRows(nodes,nickname){
+ const ids=nodes.filter(n=>n.center&&RED_ID.test(label(n)));
+ return nodes.filter(n=>n.center&&label(n)===nickname&&!/EditText$/.test(n.class||'')&&top(n)>=480).map(name=>{
+  const id=ids.find(i=>top(i)>top(name)&&top(i)-top(name)<=320&&Math.abs(left(i)-left(name))<=60);
+  return {node:name,redId:id?label(id).match(RED_ID)[1]:null};
+ });
+}
+// Image-note cards of a profile grid (videos are left alone: a playing video
+// keeps the UI from settling). Only cards whose upper cover, where the tap
+// lands, is on screen.
+const GRID_NOTE=/^(?:笔记|图文|图片),[\s\S]+,来自[\s\S]+,[\d.,万亿]+赞/;
+function gridNotes(nodes){
+ const height=Math.max(...nodes.map(n=>n.center?n.center[1]+n.height/2:0));
+ return nodes.filter(n=>n.center&&GRID_NOTE.test(String(n['content-desc']||''))&&top(n)>=height*.12&&top(n)+n.height*.6<=height*.92);
+}
 function knownOplusWarning(nodes){
  const own=nodes.filter(n=>n.package==='com.oplus.battery');
  return own.some(n=>label(n)==='“小红书”异常')&&own.some(n=>label(n)==='“小红书”运行异常，建议前往软件商店更新至最新版本。');
@@ -249,6 +268,67 @@ class XhsNavigation {
     await this.shell('am','start','-a','android.intent.action.VIEW','-d',`xhsdiscover://user/${userId}`,'-p','com.xingin.xhs');
     await this.adb.wait(350);await this.ui();
   }
+  // The way a person reaches a profile: search the nickname, open the 用户
+  // tab, tap the row whose 小红书号 is the one this user_id's own profile
+  // showed. Anything less than exactly one such row returns false untapped
+  // (the caller then uses the profile link); a wrong user is never tapped.
+  async openProfileBySearch(userId,{nickname,redId}={}){
+    if(!/^[a-f0-9]{24}$/.test(userId))failed('INVALID_USER_ID');
+    if(typeof nickname!=='string'||!nickname.trim()||nickname.length>60||typeof redId!=='string'||!redId)return false;
+    await this.search(nickname);
+    await this.adb.wait(Math.round(between(this.random,700,1600)));
+    let nodes=await this.ui();
+    const tab=nodes.filter(n=>n.center&&label(n)==='用户'&&n.center[1]<700);
+    if(tab.length!==1)return false;
+    await this.tap(tab[0]);
+    let rows=[];
+    for(let attempt=0;attempt<5;attempt++){
+      await this.adb.wait(Math.round(between(this.random,600,1400)));
+      nodes=await this.ui();rows=searchUserRows(nodes,nickname);
+      if(rows.some(r=>r.redId)||nodes.some(n=>/^(?:无更多用户|暂无相关用户|没有找到相关用户)/.test(label(n))))break;
+    }
+    const match=rows.filter(r=>r.redId===redId);
+    if(match.length!==1)return false;
+    await this.adb.wait(Math.round(between(this.random,400,1300)));
+    await this.tap(match[0].node);
+    for(let attempt=0;attempt<5;attempt++){
+      await this.adb.wait(Math.round(between(this.random,500,1000)));
+      nodes=await this.ui();
+      if(isProfileUi(nodes)){
+        // The profile states its own 小红书号; it must be the one searched for.
+        if(!nodes.some(n=>{const m=label(n).match(RED_ID);return m&&m[1]===redId;}))failed('PROFILE_SEARCH_MISMATCH');
+        return true;
+      }
+    }
+    failed('PROFILE_SEARCH_UNCONFIRMED');
+  }
+  // One thumb scroll through a profile grid while looking at it.
+  async browseGrid(control={}){return this.swipe(1,control);}
+  // Open one fully visible image note from the grid by tapping its picture.
+  // Returns false (nothing left open) when there is none or the tap did not open it.
+  async openGridNote(){
+    let nodes=await this.ui();const cards=gridNotes(nodes);
+    if(!cards.length)return false;
+    const card=cards[Math.min(cards.length-1,Math.floor(this.random()*cards.length))];
+    // Upper middle of the cover: never the like control in the card's corner.
+    const [x,y]=[card.center[0]+Math.round(between(this.random,-.2,.2)*card.width),top(card)+Math.round(between(this.random,.25,.55)*card.height)];
+    await this.action(()=>this.adb.tap({...card,center:[x,y]}));
+    await this.adb.wait(Math.round(between(this.random,1200,2200)));
+    nodes=await this.ui();
+    if(nodes.some(n=>n['resource-id']==='com.xingin.xhs:id/moreOperateIV'))return true;
+    if(gridNotes(nodes).length)return false;
+    this.adb.logIncident?.({kind:'grid_note_unexpected',labels:nodes.map(label).filter(Boolean).slice(0,20)});
+    await this.back();return false;
+  }
+  // Back from a note opened by openGridNote to the profile grid.
+  async leaveNote(){
+    for(let attempt=0;attempt<2;attempt++){
+      await this.back();await this.adb.wait(Math.round(between(this.random,400,900)));
+      const nodes=await this.ui();
+      if(!nodes.some(n=>n['resource-id']==='com.xingin.xhs:id/moreOperateIV'))return;
+    }
+    failed('GRID_NOTE_NOT_CLOSED');
+  }
   async assertProfile(){
     // Read only: a recovery eligibility check must never dismiss an overlay.
     await this.guard();
@@ -335,4 +415,4 @@ class XhsNavigation {
     return {nodes};
   }
 }
-module.exports={XhsNavigation,SORT_LABELS,label,choose,discoveryTitle};
+module.exports={XhsNavigation,SORT_LABELS,label,choose,discoveryTitle,searchUserRows,gridNotes};
