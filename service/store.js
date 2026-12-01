@@ -14,7 +14,9 @@ const SCHEMA_VERSION=5;
 // relaunches the App). Login, verification and version faults are never here.
 const REPAIRABLE_UI_CODES=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBSERVED','UI_BLOCKED_BY_OVERLAY',
   'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','QUICK_FILTER_RESET_UNAVAILABLE',
-  'APP_WARNING_CANCEL_UNAVAILABLE','APP_WARNING_DISMISS_FAILED']);
+  'APP_WARNING_CANCEL_UNAVAILABLE','APP_WARNING_DISMISS_FAILED',
+  // A command the gateway refused is the adapter's bug, not the phone's state.
+  'ADB_COMMAND_UNSUPPORTED']);
 function repairableUiMiss(error,platform,kind){
   return REPAIRABLE_UI_CODES.has(error?.code) && error.scope==='device' && platform==='xiaohongshu' && kind==='android';
 }

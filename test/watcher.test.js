@@ -119,6 +119,12 @@ test('a warning dialog that could not be dismissed is fixed by the watcher',asyn
  assert.equal(repairs.length,1);assert.deepEqual(messages(),[]);
 });
 
+test('a command the gateway refused (an adapter bug) is fixed, not left idle for hours',async t=>{
+ const f=setup(t);const {w,repairs,messages}=fixWatcher(f);
+ failPhone(f,'ADB_COMMAND_UNSUPPORTED');f.at(f.now()+10*60000);await w.cycle();
+ assert.equal(repairs.length,1);assert.deepEqual(messages(),[]);
+});
+
 test('a failure outside the whitelist is never fixed and alerts a person',async t=>{
  const f=setup(t);const {w,repairs,messages}=fixWatcher(f);
  failPhone(f,'CAPTURE_TIMEOUT');f.at(f.now()+10*60000);await w.cycle();
