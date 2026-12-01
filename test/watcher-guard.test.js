@@ -1,0 +1,230 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+const {Store}=require('../service/store');
+const {DeviceModes}=require('../service/device_modes');
+const {Watcher}=require('../tools/watcher/watcher');
+const {Guard,summarize,check,parseAdvice,HUMAN_BASELINE,burstLimit}=require('../tools/watcher/guard');
+const {dayKey}=require('../service/input_log');
+
+const MIN=60000,HOUR=60*MIN,PHONE='android:p';
+const START=Date.UTC(2026,10,27,8);   // 16:00 local
+const caps=[{platform:'xiaohongshu',operation:'profile.posts'},{platform:'xiaohongshu',operation:'search.posts'}];
+
+function setup(t,{advice='VERDICT: ok\nWHY: Normal browsing.\nSUGGEST: none',serviceUp=true}={}){
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'guard-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const runtime=path.join(dir,'runtime'),analysis=path.join(dir,'analysis');
+ fs.mkdirSync(path.join(runtime,'input-log'),{recursive:true});fs.mkdirSync(path.join(analysis,'runtime'),{recursive:true});fs.mkdirSync(path.join(analysis,'core','llm'),{recursive:true});
+ fs.writeFileSync(path.join(analysis,'runtime','llm-settings.json'),JSON.stringify({pipeline:'x',agent:'x'}));
+ fs.writeFileSync(path.join(analysis,'core','llm','sources.json'),JSON.stringify({x:{provider:'local',model:'M',base_url:'http://127.0.0.1:18190'}}));
+ fs.writeFileSync(path.join(analysis,'.env'),'FEISHU_APP_ID=app\nPIPELINE_AGENT_APP_SECRET=secret\nFEISHU_CHAT_ID=chat\n');
+ let now=START;
+ const store=new Store(path.join(runtime,'queue.db'),{now:()=>now});
+ store.register({id:PHONE,kind:'android',serial:'p',capabilities:caps});
+ const modes=new DeviceModes(store);
+ const calls=[];let reply=advice;
+ // Fake model, Feishu and crawler service. The service applies a mode change for real.
+ const fetchImpl=async(url,options)=>{
+  const body=JSON.parse(options?.body||'{}');calls.push({url,body});
+  if(url.endsWith('/v1/devices/mode')){
+   if(!serviceUp)throw new TypeError('fetch failed');
+   return {ok:true,json:async()=>modes.set(body.device_id,body)};
+  }
+  const json=url.includes('tenant_access_token')?{tenant_access_token:'t'}:url.includes('chat/completions')?{choices:[{message:{content:reply}}]}:{code:0};
+  return {ok:true,json:async()=>json};
+ };
+ const watcher=()=>{
+  const w=new Watcher({runtime,analysisRoot:analysis,now:()=>now,fetchImpl,service:{url:'http://svc',token:'k'}});
+  w.guard=new Guard(w,{profile:{android:{gap_s:{median:8},rate:{ops:['profile.get','profile.posts'],per_hour:60,spread:[0.4,1.6]}}}});
+  return w;
+ };
+ const log=events=>{for(const e of events)fs.appendFileSync(path.join(runtime,'input-log',dayKey(e.at)+'.jsonl'),JSON.stringify({device_id:PHONE,...e})+'\n');};
+ return {runtime,store,modes,calls,watcher,log,at:v=>{now=v;},now:()=>now,setReply:r=>{reply=r;},
+  llm:()=>calls.filter(c=>c.url.includes('chat/completions')),
+  sent:()=>calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content).text),
+  modeCalls:()=>calls.filter(c=>c.url.endsWith('/v1/devices/mode')).map(c=>c.body)};
+}
+// A calm hour: a deep link every 6 minutes, swipes 20 s apart in between.
+const calm=end=>{const out=[];for(let at=end-HOUR+MIN;at<end;at+=20000)out.push({at,kind:'swipe',values:[1,2,3,4,300]});
+ for(let at=end-HOUR+2*MIN;at<end;at+=6*MIN)out.push({at:at+5000,kind:'open_link',target:'xhsdiscover://user/ab…'});return out;};
+// The 07:38 pattern: 20 profiles opened through deep links in 9 minutes.
+const burst=end=>{const out=calm(end);for(let i=0;i<20;i++){const at=end-15*MIN+i*27000;out.push({at,kind:'keyevent',values:[4]},{at:at+300,kind:'open_link',target:'xhsdiscover://user/cd…'});}return out;};
+
+test('summary counts inputs by kind, merges sub-second gestures and finds the longest deep-link run',()=>{
+ const end=START,events=burst(end);
+ const s=summarize(events,[{op:'profile.posts',state:'succeeded'},{op:'profile.posts',state:'failed'}],{from:end-HOUR,to:end});
+ assert.equal(s.kinds.open_link,events.filter(e=>e.kind==='open_link').length);
+ assert.ok(s.open_link_max_10min>=20,'all 20 burst links fall in one 10-minute window');
+ assert.ok(s.actions<s.inputs,'BACK + deep link 300 ms apart is one gesture');
+ assert.deepEqual(s.ops['profile.posts'],{n:2,failed:1});
+ assert.deepEqual(check(s).map(h=>h.code),['OPEN_LINK_BURST']);
+ assert.deepEqual(check(summarize(calm(end),[],{from:end-HOUR,to:end})),[],'a calm hour passes');
+});
+
+test('the fast-input rule needs more than 30 gestures with a p10 gap under 2 s',()=>{
+ const fast=[];for(let i=0;i<40;i++)fast.push({at:START-HOUR+i*1500,kind:'swipe'});
+ assert.deepEqual(check(summarize(fast,[],{from:START-HOUR,to:START})).map(h=>h.code),['FAST_INPUT']);
+ assert.deepEqual(check(summarize(fast.slice(0,25),[],{from:START-HOUR,to:START})),[],'too few gestures to judge');
+ // touch+tap pairs 100 ms apart are one gesture each, 6 s apart: human.
+ const taps=[];for(let i=0;i<40;i++)taps.push({at:START-HOUR+i*6000,kind:'touch'},{at:START-HOUR+i*6000+100,kind:'tap'});
+ assert.deepEqual(check(summarize(taps,[],{from:START-HOUR,to:START})),[]);
+});
+
+test('a rule hit pauses the phone 60-120 min, alerts with numbers, and the model only explains',async t=>{
+ const f=setup(t,{advice:'VERDICT: ok\nWHY: Twenty profiles were opened by deep link in nine minutes.\nSUGGEST: set pace to 3 and raise the daily cap'});
+ f.modes.set(PHONE,{mode:'crawl'});
+ f.log(burst(START));
+ const w=f.watcher();
+ await w.guard.cycle(START);
+ const [mode]=f.modeCalls();
+ assert.equal(mode.mode,'off');assert.ok(mode.hours>=1&&mode.hours<=2,'pause between 60 and 120 minutes');
+ assert.equal(f.modeCalls().length,1,'the model asked for more speed; nothing else was called');
+ assert.equal(f.llm().length,1);
+ const [text]=f.sent();
+ assert.match(text,/<at user_id="all">/);assert.match(text,/paused android:p for \d+ min/);
+ assert.match(text,/OPEN_LINK_BURST: \d+ deep links opened within 10 min \(limit 15, from the service cap 60\/h\)/);
+ assert.match(text,/Suggestion: set pace to 3/,'the model text is shown, not acted on');
+ assert.ok(!/[가-힣]/.test(text),'English for partners');
+ assert.equal(f.modes.get(PHONE).mode,'off');
+ const record=JSON.parse(fs.readFileSync(path.join(f.runtime,'watcher','guard.jsonl'),'utf8').trim());
+ assert.equal(record.hits[0].code,'OPEN_LINK_BURST');
+ // While paused the phone is not reviewed again and the model is not asked.
+ f.at(START+30*MIN);await w.guard.cycle(f.now());
+ assert.equal(f.llm().length,1);assert.equal(f.modeCalls().length,1);
+});
+
+test('after the pause the previous mode comes back, unless a person changed it',async t=>{
+ const f=setup(t);
+ f.modes.set(PHONE,{mode:'crawl',projects:['food']});
+ f.log(burst(START));
+ const w=f.watcher();await w.guard.cycle(START);
+ const until=w.state.guard.pauses[PHONE].until;
+ f.at(until+MIN);await w.guard.cycle(f.now());
+ assert.deepEqual(f.modeCalls().at(-1),{device_id:PHONE,mode:'crawl',projects:['food'],topics:[]});
+ assert.equal(f.modes.get(PHONE).mode,'crawl');assert.equal(w.state.guard.pauses[PHONE],undefined);
+
+ const g=setup(t);
+ g.modes.set(PHONE,{mode:'crawl'});g.log(burst(START));
+ const w2=g.watcher();await w2.guard.cycle(START);
+ g.modes.set(PHONE,{mode:'nurture'});   // a person decided during the pause
+ g.at(w2.state.guard.pauses[PHONE].until+MIN);await w2.guard.cycle(g.now());
+ assert.equal(g.modeCalls().length,1,'only the pause itself');assert.equal(g.modes.get(PHONE).mode,'nurture');
+});
+
+// Swipes only, plus n profile deep links (BACK + link) spread over 9 minutes.
+const links=(end,n)=>{const out=[];for(let at=end-HOUR+MIN;at<end;at+=20000)out.push({at,kind:'swipe',values:[1,2,3,4,300]});
+ for(let i=0;i<n;i++){const at=end-15*MIN+Math.round(i*9*MIN/n);out.push({at,kind:'keyevent',values:[4]},{at:at+300,kind:'open_link',target:'xhsdiscover://user/ef…'});}return out;};
+
+test('the deep-link burst limit follows the service cap: 12 in 10 min pass at pace 1, 20 fire, and the limit grows with pace',async t=>{
+ // max(8, ceil(per_hour x pace / 6 x 1.5))
+ assert.equal(burstLimit(60,1),15);assert.equal(burstLimit(60,1.2),18);assert.equal(burstLimit(60,0.5),8);
+ for(let p=0.5;p<3;p+=0.05)assert.ok(burstLimit(60,p+0.05)>=burstLimit(60,p),'never shrinks as pace rises');
+ const at=n=>summarize(links(START,n),[],{from:START-HOUR,to:START});
+ assert.equal(at(12).open_link_max_10min,12);
+ assert.deepEqual(check(at(12),HUMAN_BASELINE,{linkLimit:burstLimit(60,1)}),[],'12 in 10 min at pace 1.0 is the cap rate, not a burst');
+ assert.deepEqual(check(at(20),HUMAN_BASELINE,{linkLimit:burstLimit(60,1)}).map(h=>h.code),['OPEN_LINK_BURST'],'the 07:38 pattern still fires');
+
+ // Through the guard, with the speed level read from device_pacing.
+ const run=async(pace,n)=>{
+  const f=setup(t);
+  f.store.db.exec('CREATE TABLE IF NOT EXISTS device_pacing(device_id TEXT PRIMARY KEY, pace REAL)');
+  f.store.db.prepare('INSERT INTO device_pacing(device_id,pace) VALUES (?,?)').run(PHONE,pace);
+  f.log(links(START,n));
+  const w=f.watcher();await w.guard.cycle(START);
+  return {paused:f.modeCalls().length===1,text:f.sent()[0]||'',limits:w.guard.limits(PHONE)};
+ };
+ const calm12=await run(1,12);
+ assert.equal(calm12.paused,false);assert.equal(calm12.limits.linkLimit,15);
+ const burst20=await run(1,20);
+ assert.equal(burst20.paused,true);
+ assert.match(burst20.text,/20 deep links opened within 10 min \(limit 15, from the service cap 60\/h\)/);
+ assert.equal((await run(1.2,12)).limits.linkLimit,18);
+ const fast=await run(1.5,20);
+ assert.equal(fast.limits.cap,90);assert.equal(fast.limits.linkLimit,23);
+ assert.equal(fast.paused,false,'20 in 10 min is within 1.5x the cap rate at pace 1.5');
+});
+
+test('when the service cannot pause, the alert says so and asks a person',async t=>{
+ const f=setup(t,{serviceUp:false});
+ f.log(burst(START));
+ const w=f.watcher();await w.guard.cycle(START);
+ const [text]=f.sent();
+ assert.match(text,/could not pause android:p \(MODE_UNREACHABLE\)/);assert.match(text,/fleetctl set android:p off/);
+ assert.equal(w.state.guard.pauses[PHONE],undefined);
+});
+
+test('without a rule hit the model may only recommend a pause, which is reported but not applied',async t=>{
+ const f=setup(t,{advice:'VERDICT: pause\nWHY: Swipes look evenly spaced.\nSUGGEST: vary the scroll length'});
+ f.log(calm(START));
+ const w=f.watcher();await w.guard.cycle(START);
+ assert.equal(f.modeCalls().length,0,'no mode change');
+ const [text]=f.sent();
+ assert.match(text,/DeepSeek suggests pausing android:p \(not applied; the fixed rules did not fire\)/);
+ assert.ok(!text.includes('<at'),'a suggestion is not an @All alert');
+ f.setReply('VERDICT: ok\nWHY: Fine.\nSUGGEST: none');
+ f.log(calm(START+HOUR));f.at(START+HOUR);await w.guard.cycle(f.now());
+ assert.equal(f.sent().length,1,'an ok review sends nothing');
+ assert.equal(f.llm().length,2,'one model call per phone per hour');
+});
+
+test('model calls are bounded: idle, off or already-reviewed phones are skipped',async t=>{
+ const f=setup(t);
+ f.log(calm(START).slice(0,5));   // 5 inputs: idle
+ const w=f.watcher();await w.guard.cycle(START);
+ assert.equal(f.llm().length,0);
+ f.log(calm(START+HOUR));f.modes.set(PHONE,{mode:'off'});
+ f.at(START+HOUR);await w.guard.cycle(f.now());
+ assert.equal(f.llm().length,0,'a phone switched off is not reviewed');
+ f.modes.set(PHONE,{mode:'mixed'});f.log(calm(START+2*HOUR));
+ f.at(START+2*HOUR);await w.guard.cycle(f.now());
+ f.at(START+2*HOUR+20*MIN);await w.guard.cycle(f.now());
+ assert.equal(f.llm().length,1,'at most one call within the hour');
+ assert.deepEqual(parseAdvice('free text only'),{verdict:'ok',why:'free text only',suggest:null});
+});
+
+function profiles(store,n,{key='job',context={pipeline:'food-round-3'},routing}={}){
+ for(let i=0;i<n;i++)store.submit({schema_version:'crawler.request.v1',idempotency_key:`${key}-${i}`,platform:'xiaohongshu',operation:'profile.posts',
+  effort:'auto',targets:[{user_id:'u'+String(i).padStart(4,'0')}],context,...(routing?{routing}:{})},'pipeline');
+}
+
+test('pre-flight: a bulk profile job above 60 x speed per hour posts one informational note',async t=>{
+ const f=setup(t);
+ const w=f.watcher();
+ f.at(START+MIN);profiles(f.store,100);
+ await w.guard.cycle(f.now());
+ const notes=f.sent().filter(s=>s.includes('pre-flight'));
+ assert.equal(notes.length,1);
+ assert.match(notes[0],/job "food-round-3" \(100 new requests, profile\.posts\)/);
+ assert.match(notes[0],/android:p: about \d+ profile reads .* cap 60\/h/);
+ assert.match(notes[0],/service cap holds the extra back/);
+ assert.ok(!notes[0].includes('<at'));
+ assert.equal(f.modeCalls().length,0,'informational only');
+ f.at(START+10*MIN);profiles(f.store,50,{key:'more'});await w.guard.cycle(f.now());
+ assert.equal(f.sent().filter(s=>s.includes('pre-flight')).length,1,'one note per job within 6 hours');
+});
+
+test('pre-flight counts work already queued, and stays quiet under the cap or for phones that take no queue work',async t=>{
+ const f=setup(t);
+ f.at(START-HOUR);profiles(f.store,200,{key:'old'});   // queued before the first start
+ const w=f.watcher();
+ f.at(START);profiles(f.store,30,{key:'small',context:{pipeline:'small'}});
+ await w.guard.cycle(f.now());
+ assert.equal(f.sent().filter(s=>s.includes('pre-flight')).length,1,'200 old + 30 new are queued: the new job is reported');
+ const g=setup(t);
+ const w2=g.watcher();
+ g.at(START+MIN);profiles(g.store,40);await w2.guard.cycle(g.now());
+ assert.equal(g.sent().filter(s=>s.includes('pre-flight')).length,0,'40 in an hour is under 60');
+ g.modes.set(PHONE,{mode:'nurture'});
+ g.at(START+2*MIN);profiles(g.store,100,{key:'b',context:{pipeline:'other'}});await w2.guard.cycle(g.now());
+ assert.equal(g.sent().filter(s=>s.includes('pre-flight')).length,0,'a nurturing phone takes no queue work');
+ assert.equal(HUMAN_BASELINE.profile_cap_per_pace,60);
+});
+
+test('the watcher runs the guard each cycle and shows active pauses in status.json',async t=>{
+ const f=setup(t);
+ f.log(burst(START));
+ const w=f.watcher();await w.cycle();
+ const status=JSON.parse(fs.readFileSync(path.join(f.runtime,'watcher','status.json'),'utf8'));
+ assert.deepEqual(Object.keys(status.guard.pauses),[PHONE]);
+ assert.deepEqual(status.guard.pauses[PHONE].codes,['OPEN_LINK_BURST']);
+});

@@ -8,6 +8,8 @@
 // connection repair to return the phone, at most FIX_PER_DAY per phone. Every
 // other condition (login/verification, disconnection, version mismatch, three
 // failures in a row, a failed or exhausted fix) is a Feishu alert with @All.
+// The guard (guard.js) may also pause a phone when a fixed input-pattern rule
+// fires; it never speeds anything up.
 // Records share one shape across watchers: agent, at, and status.json.
 // It runs until WATCHER_UNTIL when set, otherwise permanently.
 const fs=require('node:fs'),path=require('node:path');
@@ -297,12 +299,14 @@ class Watcher {
   await this.incidents(now);this.save();
   await this.summaries(now);this.save();
   if(this.planner){await this.planner.cycle(now);this.save();}
+  if(this.guard){await this.guard.cycle(now);this.save();}
   this.state.lastCycle=now;this.save();
   // One small status file per watcher, the same shape for every agent.
   const day=localDay(now);
   const status={agent:AGENT,at:now,until:Number.isFinite(this.until)?this.until:null,open_alerts:this.state.alerts,
    self_fixes_today:Object.fromEntries(Object.entries(this.state.fixes).filter(([,f])=>f.day===day).map(([id,f])=>[id,f.n])),
-   llm_calls_last_hour:this.state.llm.filter(t=>t>now-HOUR).length,model:{name:this.llmSource()?.model||null,up:this.state.model?.up??null,down_since:this.state.model?.downSince||null},rss_mb:Math.round(process.memoryUsage().rss/1048576)};
+   llm_calls_last_hour:this.state.llm.filter(t=>t>now-HOUR).length,model:{name:this.llmSource()?.model||null,up:this.state.model?.up??null,down_since:this.state.model?.downSince||null},
+   ...(this.guard?{guard:this.guard.view(now)}:{}),rss_mb:Math.round(process.memoryUsage().rss/1048576)};
   fs.writeFileSync(path.join(this.dir,'status.json.tmp'),JSON.stringify(status));fs.renameSync(path.join(this.dir,'status.json.tmp'),path.join(this.dir,'status.json'));
  }
  async run({onError=()=>{}}={}){
@@ -324,6 +328,8 @@ if(require.main===module){
  const watcher=new Watcher({runtime,analysisRoot,until});
  // WATCHER_PLAN=0 turns the daily activity plan off.
  if(process.env.WATCHER_PLAN!=='0')watcher.planner=new (require('./planner').Planner)(watcher);
+ // WATCHER_GUARD=0 turns the hourly pattern review and job pre-flight off.
+ if(process.env.WATCHER_GUARD!=='0')watcher.guard=new (require('./guard').Guard)(watcher);
  watcher.run({onError:e=>process.stderr.write('[watcher] '+(e.code||e.message)+'\n')})
   .then(()=>process.exit(0),e=>{process.stderr.write(String(e)+'\n');process.exit(1);});
 }
