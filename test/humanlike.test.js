@@ -263,7 +263,8 @@ test('a login or verification prompt is never acknowledged automatically',async(
 test('pagination stops after two swipes leave the screen unchanged and names the overlay',async()=>{
  const stuck=screen(['笔记','粉丝','允许']);
  const f=fakeAdb([stuck]);
- const nav=new XhsNavigation(f.adb,{guard:()=>{},random:Math.random});
+ // Fixed draw: no 7% thumb-correction swipe, so the count is exact (Math.random made it flaky).
+ const nav=new XhsNavigation(f.adb,{guard:()=>{},random:()=>.5});
  await assert.rejects(nav.nextPage(()=>false,{maxSwipes:12}),{code:'UI_BLOCKED_BY_OVERLAY'});
  assert.equal(f.commands.filter(c=>c[1]==='swipe').length<=4,true);
  assert.equal(f.incidents.at(-1).kind,'ui_blocked');assert.equal(f.incidents.at(-1).overlay,'prompt:允许');
