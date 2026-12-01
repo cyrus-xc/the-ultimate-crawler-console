@@ -1,11 +1,14 @@
-// Foreground Android Chrome clipboard bridge. No desktop clipboard access.
+// Foreground Android browser clipboard bridge (Chrome, or the phone's own
+// browser where Chrome is missing, e.g. MIUI's on the Redmi). No desktop clipboard access.
 const http = require('node:http');
 const { randomBytes } = require('node:crypto');
 const { DevicePause, LABELS } = require('./android_adb');
 // A fixed origin lets Chrome remember the clipboard permission after its first
 // grant; a random port was a new site for every note and asked every time.
 const HELPER_PORT = Number(process.env.PARSE_LINKS_CLIPBOARD_PORT || 38617);
-async function readAndroidClipboard(adb, { port = HELPER_PORT, writeText = null } = {}) {
+const BROWSERS = new Set(['com.android.chrome', 'com.android.browser']);
+async function readAndroidClipboard(adb, { port = HELPER_PORT, writeText = null, browser = adb.clipboardBrowser || 'com.android.chrome' } = {}) {
+  if (!BROWSERS.has(browser)) throw new Error('Unsupported clipboard browser');
   const writing = writeText !== null;
   if (writing && (typeof writeText !== 'string' || !writeText || writeText.length > 8192)) throw new Error('Provide 1–8192 characters');
   const buttonLabel = writing ? '写入搜索文字' : '读取分享链接';
@@ -38,7 +41,7 @@ async function readAndroidClipboard(adb, { port = HELPER_PORT, writeText = null 
   port = server.address().port;
   try {
     await adb.command(['reverse', `tcp:${port}`, `tcp:${port}`]);
-    await adb.shell('am', 'start', '-a', 'android.intent.action.VIEW', '-d', `http://127.0.0.1:${port}/${token}`, '-p', 'com.android.chrome');
+    await adb.shell('am', 'start', '-a', 'android.intent.action.VIEW', '-d', `http://127.0.0.1:${port}/${token}`, '-p', browser);
     // Chrome can return its previous foreground clipboard on an automatic
     // focus/load read. A real button gesture reads the current Android clipboard.
     let ready = false;

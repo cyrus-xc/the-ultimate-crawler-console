@@ -4,7 +4,7 @@ const {randomUUID} = require('node:crypto');
 const {problem} = require('./contract');
 const {describeInput} = require('./input_log');
 
-const PACKAGES = new Set(['com.xingin.xhs', 'com.ss.android.ugc.aweme', 'com.android.chrome']);
+const PACKAGES = new Set(['com.xingin.xhs', 'com.ss.android.ugc.aweme', 'com.android.chrome', 'com.android.browser']);
 const DUMPS = new Set(['/sdcard/handygadgets-ui.xml', '/sdcard/douyin-poi-ui.xml']);
 const XHS_HOSTS = new Set(['xiaohongshu.com', 'www.xiaohongshu.com', 'xhslink.com', 'www.xhslink.com', 'xhslink.cn', 'www.xhslink.cn']);
 const DY_HOSTS = new Set(['douyin.com', 'www.douyin.com', 'v.douyin.com']);
@@ -23,7 +23,8 @@ function navigationUrl(value, pkg, device) {
   let url;
   try { url = new URL(value); } catch { return false; }
   if (url.username || url.password) return false;
-  if (pkg === 'com.android.chrome') {
+  // A browser opens only the local clipboard helper page.
+  if (pkg === 'com.android.chrome' || pkg === 'com.android.browser') {
     return url.protocol === 'http:' && url.hostname === '127.0.0.1' && Number(url.port) === device.clipboard_port && /^\/[a-f0-9]{48}$/.test(url.pathname) && !url.search && !url.hash;
   }
   if (pkg === 'com.xingin.xhs' && url.protocol === 'xhsdiscover:') {

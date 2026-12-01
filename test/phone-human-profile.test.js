@@ -175,3 +175,11 @@ test('the known identity comes from this user_id\'s own stored profile evidence 
  store.rawEvidence={readJson:()=>{throw Object.assign(Error('x'),{code:'RAW_EVIDENCE_UNAVAILABLE'});}};
  assert.equal(c.knownIdentity(id(2)),null);
 });
+
+test('the gateway lets the phone browser (MIUI) open only the local clipboard helper page',()=>{
+ const am=(url,pkg)=>['am','start','-a','android.intent.action.VIEW','-d',url,'-p',pkg];
+ const ok='http://127.0.0.1:38617/'+'a'.repeat(48);
+ for(const pkg of ['com.android.chrome','com.android.browser'])assert.doesNotThrow(()=>allowed(am(ok,pkg)),pkg);
+ assert.throws(()=>allowed(am('https://www.baidu.com/','com.android.browser')),{code:'ADB_COMMAND_UNSUPPORTED'});
+ assert.throws(()=>allowed(am('http://127.0.0.1:38618/'+'a'.repeat(48),'com.android.browser')),{code:'ADB_COMMAND_UNSUPPORTED'});
+});
