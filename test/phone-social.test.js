@@ -10,6 +10,9 @@ const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
 const {nodesFromXml}=require('../android/android_adb');
 const {XhsSocial,runPhoneActivity,validate,normalize,parsers:p,OWNER}=require('../adapters/xhs-phone/social');
 const {Store}=require('../service/store');
+// Every command the fake phone gets must pass the real gateway (a refused one stops the phone).
+const {validateCommand}=require('../service/device_gateway');
+const gated=args=>validateCommand(args.map(String),{clipboard_port:38617});
 
 const XHS='com.xingin.xhs',NICK='一条司康',NOW=Date.parse('2026-11-30T15:45:00Z');
 const FIX=path.join(__dirname,'fixtures','xhs-phone-social');
@@ -47,6 +50,7 @@ class FakePhone{
   rule.do?.(this,n);if(rule.to)this.go(rule.to);
  }
  async shell(...a){
+  gated(["shell",...a]);
   this.log.push(a);
   if(a[0]==='input'&&a[1]==='keyevent')for(const k of a.slice(2))this.key(String(k));
   if(a[0]==='input'&&a[1]==='swipe')this.onSwipe?.(+a[3],+a[5]);
@@ -58,7 +62,7 @@ class FakePhone{
   else if(k==='66')this.onEnter?.();
   else if(k==='62')this.onSpace?.();
  }
- async command(args){this.log.push(['command',...args]);return '';}
+ async command(args){gated(args);this.log.push(['command',...args]);return '';}
  async wait(){}
  count(kind,value){return this.log.filter(e=>e[0]===kind&&(value===undefined||e.includes(value))).length;}
 }

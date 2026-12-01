@@ -8,6 +8,11 @@ const PACKAGES = new Set(['com.xingin.xhs', 'com.ss.android.ugc.aweme', 'com.and
 const DUMPS = new Set(['/sdcard/handygadgets-ui.xml', '/sdcard/douyin-poi-ui.xml']);
 const XHS_HOSTS = new Set(['xiaohongshu.com', 'www.xiaohongshu.com', 'xhslink.com', 'www.xhslink.com', 'xhslink.cn', 'www.xhslink.cn']);
 const DY_HOSTS = new Set(['douyin.com', 'www.douyin.com', 'v.douyin.com']);
+// Photos for a post (or the editor of a topic read) go only to the camera
+// folder under the names social.pushImages gives them, and only from a local
+// image file; nothing else may be pushed, touched, scanned or removed.
+const CAMERA_FILE = /^\/sdcard\/DCIM\/Camera\/IMG_\d{8}_\d{6}_\d{1,2}\.(?:jpe?g|png|webp)$/;
+const LOCAL_IMAGE = /^\/(?!.*\/\.\.?\/)[^\x00-\x1f'"`\\$;|<>]+\.(?:jpe?g|png|webp)$/i;
 const keyOf = lease => `${lease.device_id}:${lease.generation}:${lease.token}`;
 const integer = (value, max=32767) => /^\d+$/.test(value) && Number(value) <= max;
 const unsupported = () => { throw problem('ADB_COMMAND_UNSUPPORTED', 400); };
@@ -48,6 +53,10 @@ function validateCommand(args, device) {
     if (args.length !== 3 || args[2] !== port || ![port, '--remove'].includes(args[1])) unsupported();
     return {args: [...args], binary: false};
   }
+  if (args[0] === 'push') {
+    if (args.length !== 3 || !LOCAL_IMAGE.test(args[1]) || !CAMERA_FILE.test(args[2])) unsupported();
+    return {args: [...args], binary: false};
+  }
   if (args[0] !== 'shell' || args.length < 2) unsupported();
   const words = args.slice(1).map(shellToken), [command, ...rest] = words;
   let valid = false;
@@ -58,7 +67,10 @@ function validateCommand(args, device) {
       (action === 'keyevent' && values.length > 0 && values.length <= 300 && values.every(v => integer(v,1000)));
   } else if (command === 'uiautomator') valid = rest.length === 2 && rest[0] === 'dump' && DUMPS.has(rest[1]);
   else if (command === 'cat') valid = rest.length === 1 && DUMPS.has(rest[0]);
-  else if (command === 'rm') valid = rest.length === 2 && rest[0] === '-f' && DUMPS.has(rest[1]);
+  else if (command === 'rm') valid = rest.length === 2 && rest[0] === '-f' && (DUMPS.has(rest[1]) || CAMERA_FILE.test(rest[1]));
+  else if (command === 'touch') valid = rest.length === 4 && rest[0] === '-m' && rest[1] === '-d' && /^@\d{9,11}$/.test(rest[2]) && CAMERA_FILE.test(rest[3]);
+  else if (command === 'content') valid = rest.length === 5 && rest[0] === 'query' && rest[1] === '--uri' && rest[2] === 'content://media/external/images/media' && rest[3] === '--projection' && rest[4] === '_data:date_modified';
+  else if (command === 'am' && rest[0] === 'broadcast') valid = rest.length === 5 && rest[1] === '-a' && rest[2] === 'android.intent.action.MEDIA_SCANNER_SCAN_FILE' && rest[3] === '-d' && rest[4].startsWith('file://') && CAMERA_FILE.test(rest[4].slice(7));
   else if (command === 'wm') valid = rest.length === 1 && rest[0] === 'size';
   else if (command === 'dumpsys') valid = (rest.length === 2 && rest[0] === 'activity' && rest[1] === 'activities') || (rest.length === 2 && rest[0] === 'package' && PACKAGES.has(rest[1]));
   else if (command === 'pm') valid = (rest.length === 3 && rest[0] === 'list' && rest[1] === 'packages' && PACKAGES.has(rest[2])) || (rest.length === 2 && rest[0] === 'path' && PACKAGES.has(rest[1]));
