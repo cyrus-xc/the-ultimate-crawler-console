@@ -122,3 +122,10 @@ test('with PHONE_ACTIVITY off no phone follows, messages or posts, even when its
  assert.equal(f.calls.filter(c=>c[0]===phone).length,0);
  assert.ok(f.activity.propose('follow',web,{user_id:uid(3),nickname:'w'}).id,'the web account is not gated');
 });
+
+test('PHONE_ACTIVITY can name single phones: a listed phone acts, an unlisted one does not',async t=>{
+ const on=fixture(t,{phoneActivity:new Set([phone])});
+ assert.ok(on.activity.propose('follow',phone,{user_id:uid(5),nickname:'k'}).id);
+ const off=fixture(t,{phoneActivity:new Set(['android:7e9c701e'])});
+ assert.throws(()=>off.activity.propose('follow',phone,{user_id:uid(6),nickname:'k'}),{code:'ACTIVITY_DEVICE_REQUIRED'});
+});

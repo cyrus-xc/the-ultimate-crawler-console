@@ -37,7 +37,8 @@ class WebActivity {
   this.store.db.prepare("UPDATE activities SET kind='post' WHERE kind='publish'").run();
  }
  now(){return this.store.now();}
- capable(d){return !!this.adapters.get(d.id)?.activity&&(d.kind==='web'||d.kind==='android'&&this.phoneActivity);}
+ // phoneActivity: true (every phone) or a Set of phone ids (e.g. a new account waits).
+ capable(d){const on=this.phoneActivity;return !!this.adapters.get(d.id)?.activity&&(d.kind==='web'||d.kind==='android'&&(on===true||on instanceof Set&&on.has(d.id)));}
  device(id){
   const d=this.store.devices().find(x=>x.id===id);
   if(!d||!['web','android'].includes(d.kind)||!this.capable(d))throw problem('ACTIVITY_DEVICE_REQUIRED',404);
