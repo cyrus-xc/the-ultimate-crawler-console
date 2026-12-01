@@ -14,7 +14,9 @@ const {seeded}=require('./pacer');
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const localDay=now=>Math.floor((now+OFFSET)/DAY)*DAY-OFFSET;
 const OWNER='local:web-activity',FOLLOW_TTL=2*DAY;
-const KINDS=new Set(['follow','dm','post']);
+// topics: a phone reads topic suggestions and view counts in the note editor
+// (read only, never published), so it needs no person's approval.
+const KINDS=new Set(['follow','dm','post','topics']);
 const ALIAS={publish:'post'};
 const clock=t=>{const [h,m]=String(t).split(':').map(Number);return (h*60+m)*MIN;};
 function loadPlan(file=path.join(__dirname,'..','config','activity.json')){try{return JSON.parse(fs.readFileSync(file,'utf8'));}catch{return {devices:{}};}}
@@ -64,11 +66,18 @@ class WebActivity {
    const seen=this.store.db.prepare(`SELECT id FROM activities WHERE kind='follow' AND json_extract(payload,'$.user_id')=? AND state NOT IN ('failed','expired')`).get(payload.user_id);
    if(seen)return this.get(seen.id);
   }
+  if(kind==='topics'){
+   if(d.kind!=='android')throw problem('ACTIVITY_UNSUPPORTED',400);
+   if(!Array.isArray(payload?.seeds)||!payload.seeds.length||payload.seeds.length>12||payload.seeds.some(t=>typeof t!=='string'||!/^[^#\s]{1,20}$/.test(t))||typeof payload?.image!=='string'||!payload.image)
+    throw problem('ACTIVITY_PAYLOAD_INVALID',400);
+   const open=this.store.db.prepare(`SELECT id FROM activities WHERE kind='topics' AND state IN ('proposed','approved')`).get();
+   if(open)return this.get(open.id);
+  }
   if(kind==='post'&&!(typeof payload?.title==='string'&&typeof payload?.content==='string'&&Array.isArray(payload?.images)&&payload.images.length))
    throw problem('ACTIVITY_PAYLOAD_INVALID',400);
   const now=this.now();
-  const id=this.store.db.prepare(`INSERT INTO activities(kind,device_id,payload,state,note,created,auto_at) VALUES (?,?,?,'proposed',?,?,?)`)
-   .run(kind,deviceId,JSON.stringify(payload),note,now,kind==='follow'?now+this.followNoticeMs:null).lastInsertRowid;
+  const id=this.store.db.prepare(`INSERT INTO activities(kind,device_id,payload,state,note,created,auto_at) VALUES (?,?,?,?,?,?,?)`)
+   .run(kind,deviceId,JSON.stringify(payload),kind==='topics'?'approved':'proposed',note,now,kind==='follow'?now+this.followNoticeMs:null).lastInsertRowid;
   this.store.event(null,'activity.proposed',{activity_id:Number(id),kind,device_id:deviceId});
   return this.get(id);
  }
@@ -143,6 +152,8 @@ class WebActivity {
   // Replies a person wrote go out first, whenever the account is on.
   const reply=first('dm',"AND json_extract(payload,'$.reply')=1");
   if(reply)return {kind:'dm',activity:this.get(reply.id)};
+  // A topic read waits for the phone's active hours, then goes before the rest.
+  if(active){const tp=first('topics');if(tp)return {kind:'topics',activity:this.get(tp.id)};}
   // Check the inbox now and then once messages were sent.
   const sent=this.store.db.prepare(`SELECT count(*) n FROM activities WHERE kind='dm' AND device_id=? AND state='done'`).get(deviceId).n;
   if(sent){
@@ -247,6 +258,7 @@ class WebActivity {
      // more is refused before XHS is reached (INVALID_USER_ID, 12-01 12:29).
      const body=a.kind==='follow'?{user_id:p.user_id,...(device.kind==='android'?{nickname:p.nickname,read_notes:3}:{}),...(p.xsec_token?{xsec_token:p.xsec_token}:{})}:
       a.kind==='dm'?{user_id:p.user_id,nickname:p.nickname,message:p.message}:
+      a.kind==='topics'?{seeds:p.seeds,image:p.image}:
       {title:p.title,content:p.content,tags:p.tags||[],images:p.images,visibility:p.visibility||'',
        // Only an approved post reaches here; the phone refuses to publish without this.
        ...(device.kind==='android'?{confirm_publish:true}:{})};

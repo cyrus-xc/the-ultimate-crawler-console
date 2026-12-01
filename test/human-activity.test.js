@@ -155,3 +155,19 @@ test('PHONE_ACTIVITY can name single phones: a listed phone acts, an unlisted on
  const off=fixture(t,{phoneActivity:new Set(['android:7e9c701e'])});
  assert.throws(()=>off.activity.propose('follow',phone,{user_id:uid(6),nickname:'k'}),{code:'ACTIVITY_DEVICE_REQUIRED'});
 });
+
+test('a topic read runs on a phone without approval, never on the web account, and only one at a time',async t=>{
+ const f=fixture(t);
+ assert.throws(()=>f.activity.propose('topics',web,{seeds:['上海美食'],image:'/x/a.jpg'}),{code:'ACTIVITY_UNSUPPORTED'});
+ assert.throws(()=>f.activity.propose('topics',phone,{seeds:['上海 美食'],image:'/x/a.jpg'}),{code:'ACTIVITY_PAYLOAD_INVALID'});
+ const a=f.activity.propose('topics',phone,{seeds:['上海美食','上海咖啡'],image:'/x/a.jpg'});
+ assert.equal(a.state,'approved');
+ assert.equal(f.activity.propose('topics',phone,{seeds:['上海日料'],image:'/x/b.jpg'}).id,a.id,'one open read at a time');
+ f.set(localDay(f.now())+22*HOUR);
+ const job=f.activity.due(phone,f.now(),{phone:true});
+ assert.equal(job?.kind,'topics');
+ f.activity.run(f.store.devices().find(d=>d.id===phone),job,5*MIN);await settle(f.activity);
+ const call=f.calls.find(c=>c[1]==='/topics');
+ assert.deepEqual(call[2],{seeds:['上海美食','上海咖啡'],image:'/x/a.jpg'});
+ assert.equal(f.activity.get(a.id).state,'done');
+});

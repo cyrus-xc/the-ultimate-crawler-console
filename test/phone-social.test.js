@@ -496,3 +496,27 @@ test('PhoneConsumer exposes activity() through the same transport factory',async
  assert.deepEqual(data.threads.map(t=>t.nickname),['点点']);
  assert.equal(normalize({code:'XHS_ACCESS_RESTRICTED'}).scope,'platform');
 });
+
+// ---- topic suggestions (read only) ------------------------------------------------
+test('topics reads tag suggestions with view counts in the editor, deletes what it typed and never publishes',async t=>{
+ const phone=publishWorld();
+ const key=phone.key.bind(phone);
+ phone.key=k=>{if(k==='67'&&phone.current==='editor'){phone.state.content=phone.state.content.slice(0,-1);phone.state.suggest=/#上海美食$/.test(phone.state.content);}else key(k);};
+ const {s}=social(phone);
+ s.pickImages=async()=>{phone.go('editor');return phone.render();};
+ const [image]=images(t,1);
+ const r=await s.run('/topics',{seeds:['上海美食','上海咖啡'],image});
+ assert.deepEqual(r.tags.map(x=>[x.tag,x.views,x.seed]),[['上海美食',6310000000,'上海美食'],['上海美食探店',440000000,'上海美食'],['上海美食推荐',310000000,'上海美食'],['上海美食攻略',210000000,'上海美食']]);
+ assert.equal(phone.state.content,'','everything typed was deleted');
+ assert.equal(phone.state.publishTaps,undefined,'发笔记 never tapped');
+ assert.ok(!phone.log.some(e=>e[0]==='input'&&e[1]==='keyevent'&&e.slice(2).some(k=>['19','20','21','22','23','61','66'].includes(String(k)))),'no DPAD/ENTER/TAB');
+ const pushed=phone.log.filter(e=>e[0]==='command'&&e[1]==='push').map(e=>e[3]);
+ assert.equal(pushed.length,1);assert.deepEqual(phone.log.filter(e=>e[0]==='rm').map(e=>e[2]),pushed,'the photo is removed again');
+ assert.throws(()=>validate('/topics',{seeds:['上海 美食'],image}),{code:'INVALID_TOPIC_SEEDS'});
+ assert.throws(()=>validate('/topics',{seeds:[],image}),{code:'INVALID_TOPIC_SEEDS'});
+});
+
+test('topic counts parse 亿/万/plain forms',()=>{
+ assert.equal(p.topicViews('63.1亿浏览'),6310000000);assert.equal(p.topicViews('3456.7万浏览'),34567000);
+ assert.equal(p.topicViews('8899浏览'),8899);assert.equal(p.topicViews('上海美食'),null);
+});

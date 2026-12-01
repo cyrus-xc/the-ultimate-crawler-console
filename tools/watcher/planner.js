@@ -23,6 +23,10 @@ const ACCOUNTS=[WEB,'android:7e9c701e','android:c7dee0b3'];
 // days later. The web account follows only very large creators, as a fan would.
 const DM_ACCOUNTS=new Set(['android:7e9c701e','android:c7dee0b3']);
 const FAN_FOLLOW_MIN=1e6;
+// Monthly topic read: a phone types each seed as a #tag in the note editor and
+// reads the suggestions with their view counts (never publishes). The top 30
+// with 1M+ views become the crawl tags (xhs-analysis reads latest.json).
+const TOPICS_EVERY=30*DAY,TOPIC_MIN_VIEWS=1e6,TOPIC_KEEP=30;
 // Waiting follows kept per account (its daily average + a little).
 const BUFFER={[WEB]:7,'android:7e9c701e':5,'android:c7dee0b3':5};
 const hash=key=>{let h=2166136261;for(const c of key){h^=c.charCodeAt(0);h=Math.imul(h,16777619);}return (h>>>0)/4294967296;};
@@ -30,8 +34,8 @@ const hash=key=>{let h=2166136261;for(const c of key){h^=c.charCodeAt(0);h=Math.
 const noteTitle=c=>{const notes=c.recent_notes||[];const n=notes.find(x=>x.food&&x.title)||notes.find(x=>x.title);return n?.title||null;};
 
 class Planner {
- constructor(watcher,{publishRoot=process.env.XHS_PUBLISH_ROOT||path.join(process.env.HOME||'.','xhs-posts'),templatesFile=path.join(__dirname,'..','..','config','dm_templates.json')}={}){
-  this.w=watcher;this.publishRoot=publishRoot;this.templatesFile=templatesFile;
+ constructor(watcher,{publishRoot=process.env.XHS_PUBLISH_ROOT||path.join(process.env.HOME||'.','xhs-posts'),templatesFile=path.join(__dirname,'..','..','config','dm_templates.json'),seedsFile=path.join(__dirname,'..','..','config','topic_seeds.json')}={}){
+  this.w=watcher;this.publishRoot=publishRoot;this.templatesFile=templatesFile;this.seedsFile=seedsFile;
   const s=watcher.state;s.plan=s.plan||{days:{},drafted:{},feishuCursor:null};
  }
  get state(){return this.w.state.plan;}
@@ -182,8 +186,48 @@ class Planner {
   }
   return n;
  }
+ // Any photo we already have (draft or inbox) to open the editor with.
+ anyPhoto(){
+  const walk=(dir,depth)=>{let list=[];try{list=fs.readdirSync(dir,{withFileTypes:true});}catch{return null;}
+   for(const e of list.sort((a,b)=>a.name.localeCompare(b.name))){const f=path.join(dir,e.name);
+    if(e.isFile()&&IMAGE.test(e.name))return f;
+    if(e.isDirectory()&&depth<3){const x=walk(f,depth+1);if(x)return x;}}
+   return null;};
+  return walk(this.publishRoot,0);
+ }
+ async topics(now){
+  const s=this.state;s.topics=s.topics||{written:0};
+  let acts=[];
+  try{acts=(await this.api('GET','/v1/activities?kind=topics&limit=50')).activities;}catch(e){return;}
+  // A finished read newer than the last one written becomes latest.json.
+  const done=acts.filter(a=>a.state==='done'&&a.id>s.topics.written).sort((a,b)=>b.id-a.id)[0];
+  if(done){
+   const tags=(done.result?.tags||[]).filter(t=>t.views>=TOPIC_MIN_VIEWS).sort((a,b)=>b.views-a.views).slice(0,TOPIC_KEEP);
+   const dir=path.join(this.w.analysisRoot,'runtime','topic-tags');fs.mkdirSync(dir,{recursive:true});
+   const file={collected_at:done.done_at,device_id:done.device_id,activity_id:done.id,seen:(done.result?.tags||[]).length,tags};
+   fs.writeFileSync(path.join(dir,'latest.json.tmp'),JSON.stringify(file,null,1));fs.renameSync(path.join(dir,'latest.json.tmp'),path.join(dir,'latest.json'));
+   fs.writeFileSync(path.join(dir,'topics-'+done.id+'.json'),JSON.stringify(file,null,1));
+   s.topics.written=done.id;
+   const fmt=v=>v>=1e8?(v/1e8).toFixed(1)+'亿':Math.round(v/1e4)+'万';
+   const text=`Topic tags refreshed: ${tags.length} tags with 1M+ views (of ${file.seen} seen). Top: ${tags.slice(0,8).map(t=>t.tag+' '+fmt(t.views)).join(', ')}`;
+   this.w.journal('topic tags',text);await this.w.feishu?.(text);
+  }
+  const last=Math.max(0,...acts.filter(a=>a.state==='done').map(a=>a.done_at||0));
+  if(acts.some(a=>['proposed','approved'].includes(a.state))||now-last<TOPICS_EVERY)return;
+  // Not more than one try a day after a failure.
+  const failed=Math.max(0,...acts.filter(a=>a.state==='failed').map(a=>a.done_at||0));
+  if(now-failed<DAY)return;
+  let seeds=[];try{seeds=JSON.parse(fs.readFileSync(this.seedsFile,'utf8')).filter(t=>typeof t==='string').slice(0,12);}catch{}
+  const image=this.anyPhoto();
+  if(!seeds.length||!image){this.w.journal('topic read skipped',!seeds.length?'TOPIC_SEEDS_MISSING':'TOPIC_PHOTO_MISSING');return;}
+  for(const id of DM_ACCOUNTS){
+   try{await this.api('POST','/v1/activities',{kind:'topics',device_id:id,payload:{seeds,image},note:'monthly topic read'});return;}
+   catch(e){if(e.code!=='ACTIVITY_DEVICE_REQUIRED'){this.w.journal('topic read failed',String(e.code));return;}}
+  }
+ }
  async cycle(now){
   try{await this.daily(now);}catch(e){this.w.journal('activity plan failed',String(e.code||e.message));}
+  try{await this.topics(now);}catch(e){this.w.journal('topic read failed',String(e.code||e.message));}
   try{await this.approvals();}catch{}
  }
 }

@@ -118,3 +118,19 @@ test('a creator the web account followed gets no DM draft: only phones can messa
  const r=await f.planner.daily(day+10*HOUR);
  assert.equal(r.dms,0);assert.equal(f.posted.filter(p=>p.kind==='dm').length,0);
 });
+
+test('monthly topic read: proposed on a phone with a photo we have, and a finished read becomes latest.json (1M+, top 30)',async t=>{
+ const f=fixture(t);
+ const seeds=path.join(f.planner.w.analysisRoot,'..','seeds.json');fs.writeFileSync(seeds,JSON.stringify(['上海美食','上海咖啡']));f.planner.seedsFile=seeds;
+ f.planner.w.feishu=async()=>true;
+ await f.planner.topics(day+10*HOUR);
+ const prop=f.posted.find(p=>p.kind==='topics');
+ assert.equal(prop.device_id,'android:7e9c701e');assert.deepEqual(prop.payload.seeds,['上海美食','上海咖啡']);assert.match(prop.payload.image,/\.jpg$/);
+ const tags=[...Array.from({length:35},(_,i)=>({tag:'t'+i,views:2e6+i*1e6,seed:'上海美食'})),{tag:'small',views:5e5,seed:'上海咖啡'}];
+ f.setActs([{id:9,kind:'topics',device_id:'android:7e9c701e',state:'done',done_at:day+11*HOUR,result:{tags}}]);
+ f.posted.length=0;
+ await f.planner.topics(day+12*HOUR);
+ const file=JSON.parse(fs.readFileSync(path.join(f.planner.w.analysisRoot,'runtime','topic-tags','latest.json'),'utf8'));
+ assert.equal(file.tags.length,30);assert.equal(file.tags[0].tag,'t34');assert.ok(file.tags.every(x=>x.views>=1e6));
+ assert.equal(f.posted.filter(p=>p.kind==='topics').length,0,'not again within 30 days');
+});

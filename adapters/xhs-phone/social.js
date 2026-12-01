@@ -12,7 +12,7 @@ const {knownIdentity}=require('./identity');
 
 const XHS='com.xingin.xhs';
 const OWNER='local:phone-activity';
-const ROUTES=['/follow','/dm','/inbox','/thread','/publish'];
+const ROUTES=['/follow','/dm','/inbox','/thread','/publish','/topics'];
 const fail=(code,scope='item',detail)=>{throw Object.assign(Error(code),{code,scope,...(detail?{detail:String(detail).slice(0,300)}:{})});};
 
 // ---- geometry ---------------------------------------------------------------
@@ -197,6 +197,19 @@ function pickerTiles(nodes){
   const mark=circle&&nodes.find(n=>n.selected==='true'&&/^\d+$/.test(label(n))&&inside(rect(n),rect(circle)));
   return {tile,circle,order:mark?+label(mark):null};});
 }
+// Topic suggestions under the editor while a #tag is typed: "上海美食" + "12.3亿浏览".
+const topicViews=t=>{const m=String(t||'').replace(/\s/g,'').match(/^([\d.]+)(亿|万|w|W|k|K)?次?浏览$/);if(!m)return null;return Math.round(Number(m[1])*({亿:1e8,万:1e4,w:1e4,W:1e4,k:1e3,K:1e3}[m[2]]||1));};
+// Rows are plain TextViews (real dump, 12-01): the name on the left, the
+// count on the right, the name's box spanning the count's line.
+function topicRows(nodes){
+ const out=[];
+ for(const v of nodes.filter(n=>topicViews(label(n))!==null)){
+  const rv=rect(v),cy=(rv[1]+rv[3])/2;
+  const name=nodes.find(n=>/TextView$/.test(n.class||'')&&n!==v&&label(n)&&topicViews(label(n))===null&&rect(n)&&rect(n)[2]<=rv[0]&&rect(n)[1]<=cy&&rect(n)[3]>=cy);
+  if(name)out.push({tag:label(name).replace(/^#/,'').trim(),views:topicViews(label(v)),box:[rect(name)[0],rect(name)[1],rv[2],rect(name)[3]]});
+ }
+ return out;
+}
 const editorFields=nodes=>{const edits=nodes.filter(n=>/EditText$/.test(n.class||'')).sort((a,b)=>rect(a)[1]-rect(b)[1]);return {title:edits[0]||null,content:edits[1]||null};};
 const editorText=(node,hint)=>{const v=String(node?.text||'');return v===hint?'':v;};
 const normalizeText=s=>String(s||'').replace(/\r/g,'').replace(/[ \t]+\n/g,'\n').trim();
@@ -208,6 +221,10 @@ function validate(route,body){
  if(!body||typeof body!=='object'||Array.isArray(body))fail('INVALID_ACTIVITY');
  const nick=()=>{if(typeof body.nickname!=='string'||!body.nickname.trim()||body.nickname.length>64)fail('NICKNAME_REQUIRED');};
  if(body.user_id!==undefined&&!/^[a-f0-9]{24}$/.test(body.user_id))fail('INVALID_USER_ID');
+ if(route==='/topics'){
+  if(!Array.isArray(body.seeds)||!body.seeds.length||body.seeds.length>12||body.seeds.some(t=>typeof t!=='string'||!/^[^#\s]{1,20}$/.test(t)))fail('INVALID_TOPIC_SEEDS');
+  if(typeof body.image!=='string'||!body.image)fail('INVALID_ACTIVITY');
+ }
  if(route==='/follow'){nick();if(body.read_notes!==undefined&&(!Number.isInteger(body.read_notes)||body.read_notes<0||body.read_notes>6))fail('INVALID_READ_NOTES');}
  if(route==='/dm'){
   nick();
@@ -647,8 +664,42 @@ class XhsSocial {
    if(!published){await this.discard().catch(()=>{});await this.removeImages(remote).catch(()=>{});}
   }
  }
+ // Read topic suggestions and their view counts in the note editor, then
+ // leave without saving: nothing is ever published from here.
+ async topics({seeds,image}){
+  if(this.searchInput!=='clipboard')fail('PHONE_TEXT_INPUT_UNSUPPORTED');
+  const remote=await this.pushImages([image]);
+  const found=new Map(),content=n=>editorFields(n).content;
+  try{
+   await this.pickImages(1);
+   await this.pause(2000,6000);
+   for(const [i,seed] of seeds.entries()){
+    await this.pause(1500,4500);
+    const text='#'+seed;
+    await this.paste(text,content,{toEnd:i>0});
+    await this.pause(900,2000);
+    let nodes=await this.ui(),seen=0;
+    // The list shows ~4 rows; scroll it (inside the list only) up to twice.
+    for(let page=0;page<3;page++){
+     const rows=topicRows(nodes);let fresh=0;
+     for(const {box,...r} of rows)if(!found.has(r.tag)){found.set(r.tag,{...r,seed});fresh++;}
+     seen+=rows.length;
+     if(page===2||rows.length<3||!fresh)break;
+     const top=Math.min(...rows.map(x=>x.box[1])),bottom=Math.max(...rows.map(x=>x.box[3])),x=Math.round(rows[0].box[0]+this.between(60,260));
+     this.guard();await this.adb.shell('input','swipe',...[x,bottom-this.between(30,60),x+this.between(-20,20),top+this.between(20,50)].map(Math.round),String(Math.round(this.between(300,600))));
+     await this.pause(700,1500);nodes=await this.ui();
+    }
+    this.trace.push('topics:'+seen);
+    await this.pause(800,2500);
+    // Delete only what was typed, one character at a time, inside the field.
+    await this.keysInto(content,Array([...text].length).fill(67),'TOPICS_FOCUS_LOST');
+   }
+  }finally{await this.discard().catch(()=>{});await this.removeImages(remote).catch(()=>{});}
+  return {tags:[...found.values()]};
+ }
  async run(route,body){
   validate(route,body);
+  if(route==='/topics')return this.topics(body);
   if(route==='/follow')return this.follow(body);
   if(route==='/dm')return this.dm(body);
   if(route==='/inbox')return this.inbox(body);
@@ -700,4 +751,4 @@ async function runPhoneActivity({store,gateway,deviceId,transportFactory,searchI
  }
 }
 module.exports={XhsSocial,runPhoneActivity,validate,normalize,ROUTES,OWNER,
- parsers:{onProfile,userRows,profileControls,followState,noteCards,inboxThreads,chatMessages,sendButton,pickerTiles,editorFields,parseXhsTime,isProfile,isNote,isInbox,isChat,isEditor,isPicker,isHome}};
+ parsers:{topicRows,topicViews,onProfile,userRows,profileControls,followState,noteCards,inboxThreads,chatMessages,sendButton,pickerTiles,editorFields,parseXhsTime,isProfile,isNote,isInbox,isChat,isEditor,isPicker,isHome}};
