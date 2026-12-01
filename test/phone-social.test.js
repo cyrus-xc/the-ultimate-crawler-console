@@ -520,3 +520,14 @@ test('topic counts parse 亿/万/plain forms',()=>{
  assert.equal(p.topicViews('63.1亿浏览'),6310000000);assert.equal(p.topicViews('3456.7万浏览'),34567000);
  assert.equal(p.topicViews('8899浏览'),8899);assert.equal(p.topicViews('上海美食'),null);
 });
+
+test('a phone that searches by link but has the clipboard helper can still type (textInput)',async t=>{
+ const phone=publishWorld();
+ const key=phone.key.bind(phone);
+ phone.key=k=>{if(k==='67'&&phone.current==='editor'){phone.state.content=phone.state.content.slice(0,-1);phone.state.suggest=/#上海美食$/.test(phone.state.content);}else key(k);};
+ const {s}=social(phone,{searchInput:'deeplink',textInput:true});
+ s.pickImages=async()=>{phone.go('editor');return phone.render();};
+ const [image]=images(t,1);
+ assert.equal((await s.run('/topics',{seeds:['上海美食'],image})).tags.length,4);
+ await assert.rejects(social(publishWorld(),{searchInput:'deeplink'}).s.run('/topics',{seeds:['上海美食'],image}),{code:'PHONE_TEXT_INPUT_UNSUPPORTED'});
+});

@@ -63,7 +63,7 @@ async function start({env=process.env,listen=true}={}){
     store.register({id:device.id,kind:'android',serial:device.serial,capabilities:[...device.capabilities,...(configured.douyin_poi?[{platform:'douyin',operation:'place.posts'}]:[]),...utilityCapabilities]});
     adapters.set(device.id,{phoneMultiplex:true,version:xhs.version+'+douyin-poi',execute:ctx=>(ctx.claim.payload.operation==='place.search'||ctx.claim.payload.params.native_request?.representation==='ui_identity'||ctx.claim.payload.params.native_request?.kind==='location_page'?utility:ctx.claim.payload.platform==='douyin'?douyin:xhs).execute(ctx),// Follow/DM/publish on phones stay off until PHONE_ACTIVITY=1 (supervised smoke first).
       // No clipboard helper (Redmi: no Chrome) = no Chinese text: no DM, post or topic read.
-      textInput:xhs.searchInput!=='deeplink',
+      textInput:xhs.textInput!==false,
       activity:env.PHONE_ACTIVITY==='1'&&typeof xhs.activity==='function'?(...args)=>xhs.activity(...args):undefined,close:async()=>{await xhs.close?.();await douyin.close?.();}});
    }
   };

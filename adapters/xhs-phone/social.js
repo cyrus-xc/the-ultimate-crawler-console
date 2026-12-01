@@ -255,9 +255,12 @@ function validate(route,body){
 }
 
 class XhsSocial {
- constructor(adb,{guard=()=>{},random=Math.random,signal,sleep,writeClipboard=writeAndroidClipboard,clipboardPort,searchInput='clipboard',nav,now=Date.now,identify=()=>null}={}){
+ constructor(adb,{guard=()=>{},random=Math.random,signal,sleep,writeClipboard=writeAndroidClipboard,clipboardPort,searchInput='clipboard',textInput=searchInput==='clipboard',nav,now=Date.now,identify=()=>null}={}){
   this.identify=identify;this.adb=adb;this.guard=guard;this.random=random;this.signal=signal;this.writeClipboard=writeClipboard;this.now=now;
   this.clipboardPort=clipboardPort??adb.clipboardPort;this.searchInput=searchInput;
+  // Chinese text (DM, post, topics) goes through the clipboard helper; a phone
+  // can have it even when its searches use the XHS search link.
+  this.textInput=textInput;
   this.nav=nav||new XhsNavigation(adb,{guard:async()=>guard(),writeClipboard,clipboardPort:this.clipboardPort,random,searchInput});
   this.sleep=sleep||(ms=>new Promise((resolve,reject)=>{
    const done=()=>{clearTimeout(timer);reject(signal.reason||Object.assign(Error('STOP_REQUESTED'),{code:'STOP_REQUESTED'}));};
@@ -454,7 +457,7 @@ class XhsSocial {
   return nodes;
  }
  async dm({nickname,message,dry_run=false}){
-  if(this.searchInput!=='clipboard')fail('PHONE_TEXT_INPUT_UNSUPPORTED');
+  if(!this.textInput)fail('PHONE_TEXT_INPUT_UNSUPPORTED');
   let nodes=await this.openChat(nickname);
   const wanted=normalizeText(message);
   // A retry after an uncertain send must not send twice.
@@ -644,7 +647,7 @@ class XhsSocial {
   return false;
  }
  async publish({title,content,tags=[],images,dry_run=false}){
-  if(this.searchInput!=='clipboard')fail('PHONE_TEXT_INPUT_UNSUPPORTED');
+  if(!this.textInput)fail('PHONE_TEXT_INPUT_UNSUPPORTED');
   const remote=await this.pushImages(images);
   this.trace.push('images_pushed');
   let published=false;
@@ -667,7 +670,7 @@ class XhsSocial {
  // Read topic suggestions and their view counts in the note editor, then
  // leave without saving: nothing is ever published from here.
  async topics({seeds,image}){
-  if(this.searchInput!=='clipboard')fail('PHONE_TEXT_INPUT_UNSUPPORTED');
+  if(!this.textInput)fail('PHONE_TEXT_INPUT_UNSUPPORTED');
   const remote=await this.pushImages([image]);
   const found=new Map(),content=n=>editorFields(n).content;
   try{
@@ -721,7 +724,7 @@ function normalize(error){
 }
 // One activity under a lease: the caller's (as WebActivity holds one) or an
 // external lease taken and released here.
-async function runPhoneActivity({store,gateway,deviceId,transportFactory,searchInput='clipboard',socialFactory},route,body,{guard=()=>{},signal,lease:given,random=Math.random,sleep}={}){
+async function runPhoneActivity({store,gateway,deviceId,transportFactory,searchInput='clipboard',textInput=searchInput==='clipboard',socialFactory},route,body,{guard=()=>{},signal,lease:given,random=Math.random,sleep}={}){
  try{validate(route,body);}catch(error){throw normalize(error);}
  let lease=given,heartbeat;const internal=new AbortController();
  if(!lease){
@@ -735,7 +738,7 @@ async function runPhoneActivity({store,gateway,deviceId,transportFactory,searchI
  }};
  try{
   const adb=transportFactory({gateway,store,claim:{device_id:deviceId,lease},context});
-  const social=(socialFactory||((a,o)=>new XhsSocial(a,o)))(adb,{guard:context.guard,random,signal:merged,sleep,searchInput,clipboardPort:adb.clipboardPort,identify:userId=>knownIdentity(store,userId)});
+  const social=(socialFactory||((a,o)=>new XhsSocial(a,o)))(adb,{guard:context.guard,random,signal:merged,sleep,searchInput,textInput,clipboardPort:adb.clipboardPort,identify:userId=>knownIdentity(store,userId)});
   const data=await social.run(route,body);
   context.guard();
   return data;

@@ -100,7 +100,7 @@ class PhoneConsumer {
   this.capture=capture||(options=>this.observer.capture(options));this.transportFactory=clipboardBrowser?(...a)=>Object.assign(transportFactory(...a),{clipboardBrowser}):transportFactory;this.timeoutSeconds=timeoutSeconds;this.verifiedOperations=new Set(verifiedOperations);
   this.runtimeFactory=runtimeFactory||((adb,cleanup)=>new PhoneRuntime(adb,{binary,sha256,contract:this.contract,cleanupAdb:cleanup,state:this.runtimeState}));
   this.navFactory=navFactory||((adb,guard)=>new XhsNavigation(adb,{guard,clipboardPort:adb.clipboardPort,searchInput,random:this.random,locator:new UiLocator({serial:adb.serial,appVersion:this.contract.version,root:selectorRoot})}));
-  this.version=VERSION;this.searchInput=searchInput;
+  this.version=VERSION;this.searchInput=searchInput;this.textInput=searchInput==='clipboard'||!!clipboardBrowser;
  }
  // Profile reads look like a person's visits. Habits are drawn per session
  // (a pause of 20+ minutes starts a new one), choices per profile.
@@ -141,7 +141,7 @@ class PhoneConsumer {
  // Human activity (/follow, /dm, /inbox, /thread, /publish) on this phone,
  // under the caller's lease or an external one taken for the call.
  async activity(route,body={},options={}){
-  return require('./social').runPhoneActivity({store:this.store,gateway:this.gateway,deviceId:this.deviceId,transportFactory:this.transportFactory,searchInput:this.searchInput},route,body,options);
+  return require('./social').runPhoneActivity({store:this.store,gateway:this.gateway,deviceId:this.deviceId,transportFactory:this.transportFactory,searchInput:this.searchInput,textInput:this.textInput},route,body,options);
  }
  async execute(context){
   const {claim}=context,{operation,params,limits}=claim.payload;
