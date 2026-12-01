@@ -4,7 +4,7 @@ const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {Store}=require('../service/store');
 const {DeviceModes}=require('../service/device_modes');
 const {Watcher}=require('../tools/watcher/watcher');
-const {Guard,summarize,check,parseAdvice,HUMAN_BASELINE}=require('../tools/watcher/guard');
+const {Guard,summarize,check,parseAdvice,HUMAN_BASELINE,burstLimit}=require('../tools/watcher/guard');
 const {dayKey}=require('../service/input_log');
 
 const MIN=60000,HOUR=60*MIN,PHONE='android:p';
@@ -35,7 +35,7 @@ function setup(t,{advice='VERDICT: ok\nWHY: Normal browsing.\nSUGGEST: none',ser
  };
  const watcher=()=>{
   const w=new Watcher({runtime,analysisRoot:analysis,now:()=>now,fetchImpl,service:{url:'http://svc',token:'k'}});
-  w.guard=new Guard(w,{profile:{android:{gap_s:{median:8}}}});
+  w.guard=new Guard(w,{profile:{android:{gap_s:{median:8},rate:{ops:['profile.get','profile.posts'],per_hour:60,spread:[0.4,1.6]}}}});
   return w;
  };
  const log=events=>{for(const e of events)fs.appendFileSync(path.join(runtime,'input-log',dayKey(e.at)+'.jsonl'),JSON.stringify({device_id:PHONE,...e})+'\n');};
@@ -82,7 +82,7 @@ test('a rule hit pauses the phone 60-120 min, alerts with numbers, and the model
  assert.equal(f.llm().length,1);
  const [text]=f.sent();
  assert.match(text,/<at user_id="all">/);assert.match(text,/paused android:p for \d+ min/);
- assert.match(text,/OPEN_LINK_BURST: \d+ deep links opened within 10 min \(limit 8\)/);
+ assert.match(text,/OPEN_LINK_BURST: \d+ deep links opened within 10 min \(limit 15, from the service cap 60\/h\)/);
  assert.match(text,/Suggestion: set pace to 3/,'the model text is shown, not acted on');
  assert.ok(!/[가-힣]/.test(text),'English for partners');
  assert.equal(f.modes.get(PHONE).mode,'off');
@@ -109,6 +109,39 @@ test('after the pause the previous mode comes back, unless a person changed it',
  g.modes.set(PHONE,{mode:'nurture'});   // a person decided during the pause
  g.at(w2.state.guard.pauses[PHONE].until+MIN);await w2.guard.cycle(g.now());
  assert.equal(g.modeCalls().length,1,'only the pause itself');assert.equal(g.modes.get(PHONE).mode,'nurture');
+});
+
+// Swipes only, plus n profile deep links (BACK + link) spread over 9 minutes.
+const links=(end,n)=>{const out=[];for(let at=end-HOUR+MIN;at<end;at+=20000)out.push({at,kind:'swipe',values:[1,2,3,4,300]});
+ for(let i=0;i<n;i++){const at=end-15*MIN+Math.round(i*9*MIN/n);out.push({at,kind:'keyevent',values:[4]},{at:at+300,kind:'open_link',target:'xhsdiscover://user/ef…'});}return out;};
+
+test('the deep-link burst limit follows the service cap: 12 in 10 min pass at pace 1, 20 fire, and the limit grows with pace',async t=>{
+ // max(8, ceil(per_hour x pace / 6 x 1.5))
+ assert.equal(burstLimit(60,1),15);assert.equal(burstLimit(60,1.2),18);assert.equal(burstLimit(60,0.5),8);
+ for(let p=0.5;p<3;p+=0.05)assert.ok(burstLimit(60,p+0.05)>=burstLimit(60,p),'never shrinks as pace rises');
+ const at=n=>summarize(links(START,n),[],{from:START-HOUR,to:START});
+ assert.equal(at(12).open_link_max_10min,12);
+ assert.deepEqual(check(at(12),HUMAN_BASELINE,{linkLimit:burstLimit(60,1)}),[],'12 in 10 min at pace 1.0 is the cap rate, not a burst');
+ assert.deepEqual(check(at(20),HUMAN_BASELINE,{linkLimit:burstLimit(60,1)}).map(h=>h.code),['OPEN_LINK_BURST'],'the 07:38 pattern still fires');
+
+ // Through the guard, with the speed level read from device_pacing.
+ const run=async(pace,n)=>{
+  const f=setup(t);
+  f.store.db.exec('CREATE TABLE IF NOT EXISTS device_pacing(device_id TEXT PRIMARY KEY, pace REAL)');
+  f.store.db.prepare('INSERT INTO device_pacing(device_id,pace) VALUES (?,?)').run(PHONE,pace);
+  f.log(links(START,n));
+  const w=f.watcher();await w.guard.cycle(START);
+  return {paused:f.modeCalls().length===1,text:f.sent()[0]||'',limits:w.guard.limits(PHONE)};
+ };
+ const calm12=await run(1,12);
+ assert.equal(calm12.paused,false);assert.equal(calm12.limits.linkLimit,15);
+ const burst20=await run(1,20);
+ assert.equal(burst20.paused,true);
+ assert.match(burst20.text,/20 deep links opened within 10 min \(limit 15, from the service cap 60\/h\)/);
+ assert.equal((await run(1.2,12)).limits.linkLimit,18);
+ const fast=await run(1.5,20);
+ assert.equal(fast.limits.cap,90);assert.equal(fast.limits.linkLimit,23);
+ assert.equal(fast.paused,false,'20 in 10 min is within 1.5x the cap rate at pace 1.5');
 });
 
 test('when the service cannot pause, the alert says so and asks a person',async t=>{

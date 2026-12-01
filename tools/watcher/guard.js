@@ -23,13 +23,18 @@ const DONE=new Set(['succeeded','failed','cancelled','partial','paused']);
 // Checked against four days of real input logs: inputs under 1 s apart are one
 // gesture (touch+tap, BACK+deep link), so the gap rule counts gestures.
 const HUMAN_BASELINE={
- open_link_10min:8,      // more than 8 deep links opened within any 10 minutes
+ // Deep links opened within any 10 minutes, above which the phone pauses.
+ // It follows the service's profile-read cap (rate.per_hour x speed level):
+ // max(8, ceil(cap / 6 x 1.5)), i.e. 1.5x the average 10 minutes at the cap,
+ // so healthy phones at full speed pass and a 20-in-9-min burst at pace 1 fires.
+ open_link_10min_min:8,
+ open_link_burst_factor:1.5,
  action_merge_ms:1000,
  fast_gap_p10_s:2,       // 10th-percentile gap between gestures below 2 s ...
  fast_min_actions:30,    // ... over more than 30 gestures
  min_inputs:10,          // fewer inputs in the hour: idle, not reviewed
  pause_min:[60,120],
- profile_cap_per_pace:60,
+ profile_cap_per_pace:60,   // used only when the pacing profile has no android.rate
  note_repeat_h:6,
 };
 
@@ -50,11 +55,16 @@ function summarize(inputs,ops,{from,to,rules=HUMAN_BASELINE}={}){
  return {window_min:Math.round((to-from)/MIN),inputs:list.length,actions:actions.length,kinds,
   gap_median_s:secs(quantile(gaps,.5)),gap_p10_s:secs(quantile(gaps,.1)),open_link_max_10min:run,open_link_burst_at:runAt,ops:done};
 }
+// The service's hourly profile-read cap for a speed level, as the pacer computes it.
+const profileCap=(perHour,pace)=>Math.max(1,Math.floor(perHour*pace));
+const burstLimit=(perHour,pace,rules=HUMAN_BASELINE)=>
+ Math.max(rules.open_link_10min_min,Math.ceil(perHour*pace/6*rules.open_link_burst_factor));
 // The fixed rules. Each hit names the number and the limit it crossed.
-function check(s,rules=HUMAN_BASELINE){
+function check(s,rules=HUMAN_BASELINE,{linkLimit=rules.open_link_10min_min,cap=null}={}){
  const hits=[];
- if(s.open_link_max_10min>rules.open_link_10min)
-  hits.push({code:'OPEN_LINK_BURST',text:`${s.open_link_max_10min} deep links opened within 10 min (limit ${rules.open_link_10min})`});
+ if(s.open_link_max_10min>linkLimit)
+  hits.push({code:'OPEN_LINK_BURST',limit:linkLimit,text:`${s.open_link_max_10min} deep links opened within 10 min (limit ${linkLimit}`+
+   (cap?`, from the service cap ${cap}/h`:'')+')'});
  if(s.actions>rules.fast_min_actions&&s.gap_p10_s!==null&&s.gap_p10_s<rules.fast_gap_p10_s)
   hits.push({code:'FAST_INPUT',text:`10% of gaps between ${s.actions} gestures were under ${s.gap_p10_s}s (limit ${rules.fast_gap_p10_s}s)`});
  return hits;
@@ -93,6 +103,10 @@ class Guard {
   const row=this.w.has('device_pacing')?this.w.db.prepare('SELECT pace FROM device_pacing WHERE device_id=?').get(id):null;
   return row?.pace||1;
  }
+ perHour(){return this.pacer?.profile?.android?.rate?.per_hour||this.rules.profile_cap_per_pace;}
+ // The phone's current service cap and the deep-link burst limit derived from it.
+ limits(id){const pace=this.pace(id),perHour=this.perHour();
+  return {pace,cap:profileCap(perHour,pace),linkLimit:burstLimit(perHour,pace,this.rules)};}
  async setMode(body){
   const service=this.w.service();if(!service)return {ok:false,code:'SERVICE_UNCONFIGURED'};
   try{
@@ -117,7 +131,9 @@ class Guard {
    if(inputs.filter(e=>INPUT_KINDS.has(e.kind)).length<this.rules.min_inputs)continue;
    const ops=this.w.db.prepare(`SELECT a.state,json_extract(r.payload,'$.operation') op FROM attempts a JOIN units u ON u.id=a.unit_id
     JOIN requests r ON r.id=u.request_id WHERE a.device_id=? AND a.finished BETWEEN ? AND ?`).all(d.id,from,now);
-   const summary=summarize(inputs,ops,{from,to:now,rules:this.rules}),hits=check(summary,this.rules);
+   const limits=this.limits(d.id),summary={...summarize(inputs,ops,{from,to:now,rules:this.rules}),
+    speed_level:limits.pace,profile_cap_per_hour:limits.cap,open_link_limit_10min:limits.linkLimit};
+   const hits=check(summary,this.rules,limits);
    if(hits.length)await this.pauseFor(d.id,summary,hits,mode,now);
    else await this.adviseOnly(d.id,summary,now);
   }
@@ -220,7 +236,7 @@ class Guard {
    if(last&&now-last<this.rules.note_repeat_h*HOUR)continue;
    const lines=[];
    for(const [id,l] of Object.entries(load)){
-    const pace=this.pace(id),cap=Math.round(this.rules.profile_cap_per_pace*pace);
+    const {pace,cap}=this.limits(id);
     const op=Object.keys(l.ops).filter(o=>PROFILE_OPS.has(o)).sort((a,b)=>l.ops[b]-l.ops[a])[0];
     const profile=op?Math.min(Math.round(l.profile),this.ceiling(id,op,pace,now)):0;
     if(profile>cap)lines.push(`- ${id}: about ${profile} profile reads and ${Math.round(l.search)} searches in the next hour (speed level ${pace.toFixed(2)}, cap ${cap}/h)`);
@@ -241,4 +257,4 @@ class Guard {
  }
  view(now){return {pauses:Object.fromEntries(Object.entries(this.state.pauses).map(([id,p])=>[id,{until:p.until,codes:p.codes}])),reviewed:this.state.reviews};}
 }
-module.exports={Guard,HUMAN_BASELINE,summarize,check,parseAdvice};
+module.exports={Guard,HUMAN_BASELINE,summarize,check,parseAdvice,burstLimit,profileCap};
