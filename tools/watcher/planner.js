@@ -9,7 +9,7 @@
 //  - one English Feishu message with the plan and the reply commands
 //  - approvals: "approve P3" / "reject F12" replies in the Feishu chat, read
 //    only from FEISHU_APPROVER_OPEN_ID (needs the app's group-message read scope)
-const fs=require('node:fs'),path=require('node:path');
+const fs=require('node:fs'),path=require('node:path'),{execFile}=require('node:child_process');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const localDay=ms=>Math.floor((ms+OFFSET)/DAY)*DAY-OFFSET;
@@ -34,8 +34,8 @@ const hash=key=>{let h=2166136261;for(const c of key){h^=c.charCodeAt(0);h=Math.
 const noteTitle=c=>{const notes=c.recent_notes||[];const n=notes.find(x=>x.food&&x.title)||notes.find(x=>x.title);return n?.title||null;};
 
 class Planner {
- constructor(watcher,{publishRoot=process.env.XHS_PUBLISH_ROOT||path.join(process.env.HOME||'.','xhs-posts'),templatesFile=path.join(__dirname,'..','..','config','dm_templates.json'),seedsFile=path.join(__dirname,'..','..','config','topic_seeds.json')}={}){
-  this.w=watcher;this.publishRoot=publishRoot;this.templatesFile=templatesFile;this.seedsFile=seedsFile;
+ constructor(watcher,{publishRoot=process.env.XHS_PUBLISH_ROOT||path.join(process.env.HOME||'.','xhs-posts'),templatesFile=path.join(__dirname,'..','..','config','dm_templates.json'),topKols=null,seedsFile=path.join(__dirname,'..','..','config','topic_seeds.json')}={}){
+  this.w=watcher;this.publishRoot=publishRoot;this.templatesFile=templatesFile;this.seedsFile=seedsFile;this.topKols=topKols;
   const s=watcher.state;s.plan=s.plan||{days:{},drafted:{},feishuCursor:null};
  }
  get state(){return this.w.state.plan;}
@@ -48,6 +48,24 @@ class Planner {
   return value;
  }
  // Newest decide lists from KOL runs, best candidates first.
+ // The ROCK-HOUSE catalog is the one creator list (merchants see the same):
+ // best-engagement 50k+ food creators first (xhs-analysis
+ // tools/rockhouse_kol_ingest.py top-kols). Empty when it cannot be read.
+ async dbCandidates(){
+  if(this.topKols)return this.topKols();
+  const root=this.w.analysisRoot,py=path.join(root||'','.venv','bin','python');
+  if(!root||!fs.existsSync(py)||!fs.existsSync(path.join(root,'tools','rockhouse_kol_ingest.py')))return [];
+  const out=await new Promise(res=>execFile(py,['tools/rockhouse_kol_ingest.py','top-kols','--limit','200'],{cwd:root,timeout:90000,maxBuffer:8<<20},(e,o)=>res(e?null:o)));
+  let rows=[];try{rows=JSON.parse(out||'[]');}catch{}
+  return (Array.isArray(rows)?rows:[]).filter(r=>/^[a-f0-9]{24}$/i.test(r?.uid||'')&&(r.followers||0)>=MIN_FANS)
+   .map(r=>({uid:r.uid,nickname:r.nickname,followers:r.followers,engagement_rate:r.engagement_rate,profile_url:'https://www.xiaohongshu.com/user/profile/'+r.uid,recent_notes:[],project:'rockhouse'}));
+ }
+ // Catalog creators first, then the KOL run lists for anyone not in it yet.
+ async pool(){
+  let db=[];try{db=await this.dbCandidates();}catch{}
+  const seen=new Set(db.map(c=>c.uid));
+  return [...db,...this.candidates().filter(c=>!seen.has(c.uid))];
+ }
  candidates(){
   const runs=path.join(this.w.analysisRoot,'runtime','kol-runs');let files=[];
   try{for(const run of fs.readdirSync(runs)){const dir=path.join(runs,run,'artifacts','decide');
@@ -94,7 +112,7 @@ class Planner {
   let acts=[];
   try{acts=(await this.api('GET','/v1/activities?kind=follow,dm&limit=500')).activities;}catch(e){errors.push(e.code);return [];}
   const messaged=new Set(acts.filter(a=>a.kind==='dm'&&!['failed','expired','rejected'].includes(a.state)).map(a=>a.payload.user_id));
-  const byUid=new Map(this.candidates().map(c=>[c.uid,c]));
+  const byUid=new Map((await this.pool()).map(c=>[c.uid,c]));
   const out=[];
   for(const a of acts.filter(x=>x.kind==='follow'&&x.state==='done'&&DM_ACCOUNTS.has(x.device_id)&&now-x.done_at<3*DAY&&!messaged.has(x.payload.user_id))){
    const c=byUid.get(a.payload.user_id),title=c&&noteTitle(c);
@@ -120,7 +138,7 @@ class Planner {
   let waiting=[];
   try{waiting=(await this.api('GET','/v1/activities?state=proposed,approved&kind=follow&limit=200')).activities;}catch(e){errors.push(e.code);}
   const need=new Map(ACCOUNTS.map(id=>[id,Math.max(0,BUFFER[id]-waiting.filter(a=>a.device_id===id).length)]));
-  const pool=this.candidates();
+  const pool=await this.pool();
   // Round-robin over the accounts, starting with a different one every day.
   const order=[...ACCOUNTS].sort((x,y)=>hash(x+day)-hash(y+day)),slots=[];
   for(let k=0;k<Math.max(...need.values());k++)for(const id of order)if(need.get(id)>k)slots.push(id);

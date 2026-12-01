@@ -134,3 +134,13 @@ test('monthly topic read: proposed on a phone with a photo we have, and a finish
  assert.equal(file.tags.length,30);assert.equal(file.tags[0].tag,'t34');assert.ok(file.tags.every(x=>x.views>=1e6));
  assert.equal(f.posted.filter(p=>p.kind==='topics').length,0,'not again within 30 days');
 });
+
+test('follow candidates come from the ROCK-HOUSE catalog first (best engagement), then the run lists',async t=>{
+ const f=fixture(t);
+ const uid='c'.repeat(24);
+ f.planner.topKols=async()=>[{uid,nickname:'catalogKol',followers:150000,engagement_rate:.12}];
+ await f.planner.daily(day+10*HOUR);
+ const follows=f.posted.filter(p=>p.kind==='follow');
+ assert.equal(follows.find(p=>p.device_id!=='web:xhs:default').payload.nickname,'catalogKol','a phone gets the catalog creator first');
+ assert.equal(follows.filter(p=>p.payload.user_id===uid).length,1);
+});
