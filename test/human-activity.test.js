@@ -10,7 +10,7 @@ const {WebActivity}=require('../service/web_activity');
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR;
 const web='web:xhs:default',phone='android:c7dee0b3';
 const uid=n=>String(n).padStart(24,'a').slice(-24).replace(/[^a-f0-9]/g,'b');
-function fixture(t,{replies=[]}={}){
+function fixture(t,{replies=[],phoneActivity=true}={}){
  // 20:30 local: inside both accounts' active hours.
  let now=localDay(Date.UTC(2026,10,20,6))+20.5*HOUR;
  const store=new Store(':memory:',{now:()=>now});
@@ -24,7 +24,7 @@ function fixture(t,{replies=[]}={}){
   if(route==='/inbox')return {threads:replies.map(r=>({nickname:r.nickname,unread:true,last_text:r.text}))};
   if(route==='/thread'){const r=replies.find(x=>x.nickname===body.nickname);return {messages:[{dir:'out',text:'hi'},{dir:'in',text:r.text}]};}
   return route==='/browse'?{scrolls:1,opened:0}:{state:'ok'};}});
- const activity=new WebActivity(store,new Map([[web,adapter(web)],[phone,adapter(phone)]]),{pacer,random:()=>.5});
+ const activity=new WebActivity(store,new Map([[web,adapter(web)],[phone,adapter(phone)]]),{pacer,random:()=>.5,phoneActivity});
  t.after(async()=>{await activity.close();store.close();});
  return {store,pacer,activity,calls,advance:ms=>{now+=ms;},now:()=>now,set:v=>{now=v;}};
 }
@@ -112,4 +112,13 @@ test('an approved post sent to a phone carries confirm_publish; the web body doe
  const bodies=Object.fromEntries(f.calls.filter(c=>c[1]==='/publish').map(c=>[c[0],c[2]]));
  assert.equal(bodies[phone].confirm_publish,true);
  assert.equal('confirm_publish' in bodies[web],false);
+});
+
+test('with PHONE_ACTIVITY off no phone follows, messages or posts, even when its adapter could',async t=>{
+ const f=fixture(t,{phoneActivity:false});
+ assert.throws(()=>f.activity.propose('follow',phone,{user_id:uid(1),nickname:'k'}),{code:'ACTIVITY_DEVICE_REQUIRED'});
+ f.store.db.prepare("INSERT INTO activities(kind,device_id,payload,state,created) VALUES ('follow',?,?,'approved',?)").run(phone,JSON.stringify({user_id:uid(2),nickname:'k2'}),f.now());
+ f.activity.tick();await settle(f.activity);
+ assert.equal(f.calls.filter(c=>c[0]===phone).length,0);
+ assert.ok(f.activity.propose('follow',web,{user_id:uid(3),nickname:'w'}).id,'the web account is not gated');
 });

@@ -86,7 +86,7 @@ async function start({env=process.env,listen=true}={}){
   // Web activity (browse in breaks, approved follows/posts) needs a pacing profile.
   if(pacer&&env.CRAWLER_WEB_ACTIVITY!=='0'){
    const {WebActivity}=require('./web_activity');
-   webActivity=new WebActivity(store,adapters,{pacer,onError:error=>process.stderr.write((error.code||'WEB_ACTIVITY_FAILED')+String.fromCharCode(10))}).start();
+   webActivity=new WebActivity(store,adapters,{pacer,phoneActivity:env.PHONE_ACTIVITY==='1',onError:error=>process.stderr.write((error.code||'WEB_ACTIVITY_FAILED')+String.fromCharCode(10))}).start();
   }
   server=createServer({store,token,gateway,inventory,scheduler,barrier,displays,provisioner,connectionRecovery,warmup,pacer,webActivity});
   const {DesktopControl}=require('./desktop_control');desktop=new DesktopControl(store,{token,port:Number(env.CRAWLER_VNC_PORT||15910)});desktop.attach(server);

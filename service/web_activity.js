@@ -22,8 +22,10 @@ const accountFault=/LOGIN|VERIFICATION|ACCOUNT|RELOGIN|RESTRICTED/;
 
 class WebActivity {
  constructor(store,adapters,{pacer=null,random=Math.random,onError=()=>{},browseMinutesPerDay=90,followsPerDay=5,
-  followGapMs=30*MIN,postsPerWeek=2,followNoticeMs=2*HOUR,plan=loadPlan()}={}){
-  Object.assign(this,{store,adapters,pacer,random,onError,browseMinutesPerDay,followsPerDay,followGapMs,postsPerWeek,followNoticeMs,plan});
+  followGapMs=30*MIN,postsPerWeek=2,followNoticeMs=2*HOUR,plan=loadPlan(),phoneActivity=false}={}){
+  // Phones follow/DM/post only when phoneActivity is on (PHONE_ACTIVITY=1),
+  // whatever adapter a phone happens to have.
+  Object.assign(this,{store,adapters,pacer,random,onError,browseMinutesPerDay,followsPerDay,followGapMs,postsPerWeek,followNoticeMs,plan,phoneActivity});
   this.running=new Map();this.closing=false;this.idleAt=new Map();this.freeSince=new Map();
   store.db.exec(`CREATE TABLE IF NOT EXISTS activities (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, device_id TEXT NOT NULL, payload TEXT NOT NULL,
@@ -35,9 +37,10 @@ class WebActivity {
   this.store.db.prepare("UPDATE activities SET kind='post' WHERE kind='publish'").run();
  }
  now(){return this.store.now();}
+ capable(d){return !!this.adapters.get(d.id)?.activity&&(d.kind==='web'||d.kind==='android'&&this.phoneActivity);}
  device(id){
   const d=this.store.devices().find(x=>x.id===id);
-  if(!d||!['web','android'].includes(d.kind)||!this.adapters.get(id)?.activity)throw problem('ACTIVITY_DEVICE_REQUIRED',404);
+  if(!d||!['web','android'].includes(d.kind)||!this.capable(d))throw problem('ACTIVITY_DEVICE_REQUIRED',404);
   return d;
  }
  // ---- proposals and decisions ----
@@ -172,7 +175,7 @@ class WebActivity {
   return left>=MIN?{kind:'browse',leftMs:left}:null;
  }
  eligible(d){
-  return ['web','android'].includes(d.kind)&&d.capabilities.some(c=>c.platform==='xiaohongshu')&&this.adapters.get(d.id)?.activity&&
+  return ['web','android'].includes(d.kind)&&d.capabilities.some(c=>c.platform==='xiaohongshu')&&this.capable(d)&&
    d.health==='ready'&&!d.quarantined&&!d.owner&&!d.faults.xiaohongshu&&(!this.store.modes||this.store.modes.warms(d.id));
  }
  tick(){
