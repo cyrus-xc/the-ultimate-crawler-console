@@ -2,7 +2,6 @@
   "devices": {
     "web:xhs:default": {
       "follow": {"avg": 5, "min": 2, "max": 8},
-      "dm": {"avg": 5, "min": 2, "max": 8},
       "active": [["12:00", "13:30"], ["19:00", "24:00"]]
     },
     "android:7e9c701e": {

@@ -42,7 +42,8 @@ test('the daily plan spreads 50k+ creators over the three accounts, Shanghai fir
  assert.ok(follows.every(p=>p.payload.followers>=50000));
  assert.equal(new Set(follows.map(p=>p.payload.user_id)).size,follows.length,'one account per creator');
  assert.equal(new Set(follows.map(p=>p.device_id)).size,3,'all three accounts get creators');
- assert.ok(follows.slice(0,3).every(p=>['k2','k4','k6','k8'].includes(p.payload.nickname)),'Shanghai creators first');
+ assert.ok(follows.filter(p=>p.device_id!=='web:xhs:default').slice(0,3).every(p=>['k2','k4','k6','k8'].includes(p.payload.nickname)),'Shanghai creators first');
+ assert.deepEqual(follows.filter(p=>p.device_id==='web:xhs:default').map(p=>p.payload.nickname),['k1'],'the web account (no DMs) follows only 1M+ creators');
  const draft=f.posted.find(p=>p.kind==='post');
  assert.equal(draft.payload.title,'上海一人食小馆');
  assert.match(f.sent[0],/^Crawler activity plan/);
@@ -104,9 +105,16 @@ test('with the Feishu bridge on, the plan is journaled only and chat replies are
 test('general templates need no note title and never carry a book-title mark',async t=>{
  const f=fixture(t,{templates:[{id:'g01',text:'嗨，看了你主页，整体调性跟我们想找的探店内容很合拍。我们在上海做餐厅邀请，想请你免费来吃一顿，有兴趣聊聊吗？'}]});
  const uid='3'.repeat(24);
- f.setActs([{id:41,kind:'follow',device_id:'web:xhs:default',state:'done',done_at:day+10*HOUR-20*HOUR,payload:{user_id:uid,nickname:'k3'}}]);
+ f.setActs([{id:41,kind:'follow',device_id:'android:7e9c701e',state:'done',done_at:day+10*HOUR-20*HOUR,payload:{user_id:uid,nickname:'k3'}}]);
  const r=await f.planner.daily(day+10*HOUR);
  assert.equal(r.dms,1);
  const dm=f.posted.find(p=>p.kind==='dm');
  assert.equal(dm.payload.template_id,'g01');assert.ok(!dm.payload.message.includes('《'));
+});
+
+test('a creator the web account followed gets no DM draft: only phones can message',async t=>{
+ const f=fixture(t,{templates:[{id:'g01',text:'嗨，看了你主页，很合拍，有兴趣聊聊吗？'}]});
+ f.setActs([{id:42,kind:'follow',device_id:'web:xhs:default',state:'done',done_at:day+10*HOUR-20*HOUR,payload:{user_id:'4'.repeat(24),nickname:'k4'}}]);
+ const r=await f.planner.daily(day+10*HOUR);
+ assert.equal(r.dms,0);assert.equal(f.posted.filter(p=>p.kind==='dm').length,0);
 });

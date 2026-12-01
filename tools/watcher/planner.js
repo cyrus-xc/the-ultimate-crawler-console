@@ -16,8 +16,13 @@ const localDay=ms=>Math.floor((ms+OFFSET)/DAY)*DAY-OFFSET;
 const FOLLOWS_PER_DAY=5,PLAN_AT=9.5*HOUR,MIN_FANS=50000;
 const IMAGE=/\.(jpe?g|png|webp)$/i;
 const WEB='web:xhs:default';
-// Accounts that follow and message creators; each creator goes to one account only.
+// Accounts that follow creators; each creator goes to one account only.
 const ACCOUNTS=[WEB,'android:7e9c701e','android:c7dee0b3'];
+// Only the phones can message (the web session has no DM route), so the
+// creators we want to reach are followed by a phone, which messages them 1-3
+// days later. The web account follows only very large creators, as a fan would.
+const DM_ACCOUNTS=new Set(['android:7e9c701e','android:c7dee0b3']);
+const FAN_FOLLOW_MIN=1e6;
 // Waiting follows kept per account (its daily average + a little).
 const BUFFER={[WEB]:7,'android:7e9c701e':5,'android:c7dee0b3':5};
 const hash=key=>{let h=2166136261;for(const c of key){h^=c.charCodeAt(0);h=Math.imul(h,16777619);}return (h>>>0)/4294967296;};
@@ -87,7 +92,7 @@ class Planner {
   const messaged=new Set(acts.filter(a=>a.kind==='dm'&&!['failed','expired','rejected'].includes(a.state)).map(a=>a.payload.user_id));
   const byUid=new Map(this.candidates().map(c=>[c.uid,c]));
   const out=[];
-  for(const a of acts.filter(x=>x.kind==='follow'&&x.state==='done'&&now-x.done_at<3*DAY&&!messaged.has(x.payload.user_id))){
+  for(const a of acts.filter(x=>x.kind==='follow'&&x.state==='done'&&DM_ACCOUNTS.has(x.device_id)&&now-x.done_at<3*DAY&&!messaged.has(x.payload.user_id))){
    const c=byUid.get(a.payload.user_id),title=c&&noteTitle(c);
    // Different wording per creator, and not the same template twice in a row on one account.
    const recent=acts.filter(x=>x.kind==='dm'&&x.device_id===a.device_id).slice(0,10).map(x=>x.payload.template_id);
@@ -116,8 +121,10 @@ class Planner {
   const order=[...ACCOUNTS].sort((x,y)=>hash(x+day)-hash(y+day)),slots=[];
   for(let k=0;k<Math.max(...need.values());k++)for(const id of order)if(need.get(id)>k)slots.push(id);
   for(const id of slots){
-   while(pool.length){
-    const c=pool.shift();
+   for(let i=0;i<pool.length;){
+    const c=pool[i];
+    if(!DM_ACCOUNTS.has(id)&&(c.followers||0)<FAN_FOLLOW_MIN){i++;continue;}
+    pool.splice(i,1);
     try{
      const a=await this.api('POST','/v1/activities',{kind:'follow',device_id:id,payload:{user_id:c.uid,nickname:c.nickname,followers:c.followers},note:c.project});
      if(a.state==='proposed'&&a.created>=day){follows.push(a);break;}

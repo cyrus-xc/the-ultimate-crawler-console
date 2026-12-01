@@ -48,8 +48,11 @@ class WebActivity {
  propose(kind,deviceId,payload,{note=null}={}){
   kind=ALIAS[kind]||kind;
   if(!KINDS.has(kind))throw problem('ACTIVITY_KIND_INVALID',400);
-  this.device(deviceId);
+  const d=this.device(deviceId);
   if(kind==='dm'){
+   // The web session has no message route (/browse, /follow, /publish only):
+   // a web DM could never be sent, so it is refused here, not at send time.
+   if(d.kind==='web')throw problem('ACTIVITY_UNSUPPORTED',400);
    if(!/^[a-f0-9]{24}$/i.test(payload?.user_id||'')||typeof payload?.message!=='string'||!payload.message.trim()||payload.message.length>500)
     throw problem('ACTIVITY_PAYLOAD_INVALID',400);
    // One opening message per creator, ever; replies come through reply().
@@ -160,8 +163,9 @@ class WebActivity {
    const [d0,d1]=this.plan.dm_after_days||[1,3];
    for(const row of this.store.db.prepare(`SELECT id FROM activities WHERE kind='dm' AND device_id=? AND state='approved' AND json_extract(payload,'$.reply') IS NULL ORDER BY id`).all(deviceId)){
     const m=this.get(row.id),uid=m.payload.user_id;
-    const followed=this.store.db.prepare(`SELECT done_at FROM activities WHERE kind='follow' AND state='done' AND json_extract(payload,'$.user_id')=? ORDER BY id DESC LIMIT 1`).get(uid);
-    if(!followed||now-followed.done_at>=(d0+seeded('dm:'+uid)*(d1-d0))*DAY)return {kind:'dm',activity:m};
+    // Only after this same account followed the creator.
+    const followed=this.store.db.prepare(`SELECT done_at FROM activities WHERE kind='follow' AND device_id=? AND state='done' AND json_extract(payload,'$.user_id')=? ORDER BY id DESC LIMIT 1`).get(deviceId,uid);
+    if(followed&&now-followed.done_at>=(d0+seeded('dm:'+uid)*(d1-d0))*DAY)return {kind:'dm',activity:m};
    }
   }
   const follows=done('follow',day);

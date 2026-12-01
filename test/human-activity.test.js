@@ -66,18 +66,30 @@ test('a web follow sends only what the web session decodes, and a failure still 
  assert.notEqual(f.activity.due(web,f.now())?.kind,'follow','no new try right after a failed one');
 });
 
-test('the opening DM waits 1-3 days after the follow and goes out once per creator',async t=>{
+test('the opening DM waits 1-3 days after the same phone followed, and goes out once per creator',async t=>{
  const f=fixture(t);
- const fo=f.activity.propose('follow',web,{user_id:uid(7),nickname:'kol'});f.activity.decide(fo.id,true);
+ const fo=f.activity.propose('follow',phone,{user_id:uid(7),nickname:'kol'});f.activity.decide(fo.id,true);
  f.store.db.prepare("UPDATE activities SET state='done',done_at=? WHERE id=?").run(f.now(),fo.id);
- const dm=f.activity.propose('dm',web,{user_id:uid(7),nickname:'kol',message:'你好呀'});
+ const dm=f.activity.propose('dm',phone,{user_id:uid(7),nickname:'kol',message:'你好呀'});
  assert.equal(f.activity.get(dm.id).auto_at,null,'a DM is never approved by silence');
- assert.equal(f.activity.propose('dm',web,{user_id:uid(7),nickname:'kol',message:'again'}).id,dm.id,'one opening message per creator');
+ assert.equal(f.activity.propose('dm',phone,{user_id:uid(7),nickname:'kol',message:'again'}).id,dm.id,'one opening message per creator');
  f.activity.decide(dm.id,true);
- assert.notEqual(f.activity.due(web,f.now())?.kind,'dm','not on the day of the follow');
+ assert.notEqual(f.activity.due(phone,f.now(),{phone:true})?.kind,'dm','not on the day of the follow');
  f.set(f.now()+3*DAY);
- const job=f.activity.due(web,f.now());
- if(f.activity.target(web,'dm',localDay(f.now()))>0)assert.equal(job.kind,'dm');
+ // 21:00-25:00 is inside the phone's evening hours.
+ f.set(localDay(f.now())+22*HOUR);
+ const job=f.activity.due(phone,f.now(),{phone:true});
+ if(f.activity.target(phone,'dm',localDay(f.now()))>0)assert.equal(job?.kind,'dm');
+});
+
+test("the web account cannot be given a DM, and a phone DM waits for that same phone's follow first",async t=>{
+ const f=fixture(t);
+ assert.throws(()=>f.activity.propose('dm',web,{user_id:uid(8),nickname:'kol',message:'你好'}),{code:'ACTIVITY_UNSUPPORTED'});
+ const fo=f.activity.propose('follow',web,{user_id:uid(8),nickname:'kol'});f.activity.decide(fo.id,true);
+ f.store.db.prepare("UPDATE activities SET state='done',done_at=? WHERE id=?").run(f.now()-5*DAY,fo.id);
+ const dm=f.activity.propose('dm',phone,{user_id:uid(8),nickname:'kol',message:'你好'});f.activity.decide(dm.id,true);
+ f.set(localDay(f.now())+22*HOUR);
+ assert.notEqual(f.activity.due(phone,f.now(),{phone:true})?.kind,'dm','the web follow does not count for the phone');
 });
 
 test('a reply in the inbox is saved with the thread and announced; a person\'s answer is sent as written',async t=>{
