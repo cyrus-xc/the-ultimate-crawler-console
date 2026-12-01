@@ -240,7 +240,7 @@ class Planner {
   if(!seeds.length||!image){this.w.journal('topic read skipped',!seeds.length?'TOPIC_SEEDS_MISSING':'TOPIC_PHOTO_MISSING');return;}
   for(const id of DM_ACCOUNTS){
    try{await this.api('POST','/v1/activities',{kind:'topics',device_id:id,payload:{seeds,image},note:'monthly topic read'});return;}
-   catch(e){if(e.code!=='ACTIVITY_DEVICE_REQUIRED'){this.w.journal('topic read failed',String(e.code));return;}}
+   catch(e){if(!['ACTIVITY_DEVICE_REQUIRED','ACTIVITY_UNSUPPORTED'].includes(e.code)){this.w.journal('topic read failed',String(e.code));return;}}
   }
  }
  async cycle(now){

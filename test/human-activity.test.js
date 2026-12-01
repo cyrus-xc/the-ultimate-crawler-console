@@ -171,3 +171,11 @@ test('a topic read runs on a phone without approval, never on the web account, a
  assert.deepEqual(call[2],{seeds:['上海美食','上海咖啡'],image:'/x/a.jpg'});
  assert.equal(f.activity.get(a.id).state,'done');
 });
+
+test('a phone without text input (no clipboard helper) gets no DM, post or topic read; follows still work',async t=>{
+ const f=fixture(t);
+ f.activity.adapters.get(phone).textInput=false;
+ for(const [kind,payload] of [['dm',{user_id:uid(11),nickname:'k',message:'你好'}],['post',{title:'t',content:'c',images:['/x/a.jpg']}],['topics',{seeds:['上海美食'],image:'/x/a.jpg'}]])
+  assert.throws(()=>f.activity.propose(kind,phone,payload),{code:'ACTIVITY_UNSUPPORTED'},kind);
+ assert.ok(f.activity.propose('follow',phone,{user_id:uid(12),nickname:'k'}).id);
+});

@@ -51,6 +51,9 @@ class WebActivity {
   kind=ALIAS[kind]||kind;
   if(!KINDS.has(kind))throw problem('ACTIVITY_KIND_INVALID',400);
   const d=this.device(deviceId);
+  // A phone that cannot type Chinese text (no clipboard helper) cannot send
+  // a message, write a post or read topics; refuse now, not at send time.
+  if(['dm','post','topics'].includes(kind)&&d.kind==='android'&&this.adapters.get(d.id)?.textInput===false)throw problem('ACTIVITY_UNSUPPORTED',400);
   if(kind==='dm'){
    // The web session has no message route (/browse, /follow, /publish only):
    // a web DM could never be sent, so it is refused here, not at send time.
