@@ -8,6 +8,8 @@ const {ObserverHost}=require('./capture');
 const {envelope,first}=require('./projection');
 const {digest}=require('../../service/contract');
 const VERSION='xhs_ui_response_v1';
+// A pause this long between profile reads starts a new session: new habits.
+const SESSION_GAP_MS=20*60000;
 const NATIVE={'search.posts':'search','profile.get':'user_info','profile.posts':'user_posted','post.detail':'image_detail','post.comments':'comments','place.posts':'topic_feed'};
 const failure=(code,scope='device')=>Object.assign(Error(code),{code,scope});
 const SORTS={'':'general','综合':'general','最新':'time_descending','最多点赞':'popularity_descending','最多评论':'comment_descending','最多收藏':'collect_descending'};
@@ -73,8 +75,9 @@ function makeTransport({gateway,store,claim,context,cleanup=false,drainOnStop=fa
  adb.clipboardPort=device.clipboard_port;return adb;
 }
 class PhoneConsumer {
- constructor({store,gateway,deviceId,python,contractPath,binary,sha256,selectorRoot,verifiedOperations=[],runtimeFactory,navFactory,capture,observerFactory,transportFactory=makeTransport,timeoutSeconds=45,searchInput='clipboard',stateFile=null}={}){
+ constructor({store,gateway,deviceId,python,contractPath,binary,sha256,selectorRoot,verifiedOperations=[],runtimeFactory,navFactory,capture,observerFactory,transportFactory=makeTransport,timeoutSeconds=45,searchInput='clipboard',stateFile=null,random=Math.random,now=()=>Date.now(),onProfileVisit=null}={}){
   if(!store||!gateway||!deviceId)throw failure('INVALID_PHONE_CONSUMER_CONFIG');
+  this.random=random;this.now=now;this.onProfileVisit=onProfileVisit;this.readSession=null;
   this.store=store;this.gateway=gateway;this.deviceId=deviceId;this.python=python;this.contractPath=contractPath;this.contract=JSON.parse(fs.readFileSync(contractPath,'utf8'));
   this.binary=binary;this.sha256=sha256;this.selectorRoot=selectorRoot;
   // Production keeps one observer attached per App pid across units; the
@@ -85,8 +88,53 @@ class PhoneConsumer {
   this.observer=capture?null:(observerFactory||(()=>new ObserverHost({python,contractPath})))();
   this.capture=capture||(options=>this.observer.capture(options));this.transportFactory=transportFactory;this.timeoutSeconds=timeoutSeconds;this.verifiedOperations=new Set(verifiedOperations);
   this.runtimeFactory=runtimeFactory||((adb,cleanup)=>new PhoneRuntime(adb,{binary,sha256,contract:this.contract,cleanupAdb:cleanup,state:this.runtimeState}));
-  this.navFactory=navFactory||((adb,guard)=>new XhsNavigation(adb,{guard,clipboardPort:adb.clipboardPort,searchInput,locator:new UiLocator({serial:adb.serial,appVersion:this.contract.version,root:selectorRoot})}));
+  this.navFactory=navFactory||((adb,guard)=>new XhsNavigation(adb,{guard,clipboardPort:adb.clipboardPort,searchInput,random:this.random,locator:new UiLocator({serial:adb.serial,appVersion:this.contract.version,root:selectorRoot})}));
   this.version=VERSION;this.searchInput=searchInput;
+ }
+ // Profile reads look like a person's visits. Habits are drawn per session
+ // (a pause of 20+ minutes starts a new one), choices per profile.
+ profileSession(){
+  const now=this.now(),r=this.random;
+  if(!this.readSession||now-this.readSession.lastAt>SESSION_GAP_MS)
+   this.readSession={searchShare:.3+.4*r(),noteChance:.1+.3*r(),longChance:.08+.1*r(),skew:1+.8*r(),lastAt:now};
+  this.readSession.lastAt=now;return this.readSession;
+ }
+ // Seconds to look at one profile: mostly 8-20 s, sometimes 40-90 s (mean
+ // about 20 s). The search path already spent seconds on the way in.
+ drawDwellMs(session,searchMs=0){
+  const r=this.random;
+  const ms=r()<session.longChance?40000+50000*r():8000+12000*Math.pow(r(),session.skew);
+  return Math.max(5000,ms-searchMs);
+ }
+ // Nickname and 小红书号 from this user_id's own last profile read, or null.
+ knownIdentity(userId){
+  try{
+   const row=this.store.db.prepare(`SELECT json_extract(payload,'$.data.raw.native_profile_ref') ref FROM results
+    WHERE item_key LIKE 'profile.get:%' AND json_extract(payload,'$.data.raw.profile_user_id')=? ORDER BY seq DESC LIMIT 1`).get(userId);
+   if(!row?.ref)return null;
+   const data=this.store.rawEvidence.readJson(JSON.parse(row.ref)),profile=data?.user||data?.user_info||data;
+   const id=String(profile?.userid||profile?.user_id||userId),nickname=String(profile?.nickname||'').trim(),redId=String(profile?.red_id||'').trim();
+   return id===userId&&nickname&&redId?{nickname,redId}:null;
+  }catch{return null;}
+ }
+ // Linger on the profile just read: 1-3 scrolls of its grid and sometimes one
+ // note, until the drawn dwell is reached. Time already spent there counts.
+ async lingerOnProfile(nav,adb,context,visit){
+  const r=this.random,s=visit.session,dwellMs=this.drawDwellMs(s,visit.searchMs);
+  const noteMs=r()<s.noteChance?5000+20000*r():0,scrolls=1+Math.floor(r()*3),noteAfter=Math.floor(r()*scrolls);
+  const end=visit.openedAt+dwellMs;
+  const wait=async ms=>{for(let left=Math.max(0,Math.round(ms));left>0;){context.guard();const step=Math.min(left,4000);await adb.wait(step);left-=step;}context.guard();};
+  const stats={path:visit.path,search_ms:visit.searchMs,dwell_ms:dwellMs,scrolls:0,note_ms:0,fallback:visit.fallback||null};
+  if(end-this.now()>1500||noteMs){
+   for(let i=0;i<scrolls;i++){
+    await wait(Math.max(0,end-this.now())*(.15+.35*r())/(scrolls-i));
+    await nav.browseGrid({guard:()=>context.guard()});stats.scrolls++;
+    if(noteMs&&i===noteAfter&&await nav.openGridNote()){await wait(noteMs);stats.note_ms=Math.round(noteMs);await nav.leaveNote();}
+   }
+   await wait(end-this.now());
+  }
+  stats.on_profile_ms=this.now()-visit.openedAt;
+  try{this.onProfileVisit?.(stats);}catch{}
  }
  // Human activity (/follow, /dm, /inbox, /thread, /publish) on this phone,
  // under the caller's lease or an external one taken for the call.
@@ -117,6 +165,21 @@ class PhoneConsumer {
    const heldNote=!!context.discovery&&['post.detail','post.comments'].includes(operation);
    let session;try{session=await runtime.ensure({foregroundOnly:heldNote});}finally{this.saveState();}context.guard();sessionRef=()=>session;
    let attachmentRestarted=false;
+   // A profile read reaches the profile by search or by link (drawn per
+   // profile) and lingers there afterwards. Discovery walks have their own pace.
+   const visit=['profile.get','profile.posts'].includes(operation)&&!context.discovery?{session:this.profileSession(),searchMs:0,openedAt:null,path:null}:null;
+   if(visit)visit.bySearch=this.random()<visit.session.searchShare;
+   const openProfile=async()=>{
+    if(!visit)return nav.openProfile(claim.target.user_id);
+    if(visit.bySearch&&!visit.path){
+     const started=this.now(),identity=this.knownIdentity(claim.target.user_id);
+     const found=!!identity&&await nav.openProfileBySearch(claim.target.user_id,identity);
+     visit.searchMs=this.now()-started;
+     if(found){visit.path='search';visit.openedAt=this.now();return;}
+     visit.fallback=identity?'search_unmatched':'identity_unknown';
+    }
+    await nav.openProfile(claim.target.user_id);visit.path=visit.path||'link';visit.openedAt=this.now();
+   };
    const capture=async(native,values,trigger)=>{
     const read=()=>this.capture({python:this.python,contractPath:this.contractPath,...session,operation:native,values,privateMedia:Boolean(context.discovery),trigger:control=>context.input(()=>trigger(control)),guard:context.guard,signal:context.signal,timeoutSeconds:this.timeoutSeconds});
     try{return await read();}catch(error){
@@ -132,8 +195,9 @@ class PhoneConsumer {
    };
    let lastCommentPage,lastCommentCheckpoint;
    const seen=new Set(context.resume.seen_ids||[]),detailSeen=new Set(claim.checkpoint?.detail_seen_ids||[]),skipDetails=new Set(params.native_request?.profile_skip_ids||[]),anchors=new Set(params.native_request?.profile_anchor_ids||[]);let pages=0,noGrowth=0,profileOpened=false,profileNeedsRestore=false,firstPageRestarted=false,initialProfilePage=null,lastCursor=null,noteFailures=claim.checkpoint?.note_failures_in_row||0;
+   read:{
    if(operation==='profile.posts'&&params.native_request?.kind==='profile'){
-    const readInfo=()=>capture('user_info',{query:{user_id:claim.target.user_id}},()=>nav.openProfile(claim.target.user_id));
+    const readInfo=()=>capture('user_info',{query:{user_id:claim.target.user_id}},()=>openProfile());
     let info;
     try{info=await readInfo();}catch(error){
      const diagnostics=error.diagnostics,events=diagnostics?.events;
@@ -150,7 +214,7 @@ class PhoneConsumer {
     initialProfilePage=info.related?.user_posted||null;
     const value=envelope(info,'profile.get',claim.target);value.phase='result';
     context.commit({items:[{key:'profile.get:'+claim.target.user_id,value}],checkpoint:{binding:context.resume.binding,device_id:claim.device_id,adapter_version:VERSION,seen_ids:[...seen],detail_seen_ids:[...detailSeen],decision:{phase:'page'}}});
-    const decision=await context.waitForDecision();if(decision==='stop'||decision?.action==='stop')return;profileOpened=true;
+    const decision=await context.waitForDecision();if(decision==='stop'||decision?.action==='stop')break read;profileOpened=true;
    }
    // UI cannot inject saved opaque cursors. Each new attempt navigates to the
    // entry and replays, deduplicating already committed IDs on either device.
@@ -162,11 +226,11 @@ class PhoneConsumer {
     if(operation==='search.posts'){
      values={query:{keyword:claim.target.keyword,sort,filters:'[]',...(page===0?{page:1}:lastCursor?.page?{page:Number(lastCursor.page)+1}:{})}};
      if(page===0){await nav.search(claim.target.keyword,{submit:false});trigger=async()=>{await nav.submitSearch();await nav.sort(sort);};}else trigger=control=>nav.nextPage(control?.responseReady,{guard:control?.guard});
-    }else if(operation==='profile.get'){values={query:{user_id:claim.target.user_id}};trigger=()=>nav.openProfile(claim.target.user_id);}
+    }else if(operation==='profile.get'){values={query:{user_id:claim.target.user_id}};trigger=()=>openProfile();}
     else if(operation==='profile.posts'){
      values={user_id:claim.target.user_id,...(page===0?{cursor:''}:lastCursor?.cursor?{cursor:lastCursor.cursor}:{})};
      trigger=page===0?async control=>{
-      if(!profileOpened)await nav.openProfile(claim.target.user_id);
+      if(!profileOpened)await openProfile();
       await nav.waitForProfileFirstPage(control?.responseReady,control);
      }:async control=>{
       // Detail deep links may return to Home, not the previous profile. Restore
@@ -252,9 +316,9 @@ class PhoneConsumer {
     // The full loaded page was committed above; unread candidates cannot vanish.
     if(operation==='profile.posts'&&claim.payload.continuation?.mode==='manual'){
      for(const id of ids){
-      if(progressCards.has(id)&&anchors.has(id))return;
+      if(progressCards.has(id)&&anchors.has(id))break read;
       const card=progressCards.get(id),since=params.published_after?Date.parse(params.published_after):epoch(params.native_request?.since);
-      if(since&&card?.interactInfo?.sticky===false&&epoch(card.time)!==null&&epoch(card.time)<since)return;
+      if(since&&card?.interactInfo?.sticky===false&&epoch(card.time)!==null&&epoch(card.time)<since)break read;
       if(detailSeen.has(id)||skipDetails.has(id))continue;
       let detail;
       try{
@@ -266,12 +330,12 @@ class PhoneConsumer {
        noteFailures++;detailSeen.add(id);
        const unread={phase:'result',success:true,provider:'native_phone',transport:'native_phone',observed_at:value.observed_at,data:{raw:{feeds:[]},unread_notes:[{note_id:id,reason:error.code}],observed_at:value.observed_at,end_observed:false,stop_reason:noteFailures>=3?'native_note_failures_in_row':'native_note_unread'}};
        context.commit({items:[{key:'unread:'+id,value:unread}],checkpoint:{...checkpoint,detail_seen_ids:[...detailSeen],note_failures_in_row:noteFailures,decision:{phase:'page'}}});
-       const d=await context.waitForDecision();if(d==='stop'||d?.action==='stop'||noteFailures>=3)return;
+       const d=await context.waitForDecision();if(d==='stop'||d?.action==='stop'||noteFailures>=3)break read;
        continue;
       }detail.phase='profile_note';detail.note_id=id;detailSeen.add(id);
       const next={...checkpoint,detail_seen_ids:[...detailSeen],note_failures_in_row:noteFailures,decision:{phase:'profile_note',subject_id:id}};
       context.commit({items:[{key:'profile_note:'+id,value:detail}],checkpoint:next});
-      const d=await context.waitForDecision();if(d==='stop'||d?.action==='stop')return;
+      const d=await context.waitForDecision();if(d==='stop'||d?.action==='stop')break read;
 
      }
     }
@@ -282,6 +346,10 @@ class PhoneConsumer {
     if(noGrowth>=2)throw failure('PHONE_PAGINATION_STALLED','device');
    }
    if(operation==='post.comments'&&context.discovery)await restoreDiscoveryProfile();
+   }
+   // Everything is committed; a person still looks a little longer. Not after
+   // note links: those may have left the App away from the profile.
+   if(visit?.openedAt&&!profileNeedsRestore)await this.lingerOnProfile(nav,adb,context,visit);
   }catch(error){failureCaught=error;if(['ACCOUNT_REQUIRED','LOGIN_OR_VERIFICATION_REQUIRED','LOGIN_REQUIRED','VERIFICATION_REQUIRED','APP_VERSION_MISMATCH','XHS_ACCESS_RESTRICTED'].includes(error.code))error.scope='platform';
    // What was on screen when the platform objected: the watcher explains it later.
    if(error.scope==='platform')try{
