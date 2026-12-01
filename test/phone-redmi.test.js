@@ -116,3 +116,27 @@ test('returnHome presses Back at most twice, then closes and reopens XHS once',a
  assert.equal(shells.filter(c=>c==='am force-stop com.xingin.xhs').length,1);
  assert.equal(at,'home');
 });
+
+test('a follow not seen on the profile is reported with what was on screen, and never tapped twice',async()=>{
+ const {s,social}=englishPhone();
+ let shown=0;const ui=social.nav.ui.bind(social.nav);
+ // After the tap the profile stays hidden behind something else.
+ social.nav.ui=async()=>{const n=await ui();if(s.at==='followed'){shown++;return redmi('note_video');}return n;};
+ await assert.rejects(social.run('/follow',{nickname:NICK,user_id:'5be78c86d7af4c00018b6b3d',read_notes:0}),
+  e=>e.code==='FOLLOW_UNCONFIRMED'&&e.scope==='item'&&/Say something/.test(e.detail));
+ assert.equal(shown,6,'six looks');
+ assert.equal(s.log.filter(e=>e[0]==='tap'&&e[1]==='profile').length,1,'one tap only');
+});
+test('a follow confirmed late is still a follow',async()=>{
+ const {s,social}=englishPhone();
+ let looks=0;const ui=social.nav.ui.bind(social.nav);
+ social.nav.ui=async()=>{const n=await ui();if(s.at==='followed'&&++looks<5)return redmi('note_video');return n;};
+ assert.deepEqual(await social.run('/follow',{nickname:NICK,user_id:'5be78c86d7af4c00018b6b3d',read_notes:0}),{state:'followed',notes_read:0});
+});
+test("the real followed screens read as followed: profile row and Users tab",()=>{
+ const p=redmi("profile_followed");
+ assert.equal(parsers.isProfile(p),true);
+ assert.equal(parsers.followState(p).state,"followed");
+ const row=searchUserRows(redmi("search_users_followed"),NICK).find(r=>r.redId===RED);
+ assert.ok(row);
+});

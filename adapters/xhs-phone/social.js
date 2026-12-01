@@ -415,12 +415,15 @@ class XhsSocial {
   await this.pause(700,2600);
   await this.tap(state.node,900,1800);
   this.trace.push('follow_tap');
-  for(let attempt=0;attempt<4;attempt++){
+  // The App may show something else for a moment after the tap (seen on the
+  // Redmi: the follow had gone through, the profile was not shown for ~12 s).
+  // Look a while longer, never tap again, and keep what was on screen.
+  for(let attempt=0;attempt<6;attempt++){
    nodes=await this.ui();this.actionRisk(nodes);
    if(isProfile(nodes)&&followState(nodes)?.state==='followed'){await this.pause(1500,4500);return {state:'followed',notes_read:read};}
-   await this.pause(600,1400);
+   await this.pause(...(attempt<3?[600,1400]:[2500,4500]));
   }
-  fail('FOLLOW_UNCONFIRMED');
+  fail('FOLLOW_UNCONFIRMED','item',nodes.map(label).filter(Boolean).slice(0,20).join('|'));
  }
  async openChat(nickname){
   let nodes=await this.openProfile(nickname);
