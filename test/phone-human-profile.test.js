@@ -14,15 +14,19 @@ const scripted=(...values)=>{const q=[...values];return ()=>q.length?q.shift():.
 const mulberry=seed=>()=>{seed|=0;seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return ((t^t>>>14)>>>0)/4294967296;};
 
 // ---- navigation on real GM1910 screens --------------------------------------------------
+// Every command the fake phone receives must pass the real device gateway:
+// a refused one stops the phone in production (ADB_COMMAND_UNSUPPORTED).
+const {validateCommand}=require('../service/device_gateway');
+const allowed=args=>validateCommand(['shell',...args.map(String)],{clipboard_port:38617});
 function phone({profile=screen('profile')}={}){
  const screens={search_all:screen('search_all'),search_users:screen('search_users'),profile,note:screen('note')};
  const s={at:'home',taps:[],shells:[]};
  const adb={serial:'S',wait:async()=>{},ui:async()=>screens[s.at]||[],
-  shell:async(...args)=>{const cmd=args.join(' ');s.shells.push(cmd);
+  shell:async(...args)=>{allowed(args);const cmd=args.join(' ');s.shells.push(cmd);
    if(cmd.includes('xhsdiscover://search/result'))s.at='search_all';
    if(cmd==='input keyevent 4')s.at=s.at==='note'?'profile':s.at;
    return '';},
-  tap:async node=>{s.taps.push({label:label(node),center:node.center,node});
+  tap:async node=>{allowed(['input','tap',...node.center]);s.taps.push({label:label(node),center:node.center,node});
    if(s.at==='search_all'&&label(node)==='用户')s.at='search_users';
    else if(s.at==='search_users'&&label(node)===NICK)s.at='profile';
    else if(s.at==='profile'&&/^笔记,/.test(node['content-desc']||''))s.at='note';}};
@@ -64,6 +68,16 @@ test('a grid note is opened by its cover (never the like corner) and closed back
  assert.ok(tap.center[1]>top&&tap.center[1]<top+card.height*.6,'upper part of the cover');
  assert.equal(p.s.at,'note');
  await p.nav.leaveNote();assert.equal(p.s.at,'profile');
+});
+
+test('a grid note tap lands on whole pixels even when the card has an odd height',async()=>{
+ // Redmi 12-01 10:21: an odd-height card put the tap on y=N.5 and the gateway stopped the phone.
+ const odd=screen('profile').map(n=>/^笔记,/.test(n['content-desc']||'')?{...n,height:n.height|1,width:n.width|1}:n);
+ for(let seed=1;seed<=40;seed++){
+  const p=phone({profile:odd});p.s.at='profile';p.nav.random=mulberry(seed);
+  assert.equal(await p.nav.openGridNote(),true);
+  assert.ok(p.s.taps.at(-1).center.every(Number.isInteger),JSON.stringify(p.s.taps.at(-1).center));
+ }
 });
 
 // ---- consumer: choices, dwell and safety ------------------------------------------------

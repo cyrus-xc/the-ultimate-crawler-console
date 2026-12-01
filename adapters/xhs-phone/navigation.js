@@ -321,7 +321,9 @@ class XhsNavigation {
     if(!cards.length)return false;
     const card=cards[Math.min(cards.length-1,Math.floor(this.random()*cards.length))];
     // Upper middle of the cover: never the like control in the card's corner.
-    const [x,y]=[card.center[0]+Math.round(between(this.random,-.2,.2)*card.width),top(card)+Math.round(between(this.random,.25,.55)*card.height)];
+    // Whole pixels only: an odd-height card puts its top on a half pixel, and
+    // the device gateway refuses a fractional tap (ADB_COMMAND_UNSUPPORTED).
+    const [x,y]=[Math.round(card.center[0]+between(this.random,-.2,.2)*card.width),Math.round(top(card)+between(this.random,.25,.55)*card.height)];
     await this.action(()=>this.adb.tap({...card,center:[x,y]}));
     await this.adb.wait(Math.round(between(this.random,1200,2200)));
     nodes=await this.ui();
