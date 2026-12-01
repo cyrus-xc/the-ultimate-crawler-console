@@ -74,7 +74,8 @@ class Planner {
  }
  templates(){
   try{const list=JSON.parse(fs.readFileSync(this.templatesFile,'utf8'));
-   return list.filter(t=>typeof t?.text==='string'&&t.text.split('{title}').length===2);}catch{return [];}
+   // A template may name one of the creator's notes ({title}) or speak of the feed in general.
+   return list.filter(t=>typeof t?.text==='string'&&t.text.split('{title}').length<=2);}catch{return [];}
  }
  // Opening messages for creators followed 0-2 days ago that have none yet:
  // drafts only, every one needs a person's approval before it is sent.
@@ -88,13 +89,15 @@ class Planner {
   const out=[];
   for(const a of acts.filter(x=>x.kind==='follow'&&x.state==='done'&&now-x.done_at<3*DAY&&!messaged.has(x.payload.user_id))){
    const c=byUid.get(a.payload.user_id),title=c&&noteTitle(c);
-   if(!title){errors.push('DM_NO_NOTE_TITLE');continue;}
    // Different wording per creator, and not the same template twice in a row on one account.
    const recent=acts.filter(x=>x.kind==='dm'&&x.device_id===a.device_id).slice(0,10).map(x=>x.payload.template_id);
-   const pool=templates.filter(t=>!recent.includes(t.id));const pick=(pool.length?pool:templates)[Math.floor(hash(a.payload.user_id)*(pool.length||templates.length))];
-   const message=pick.text.replace('{title}',title);
+   const usable=templates.filter(t=>title||!t.text.includes('{title}'));
+   if(!usable.length){errors.push('DM_NO_NOTE_TITLE');continue;}
+   const pool=usable.filter(t=>!recent.includes(t.id)),from=pool.length?pool:usable;
+   const pick=from[Math.floor(hash(a.payload.user_id+':'+acts.filter(x=>x.kind==='dm'&&x.payload.user_id===a.payload.user_id).length)*from.length)];
+   const message=pick.text.replace('{title}',title||'');
    try{out.push(await this.api('POST','/v1/activities',{kind:'dm',device_id:a.device_id,note:a.note,
-    payload:{user_id:a.payload.user_id,nickname:a.payload.nickname,profile_url:c.profile_url||null,message,template_id:pick.id,followed_activity_id:a.id}}));}
+    payload:{user_id:a.payload.user_id,nickname:a.payload.nickname,profile_url:c?.profile_url||null,message,template_id:pick.id,followed_activity_id:a.id}}));}
    catch(e){errors.push(e.code);}
   }
   return out;
