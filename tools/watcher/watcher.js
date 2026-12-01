@@ -19,6 +19,19 @@ const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const localDay=ms=>Math.floor((ms+OFFSET)/DAY)*DAY-OFFSET;
 const stamp=ms=>new Date(ms+OFFSET).toISOString().slice(0,16).replace('T',' ');
 const AGENT='crawler',FIX_PER_DAY=3,LLM_PER_HOUR=6;
+// Feishu readers know the phones by name, and must see who acted: a code
+// rule (rest + reconnect) fixes; the local model only explains.
+const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web'};
+const nameOf=id=>NAMES[id]?`${NAMES[id]} (${id})`:id;
+function explainAlert(code){
+ const [kind,detail='']=code.split(':');
+ return ({SELF_FIX_LIMIT:`stopped: the automatic fix (code rule: rest + reconnect) was already used ${FIX_PER_DAY}/${FIX_PER_DAY} times today; last error ${detail}. It stays stopped until a person looks or tomorrow.`,
+  SELF_FIX_FAILED:`stopped: the automatic fix (rest + reconnect) did not bring it back (${detail}).`,
+  FAILED_IN_ROW_3:`stopped: 3 failures in a row (${detail}); not fixed automatically.`,
+  PHONE_NEEDS_REPAIR:`stopped (${detail||'unknown'}); this error is not on the automatic-fix list.`,
+  PACING_STOPPED:`resting for the rest of the day after a platform signal (${detail}).`,
+  WARMUP_FAILED:`warm-up failed (${detail}).`}[kind])||code;
+}
 const SELF_FIX=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBSERVED','UI_BLOCKED_BY_OVERLAY',
  'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','QUICK_FILTER_RESET_UNAVAILABLE',
  'APP_WARNING_CANCEL_UNAVAILABLE','APP_WARNING_DISMISS_FAILED','ADB_COMMAND_UNSUPPORTED']);
@@ -178,6 +191,7 @@ class Watcher {
   const record={agent:AGENT,at:this.now(),device:d.id,self_fix:code,ok:result.ok,result:result.code||'ready',fixes_today:fixes.n+1};
   this.append('digests.jsonl',JSON.stringify(record)+'\n');
   this.journal(`자가 수정 ${result.ok?'성공':'실패'} · ${d.id}`,`- 원인 ${code}, 휴식 후 connection repair 호출\n- 결과 ${record.result}, 오늘 ${record.fixes_today}/${FIX_PER_DAY}회`);
+  await this.feishu(`Crawler auto-fix (code rule: rest + reconnect, no AI): ${nameOf(d.id)} after ${code} -> ${result.ok?'back to work':'still down: '+record.result} (${record.fixes_today}/${FIX_PER_DAY} today)`);
   return result.ok;
  }
 
@@ -200,7 +214,8 @@ class Watcher {
   }
   for(const [id,value] of Object.entries(wanted)){
    if(this.state.alerts[id]===value)continue;
-   if(await this.feishu(`Crawler watcher alert (person needed): ${id}: ${value}`,{all:true}))this.state.alerts[id]=value;
+   const lines=value.split(',').map(c=>`- ${explainAlert(c)} [${c}]`).join('\n');
+   if(await this.feishu(`Crawler watcher alert (person needed): ${nameOf(id)}\n${lines}`,{all:true}))this.state.alerts[id]=value;
   }
   for(const id of Object.keys(this.state.alerts))if(!wanted[id])delete this.state.alerts[id];
  }
@@ -235,7 +250,8 @@ class Watcher {
    this.journal(`탐지 ${incident.code} · ${incident.device} · ${incident.op||''}`,
     `- 직전 30분: 작업 ${seq.items.length}건, 작업 간격(초) ${JSON.stringify(seq.gaps_s.slice(-10))}, 입력 ${JSON.stringify(seq.input_counts)}\n`+
     (incident.overlay?`- 오버레이: ${incident.overlay}\n`:'')+(screen?`- 화면: ${screen}\n`:'')+`\n${answer||'(로컬 모델 응답 없음: 증거만 기록)'}`);
-   await this.feishu(`Crawler interruption: ${incident.device} ${incident.code} at ${stamp(incident.at).slice(11)}`+(screen?`\nScreen: ${screen}`:'')+`\n${answer||'(local model unavailable; evidence saved)'}`);
+   await this.feishu(`Crawler interruption: ${nameOf(incident.device)} ${incident.code} at ${stamp(incident.at).slice(11)}`+(screen?`\nScreen: ${screen}`:'')+
+    (answer?`\nDeepSeek analysis only (nothing was changed automatically):\n${answer}`:'\n(local model unavailable; evidence saved)'));
   }
  }
  newEvents(){

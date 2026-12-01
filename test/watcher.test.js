@@ -107,7 +107,7 @@ test('a transient App crash rests 2-5 minutes, then the guarded repair returns t
  f.at(f.now()+5*60000);await w.cycle();
  assert.equal(repairs.length,1);assert.equal(repairs[0].url,'http://127.0.0.1:8790/v1/devices/repair-connection');
  assert.equal(repairs[0].auth,'Bearer tok');assert.deepEqual(repairs[0].body,{device_id:'android:p'});
- assert.deepEqual(messages(),[],'a successful self-fix needs no person');
+ assert.deepEqual(messages().filter(m=>m.includes("person needed")),[],'a successful self-fix needs no person');
  assert.match(fs.readFileSync(path.join(f.runtime,'watcher','journal.md'),'utf8'),/자가 수정 성공/);
  const status=JSON.parse(fs.readFileSync(path.join(f.runtime,'watcher','status.json'),'utf8'));
  assert.equal(status.agent,'crawler');assert.equal(status.until,null);assert.deepEqual(status.self_fixes_today,{'android:p':1});
@@ -116,13 +116,13 @@ test('a transient App crash rests 2-5 minutes, then the guarded repair returns t
 test('a warning dialog that could not be dismissed is fixed by the watcher',async t=>{
  const f=setup(t);const {w,repairs,messages}=fixWatcher(f);
  failPhone(f,'APP_WARNING_CANCEL_UNAVAILABLE');f.at(f.now()+10*60000);await w.cycle();
- assert.equal(repairs.length,1);assert.deepEqual(messages(),[]);
+ assert.equal(repairs.length,1);assert.deepEqual(messages().filter(m=>m.includes("person needed")),[]);
 });
 
 test('a command the gateway refused (an adapter bug) is fixed, not left idle for hours',async t=>{
  const f=setup(t);const {w,repairs,messages}=fixWatcher(f);
  failPhone(f,'ADB_COMMAND_UNSUPPORTED');f.at(f.now()+10*60000);await w.cycle();
- assert.equal(repairs.length,1);assert.deepEqual(messages(),[]);
+ assert.equal(repairs.length,1);assert.deepEqual(messages().filter(m=>m.includes("person needed")),[]);
 });
 
 test('a failure outside the whitelist is never fixed and alerts a person',async t=>{
@@ -136,7 +136,7 @@ test('keyword (item) failures do not count toward three in a row',async t=>{
  for(let i=0;i<2;i++){f.store.submit(input({idempotency_key:'item'+i+key,targets:[{post_id:'i'+i}]}));const c=f.store.claim();f.at(f.now()+5000);f.store.fail(c,{code:'QUICK_FILTER_RESET_UNAVAILABLE',scope:'item'});}
  assert.equal(failPhone(f,'APP_MAIN_PROCESS_MISMATCH'),'unavailable');
  f.at(f.now()+10*60000);await w.cycle();
- assert.equal(repairs.length,1,'the phone fault is fixed');assert.deepEqual(messages(),[]);
+ assert.equal(repairs.length,1,'the phone fault is fixed');assert.deepEqual(messages().filter(m=>m.includes("person needed")),[]);
 });
 
 test('three failures in a row alert instead of fixing',async t=>{
@@ -150,13 +150,16 @@ test('a failed repair alerts, and fixes stop at three per phone per day',async t
  const f=setup(t);
  const failing=fixWatcher(f,'unavailable');
  failPhone(f,'UI_BLOCKED_BY_OVERLAY');f.at(f.now()+10*60000);await failing.w.cycle();
- assert.equal(failing.repairs.length,1);assert.match(failing.messages()[0],/SELF_FIX_FAILED:UI_BLOCKED_BY_OVERLAY/);
+ assert.equal(failing.repairs.length,1);assert.match(failing.messages().join('\n'),/SELF_FIX_FAILED:UI_BLOCKED_BY_OVERLAY/);
  const f2=setup(t);const {w,repairs,messages}=fixWatcher(f2);
  for(let i=0;i<4;i++){
   f2.store.submit(input({idempotency_key:'ok'+i+key,targets:[{post_id:'ok'+i}]}));f2.store.finish(f2.store.claim(),'succeeded');
   failPhone(f2,'PHONE_PAGE_RESPONSE_UNOBSERVED');f2.at(f2.now()+10*60000);await w.cycle();
  }
  assert.equal(repairs.length,3);assert.match(messages().at(-1),/SELF_FIX_LIMIT:PHONE_PAGE_RESPONSE_UNOBSERVED/);
+ // Readers see who acted: the code rule fixed it, and why it stopped.
+ assert.equal(messages().filter(m=>m.includes('auto-fix (code rule: rest + reconnect, no AI)')).length,3);
+ assert.ok(messages().at(-1).includes('used 3/3 times today'));
 });
 
 test('the shared local model is asked at most six times an hour',async t=>{
