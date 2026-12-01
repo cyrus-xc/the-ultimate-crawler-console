@@ -52,6 +52,20 @@ test('a phone follows inside its usage time, never two in a row without a 20-120
  assert.equal(follows().length,1,'not again within 20 minutes');
 });
 
+test('a web follow sends only what the web session decodes, and a failure still spaces the next',async t=>{
+ const f=fixture(t);
+ for(let i=0;i<3;i++){const a=f.activity.propose('follow',web,{user_id:uid(i),nickname:'k'+i});f.activity.decide(a.id,true);}
+ if(f.activity.target(web,'follow',localDay(f.now()))===0)return;
+ const job=f.activity.due(web,f.now());assert.equal(job?.kind,'follow');
+ f.activity.run(f.store.devices().find(d=>d.id===web),job,5*MIN);await settle(f.activity);
+ const follows=f.calls.filter(c=>c[1]==='/follow');assert.equal(follows.length,1);
+ // crawler.FollowRequest has user_id and xsec_token only (DisallowUnknownFields).
+ assert.deepEqual(Object.keys(follows[0][2]).filter(k=>!['user_id','xsec_token'].includes(k)),[]);
+ f.store.db.prepare("UPDATE activities SET state='failed' WHERE id=?").run(job.activity.id);
+ f.advance(MIN);
+ assert.notEqual(f.activity.due(web,f.now())?.kind,'follow','no new try right after a failed one');
+});
+
 test('the opening DM waits 1-3 days after the follow and goes out once per creator',async t=>{
  const f=fixture(t);
  const fo=f.activity.propose('follow',web,{user_id:uid(7),nickname:'kol'});f.activity.decide(fo.id,true);

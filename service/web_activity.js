@@ -134,7 +134,8 @@ class WebActivity {
   this.store.db.prepare(`UPDATE activities SET state='approved',decided=?,decided_by='notice' WHERE kind='follow' AND state='proposed' AND auto_at<=?`).run(now,now);
   const done=(kind,since)=>this.store.db.prepare(`SELECT count(*) n,max(done_at) last,max(id) lastId FROM activities WHERE kind=? AND device_id=? AND state='done' AND done_at>=?`).get(kind,deviceId,since);
   const first=(kind,extra='')=>this.store.db.prepare(`SELECT id FROM activities WHERE kind=? AND device_id=? AND state='approved' ${extra} ORDER BY id LIMIT 1`).get(kind,deviceId);
-  const spaced=kind=>{const d=done(kind,now-DAY);return !d.last||now-d.last>=this.gapAfter(d.lastId);};
+  // A failed try spaces the next one too: never several tries back to back.
+  const spaced=kind=>{const d=this.store.db.prepare(`SELECT max(done_at) last,max(id) lastId FROM activities WHERE kind=? AND device_id=? AND state IN ('done','failed') AND done_at>=?`).get(kind,deviceId,now-DAY);return !d.last||now-d.last>=this.gapAfter(d.lastId);};
   const active=this.active(deviceId,now);
   // Replies a person wrote go out first, whenever the account is on.
   const reply=first('dm',"AND json_extract(payload,'$.reply')=1");
@@ -238,7 +239,9 @@ class WebActivity {
      this.store.event(null,'activity.inbox',{device_id:device.id,threads:threads.length,unread:threads.filter(t=>t.unread).length});
     }else{
      const a=job.activity,p=a.payload;
-     const body=a.kind==='follow'?{user_id:p.user_id,nickname:p.nickname,read_notes:3,...(p.xsec_token?{xsec_token:p.xsec_token}:{})}:
+     // The web session decodes strictly (user_id, xsec_token only): anything
+     // more is refused before XHS is reached (INVALID_USER_ID, 12-01 12:29).
+     const body=a.kind==='follow'?{user_id:p.user_id,...(device.kind==='android'?{nickname:p.nickname,read_notes:3}:{}),...(p.xsec_token?{xsec_token:p.xsec_token}:{})}:
       a.kind==='dm'?{user_id:p.user_id,nickname:p.nickname,message:p.message}:
       {title:p.title,content:p.content,tags:p.tags||[],images:p.images,visibility:p.visibility||'',
        // Only an approved post reaches here; the phone refuses to publish without this.
