@@ -7,7 +7,8 @@
 // range; nothing here waits a fixed time.
 const fs=require('node:fs'),path=require('node:path');
 const {writeAndroidClipboard}=require('../../android/android_clipboard');
-const {XhsNavigation,label,discoveryTitle}=require('./navigation');
+const {XhsNavigation,label,discoveryTitle,searchUserRows,isNoteUi,RED_ID}=require('./navigation');
+const {knownIdentity}=require('./identity');
 
 const XHS='com.xingin.xhs';
 const OWNER='local:phone-activity';
@@ -38,19 +39,23 @@ const sameName=(a,b)=>String(a||'').replace(/\s+/g,' ').trim()===String(b||'').r
 
 // ---- platform signals -------------------------------------------------------
 // Shown by XHS itself; the transport already stops on login/verification.
-const DENIED=/访问已被限制|检测到异常访问|安全验证|验证码|请先登录|账号已退出登录/;
+const DENIED=/访问已被限制|检测到异常访问|安全验证|验证码|请先登录|账号已退出登录|Access (?:is )?restricted|unusual (?:access|activity)|Security verification|Verification code|Please log ?in|logged out/i;
 // Feedback right after our own follow/send/publish tap. Checked only on short
 // labels at that moment, so a note's body text cannot brake the account.
 const ACTION_RISK=/操作(?:过于|太)?频繁|频繁操作|账号(?:存在)?异常|功能(?:暂时)?(?:已)?(?:被)?限制|已被限制|禁言|违反社区|社区规范|暂时无法(?:关注|私信|发送|发布)|关注(?:已)?达(?:到)?上限|今日关注|发送过于频繁/;
 const DM_REFUSED=/发送失败|消息发送失败|对方(?:已)?(?:关闭|设置了)(?:私信|消息)|无法(?:给对方)?发送|你已被对方|已将你拉黑|对方暂不接收/;
 
 // ---- screens ----------------------------------------------------------------
-const tabBar=nodes=>['首页','消息','我'].every(t=>nodes.some(n=>label(n)===t&&n.center))&&nodes.some(n=>n['content-desc']==='发布');
+// Chinese labels from the GM1910 build; the English ones are the Redmi build's
+// names for the same tabs (its home screen has not been dumped yet).
+const TAB=[/^(?:首页|Home)$/i,/^(?:消息|Messages?)$/i,/^(?:我|Me)$/i];
+const tabBar=nodes=>TAB.every(t=>nodes.some(n=>t.test(label(n))&&n.center))&&nodes.some(n=>/^(?:发布|Post|Publish|Create)$/i.test(n['content-desc']||''));
 // Home is the selected 首页 tab; the 我 tab also has a (profile) 搜索 icon.
-const isHome=nodes=>tabBar(nodes)&&nodes.some(n=>n['content-desc']==='首页'&&n.selected==='true')&&nodes.some(n=>['搜索','Search'].includes(label(n))&&clickable(n));
-const isProfile=nodes=>nodes.some(n=>/^小红书号[：:]/.test(label(n)))&&nodes.some(n=>/^(?:已选定)?笔记$/.test(label(n)));
+const isHome=nodes=>tabBar(nodes)&&nodes.some(n=>TAB[0].test(n['content-desc']||'')&&n.selected==='true')&&nodes.some(n=>['搜索','Search'].includes(label(n))&&clickable(n));
+const isProfile=nodes=>nodes.some(n=>RED_ID.test(label(n)))&&nodes.some(n=>/^(?:已选定)?笔记$|^Notes(?: selected)?$/i.test(label(n)));
+const profileRedId=nodes=>{for(const n of nodes){const m=label(n).match(RED_ID);if(m)return m[1];}return null;};
 const profileName=(nodes,nickname)=>{const {height}=viewport(nodes);return nodes.some(n=>sameName(label(n),nickname)&&rect(n)[1]<height*.25);};
-const isNote=nodes=>nodes.some(n=>n['resource-id']===XHS+':id/moreOperateIV'||n['content-desc']==='评论框');
+const isNote=nodes=>isNoteUi(nodes)||nodes.some(n=>n['content-desc']==='评论框');
 const isInbox=nodes=>['赞和收藏','新增关注','评论和@'].every(t=>nodes.some(n=>label(n)===t));
 const isPublishSheet=nodes=>nodes.some(n=>label(n)==='从相册选择');
 const isPicker=nodes=>nodes.some(n=>label(n)==='草稿箱')&&nodes.some(n=>label(n)==='照片')&&nodes.some(n=>n['content-desc']==='关闭');
@@ -58,8 +63,9 @@ const isImageEdit=nodes=>nodes.some(n=>label(n)==='滤镜')&&nodes.some(n=>label
 const isEditor=nodes=>nodes.some(n=>label(n)==='发笔记'&&clickable(n))&&nodes.filter(n=>/EditText$/.test(n.class||'')).length>=2;
 
 function searchTabs(nodes){
- const tab=name=>nodes.find(n=>label(n)===name&&rect(n)[1]<700);
- return {all:tab('全部'),users:tab('用户')};
+ const {height}=viewport(nodes);
+ const tab=name=>nodes.find(n=>name.test(label(n))&&rect(n)[1]<height*.3);
+ return {all:tab(/^(?:全部|All)$/i),users:tab(/^(?:用户|Users)$/i)};
 }
 // A user result: the smallest clickable row holding the exact nickname and a
 // follower count. Note cards by the same author carry no follower count.
@@ -68,7 +74,7 @@ function userRows(nodes,nickname){
  for(const name of nodes.filter(n=>sameName(label(n),nickname))){
   const container=enclosing(nodes,name,n=>clickable(n)&&n!==name);
   if(!container)continue;
-  if(!textsIn(nodes,rect(container)).some(t=>/^粉丝[·\s]?[\d.]+[万亿]?$/.test(label(t))))continue;
+  if(!textsIn(nodes,rect(container)).some(t=>/^(?:粉丝|Fans)[·\s]?[\d.]+[万亿kKmM]?$/i.test(label(t))))continue;
   rows.set(container.bounds||rect(container).join(','),{row:container,name});
  }
  return [...rows.values()];
@@ -96,11 +102,13 @@ function followState(nodes){
 // uiautomator cannot dump a playing video page.
 function noteCards(nodes){
  const {height}=viewport(nodes);
- return nodes.filter(n=>clickable(n)&&/^(?:笔记|图文|图片),/.test(label(n))&&rect(n)[3]<=height*.97&&rect(n)[1]>=0)
+ return nodes.filter(n=>clickable(n)&&/^(?:笔记|图文|图片|Note|Image|Photo|Post)[,，]/i.test(label(n))&&rect(n)[3]<=height*.97&&rect(n)[1]>=0)
   .map(n=>({node:n,title:discoveryTitle(n)}));
 }
 // The profile header scrolls away with the grid; its cards still name the author.
-const onProfile=(nodes,nickname)=>isProfile(nodes)&&profileName(nodes,nickname)||noteCards(nodes).some(c=>label(c.node).includes(',来自'+String(nickname).trim()+','));
+// Any card (videos too) names its author: ",来自<nick>," / ", from <nick>,".
+const byAuthor=(n,nickname)=>{const s=label(n),nick=String(nickname).trim();return s.includes(',来自'+nick+',')||s.includes(', from '+nick+',');};
+const onProfile=(nodes,nickname)=>isProfile(nodes)&&profileName(nodes,nickname)||nodes.some(n=>clickable(n)&&byAuthor(n,nickname));
 const imageCount=nodes=>{for(const n of nodes){const m=label(n).match(/^图片,第\d+张,共(\d+)张/);if(m)return {count:+m[1],node:n};}return {count:1,node:null};};
 
 // ---- chats ------------------------------------------------------------------
@@ -230,8 +238,8 @@ function validate(route,body){
 }
 
 class XhsSocial {
- constructor(adb,{guard=()=>{},random=Math.random,signal,sleep,writeClipboard=writeAndroidClipboard,clipboardPort,searchInput='clipboard',nav,now=Date.now}={}){
-  this.adb=adb;this.guard=guard;this.random=random;this.signal=signal;this.writeClipboard=writeClipboard;this.now=now;
+ constructor(adb,{guard=()=>{},random=Math.random,signal,sleep,writeClipboard=writeAndroidClipboard,clipboardPort,searchInput='clipboard',nav,now=Date.now,identify=()=>null}={}){
+  this.identify=identify;this.adb=adb;this.guard=guard;this.random=random;this.signal=signal;this.writeClipboard=writeClipboard;this.now=now;
   this.clipboardPort=clipboardPort??adb.clipboardPort;this.searchInput=searchInput;
   this.nav=nav||new XhsNavigation(adb,{guard:async()=>guard(),writeClipboard,clipboardPort:this.clipboardPort,random,searchInput});
   this.sleep=sleep||(ms=>new Promise((resolve,reject)=>{
@@ -282,7 +290,9 @@ class XhsSocial {
  }
  async returnHome(){
   let nodes=await this.ui();
-  for(let depth=0;depth<6&&!isHome(nodes);depth++){
+  // At most two steps back (a person does not press Back again and again);
+  // anything deeper is closed and reopened once.
+  for(let depth=0;depth<2&&!isHome(nodes);depth++){
    const home=nodes.find(n=>label(n)==='首页'&&n['content-desc']==='首页'&&clickable(n));
    if(home&&tabBar(nodes))await this.tap(home,400,1000);else await this.back();
    nodes=await this.ui();
@@ -310,25 +320,28 @@ class XhsSocial {
  }
 
  // ---- shared: search -> user -> profile -----------------------------------
- async openProfile(nickname){
-  await this.returnHome();
+ // The user is told apart from namesakes by the 用户 tab: exactly one row
+ // with this nickname, or, when this user_id's 小红书号 is known, the one row
+ // showing it, which the profile must show again before anything is tapped there.
+ async openProfile(nickname,{redId=null}={}){
+  // A phone that searches through XHS's own search link gets there from any
+  // screen; only the typed search starts from home.
+  if(this.searchInput==='clipboard')await this.returnHome();
   await this.pause(600,2200);
   await this.nav.search(nickname);
   let nodes=await this.waitFor(n=>!!searchTabs(n).users,'SEARCH_RESULTS_UNOBSERVED',{tries:6});
   await this.pause(900,2600);nodes=await this.ui();
-  let rows=userRows(nodes,nickname);
-  // A person either taps the user card at the top of 全部 or opens 用户.
-  if(!rows.length||this.random()<.45){
-   const {users}=searchTabs(nodes);
-   if(users.selected!=='true')await this.tap(enclosing(nodes,users)||users,800,1800);
-   nodes=await this.waitFor(n=>searchTabs(n).users?.selected==='true'&&(userRows(n,nickname).length>0||n.some(x=>/无更多用户|没有找到|暂无/.test(label(x)))),'USER_RESULTS_UNOBSERVED',{tries:5});
-   rows=userRows(nodes,nickname);
-  }
-  if(!rows.length)fail('USER_NOT_FOUND','item',nickname);
+  const {users}=searchTabs(nodes);
+  if(users.selected!=='true')await this.tap(enclosing(nodes,users)||users,800,1800);
+  nodes=await this.waitFor(n=>searchTabs(n).users?.selected==='true'&&(searchUserRows(n,nickname).length>0||n.some(x=>/无更多用户|没有找到|暂无|No more users|No results/i.test(label(x)))),'USER_RESULTS_UNOBSERVED',{tries:5});
+  const named=searchUserRows(nodes,nickname);
+  const rows=redId?named.filter(r=>r.redId===redId):named;
+  if(!rows.length)fail(redId&&named.length?'USER_IDENTITY_UNMATCHED':'USER_NOT_FOUND','item',nickname);
   if(rows.length>1)fail('USER_AMBIGUOUS','item',nickname);
   this.trace.push('user_result');
-  await this.tap(rows[0].name,900,2000);
+  await this.tap(rows[0].node,900,2000);
   nodes=await this.waitFor(n=>isProfile(n)&&profileName(n,nickname),'PROFILE_UNCONFIRMED',{tries:6});
+  if(redId&&profileRedId(nodes)!==redId)fail('PROFILE_IDENTITY_MISMATCH','item',nickname);
   this.trace.push('profile');
   return nodes;
  }
@@ -383,8 +396,9 @@ class XhsSocial {
  }
 
  // ---- routes -----------------------------------------------------------------
- async follow({nickname,read_notes=3}){
-  let nodes=await this.openProfile(nickname);
+ async follow({nickname,user_id,read_notes=3}){
+  const identity=user_id?this.identify(user_id):null;
+  let nodes=await this.openProfile(nickname,{redId:identity?.redId||null});
   let state=followState(nodes);
   if(state?.state==='followed')return {state:'already',notes_read:0};
   await this.pause(1500,5000);
@@ -667,7 +681,7 @@ async function runPhoneActivity({store,gateway,deviceId,transportFactory,searchI
  }};
  try{
   const adb=transportFactory({gateway,store,claim:{device_id:deviceId,lease},context});
-  const social=(socialFactory||((a,o)=>new XhsSocial(a,o)))(adb,{guard:context.guard,random,signal:merged,sleep,searchInput,clipboardPort:adb.clipboardPort});
+  const social=(socialFactory||((a,o)=>new XhsSocial(a,o)))(adb,{guard:context.guard,random,signal:merged,sleep,searchInput,clipboardPort:adb.clipboardPort,identify:userId=>knownIdentity(store,userId)});
   const data=await social.run(route,body);
   context.guard();
   return data;

@@ -197,12 +197,14 @@ test('an already followed user is not tapped again',async()=>{
  assert.equal(phone.count('tap','profile'),0);
 });
 
-test('the user card on the 全部 tab is used when the draw says so',async()=>{
- const phone=profileWorld();
- const {s}=social(phone,{random:()=>.9});
- await s.run('/follow',{nickname:NICK,read_notes:0});
- assert.ok(phone.log.some(e=>e[0]==='tap'&&e[1]==='search_all'&&e[2]===NICK));
- assert.equal(phone.log.some(e=>e[0]==='tap'&&e[1]==='search_all'&&e[2]==='[285,332][495,497]'),false);
+test('the user is always chosen on the 用户 tab, never from the 全部 card that cannot show namesakes',async()=>{
+ for(const r of [.1,.9]){
+  const phone=profileWorld();
+  const {s}=social(phone,{random:()=>r});
+  await s.run('/follow',{nickname:NICK,read_notes:0});
+  assert.equal(phone.log.some(e=>e[0]==='tap'&&e[1]==='search_all'&&e[2]===NICK),false);
+  assert.ok(phone.log.some(e=>e[0]==='tap'&&e[1]==='search_users'&&e[2]===NICK));
+ }
 });
 
 test('a missing or ambiguous user is an item failure before any follow',async()=>{

@@ -11,16 +11,25 @@ const failed=code=>{throw new DevicePause(code,code);};
 function choose(nodes,predicate,code){const found=nodes.filter(predicate);if(found.length!==1)failed(code);return found[0];}
 function isProfileUi(nodes){
  const labels=nodes.map(label);
- return labels.some(t=>/^(?:已选定)?笔记$|^(?:Selected )?Notes$|^노트$/i.test(t))
-  &&labels.some(t=>/^粉丝$|^Followers$|^팔로워$|^小红书号[：:]|^RED ID[：:]/i.test(t));
+ return labels.some(t=>/^(?:已选定)?笔记$|^(?:Selected )?Notes$|^Notes selected$|^노트$/i.test(t))
+  &&labels.some(t=>/^粉丝$|^Followers$|^팔로워$|^小红书号[：:]|^(?:rednote|RED) ID[：:]/i.test(t));
 }
+// A note's detail page. The GM1910 build exposes moreOperateIV; the Redmi's
+// English build obfuscates it but keeps the author/body views.
+const NOTE_IDS=new Set(['com.xingin.xhs:id/moreOperateIV','com.xingin.xhs:id/matrixNickNameView','com.xingin.xhs:id/noteContentText']);
+const isNoteUi=nodes=>nodes.some(n=>NOTE_IDS.has(n['resource-id']));
 const top=n=>n.center[1]-n.height/2,left=n=>n.center[0]-n.width/2;
-const RED_ID=/^小红书号[：:]\s*(\S+)$/;
+// The ID line under a user's name (Chinese and English XHS builds).
+const RED_ID=/^(?:小红书号|rednote ID|RED ID)[：:]\s*(\S+)$/i;
+const USERS_TAB=/^(?:用户|Users)$/i,SEARCH_TABS=/^(?:全部|用户|商品|图片|视频|All|Users|Products|Images|Videos|Locations)$/i;
 // Rows of the search 用户 tab: an exact nickname with the 小红书号 printed
 // under it in the same row. The query box (top of the screen) never counts.
 function searchUserRows(nodes,nickname){
  const ids=nodes.filter(n=>n.center&&RED_ID.test(label(n)));
- return nodes.filter(n=>n.center&&label(n)===nickname&&!/EditText$/.test(n.class||'')&&top(n)>=480).map(name=>{
+ // Results start under the tab row; the query box above repeats the nickname.
+ const tabs=nodes.filter(n=>n.center&&SEARCH_TABS.test(label(n)));
+ const below=tabs.length?Math.max(...tabs.map(n=>top(n)+n.height)):480;
+ return nodes.filter(n=>n.center&&label(n)===nickname&&!/EditText$/.test(n.class||'')&&top(n)>=below).map(name=>{
   const id=ids.find(i=>top(i)>top(name)&&top(i)-top(name)<=320&&Math.abs(left(i)-left(name))<=60);
   return {node:name,redId:id?label(id).match(RED_ID)[1]:null};
  });
@@ -28,7 +37,7 @@ function searchUserRows(nodes,nickname){
 // Image-note cards of a profile grid (videos are left alone: a playing video
 // keeps the UI from settling). Only cards whose upper cover, where the tap
 // lands, is on screen.
-const GRID_NOTE=/^(?:笔记|图文|图片),[\s\S]+,来自[\s\S]+,[\d.,万亿]+赞/;
+const GRID_NOTE=/^(?:笔记|图文|图片|Note|Image|Photo|Post)[,，]\s*[\s\S]+,\s*(?:来自|from )[\s\S]+,\s*[\d.,万亿kKmM]+\s*(?:赞|likes?)/i;
 function gridNotes(nodes){
  const height=Math.max(...nodes.map(n=>n.center?n.center[1]+n.height/2:0));
  return nodes.filter(n=>n.center&&GRID_NOTE.test(String(n['content-desc']||''))&&top(n)>=height*.12&&top(n)+n.height*.6<=height*.92);
@@ -278,14 +287,15 @@ class XhsNavigation {
     await this.search(nickname);
     await this.adb.wait(Math.round(between(this.random,700,1600)));
     let nodes=await this.ui();
-    const tab=nodes.filter(n=>n.center&&label(n)==='用户'&&n.center[1]<700);
+    const height=Math.max(...nodes.map(n=>n.center?n.center[1]+n.height/2:0));
+    const tab=nodes.filter(n=>n.center&&USERS_TAB.test(label(n))&&n.center[1]<height*.3);
     if(tab.length!==1)return false;
     await this.tap(tab[0]);
     let rows=[];
     for(let attempt=0;attempt<5;attempt++){
       await this.adb.wait(Math.round(between(this.random,600,1400)));
       nodes=await this.ui();rows=searchUserRows(nodes,nickname);
-      if(rows.some(r=>r.redId)||nodes.some(n=>/^(?:无更多用户|暂无相关用户|没有找到相关用户)/.test(label(n))))break;
+      if(rows.some(r=>r.redId)||nodes.some(n=>/^(?:无更多用户|暂无相关用户|没有找到相关用户|No more users|No results)/i.test(label(n))))break;
     }
     const match=rows.filter(r=>r.redId===redId);
     if(match.length!==1)return false;
@@ -315,7 +325,7 @@ class XhsNavigation {
     await this.action(()=>this.adb.tap({...card,center:[x,y]}));
     await this.adb.wait(Math.round(between(this.random,1200,2200)));
     nodes=await this.ui();
-    if(nodes.some(n=>n['resource-id']==='com.xingin.xhs:id/moreOperateIV'))return true;
+    if(isNoteUi(nodes))return true;
     if(gridNotes(nodes).length)return false;
     this.adb.logIncident?.({kind:'grid_note_unexpected',labels:nodes.map(label).filter(Boolean).slice(0,20)});
     await this.back();return false;
@@ -325,7 +335,7 @@ class XhsNavigation {
     for(let attempt=0;attempt<2;attempt++){
       await this.back();await this.adb.wait(Math.round(between(this.random,400,900)));
       const nodes=await this.ui();
-      if(!nodes.some(n=>n['resource-id']==='com.xingin.xhs:id/moreOperateIV'))return;
+      if(!isNoteUi(nodes))return;
     }
     failed('GRID_NOTE_NOT_CLOSED');
   }
@@ -415,4 +425,4 @@ class XhsNavigation {
     return {nodes};
   }
 }
-module.exports={XhsNavigation,SORT_LABELS,label,choose,discoveryTitle,searchUserRows,gridNotes};
+module.exports={XhsNavigation,SORT_LABELS,label,choose,discoveryTitle,searchUserRows,gridNotes,isNoteUi,RED_ID};

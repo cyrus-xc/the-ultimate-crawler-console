@@ -63,7 +63,18 @@ function makeTransport({gateway,store,claim,context,cleanup=false,drainOnStop=fa
   }
   // The Android transport's legacy retry must not hide a fence failure or
   // retry an input after uncertain execution. Gateway already owns lifecycle.
-  const result=await execute('', ['-s',device.serial,...args]);
+  // A UI dump is no input: while a video plays uiautomator can fail to find an
+  // idle moment, so a failed dump is tried again briefly (3 tries, 1-2 s apart).
+  const dump=args[0]==='shell'&&args[1]==="'uiautomator'"&&args[2]==="'dump'";
+  let result;
+  for(let attempt=1;;attempt++){
+   try{result=await execute('', ['-s',device.serial,...args]);break;}
+   catch(error){
+    if(!dump||error.code!=='ADB_COMMAND_FAILED'||attempt>=3)throw error;
+    adb.logIncident({kind:'ui_dump_retry',attempt});
+    await adb.wait(1000+Math.round(1000*(context.random||Math.random)()));
+   }
+  }
   const output=String(result.stdout||'');
   if(args[0]==='shell'&&args[1]==="'cat'"&&args[2]==="'/sdcard/handygadgets-ui.xml'"){
    const texts=nodesFromXml(output).map(n=>n.text||n['content-desc']||'');
@@ -107,16 +118,7 @@ class PhoneConsumer {
   return Math.max(5000,ms-searchMs);
  }
  // Nickname and 小红书号 from this user_id's own last profile read, or null.
- knownIdentity(userId){
-  try{
-   const row=this.store.db.prepare(`SELECT json_extract(payload,'$.data.raw.native_profile_ref') ref FROM results
-    WHERE item_key LIKE 'profile.get:%' AND json_extract(payload,'$.data.raw.profile_user_id')=? ORDER BY seq DESC LIMIT 1`).get(userId);
-   if(!row?.ref)return null;
-   const data=this.store.rawEvidence.readJson(JSON.parse(row.ref)),profile=data?.user||data?.user_info||data;
-   const id=String(profile?.userid||profile?.user_id||userId),nickname=String(profile?.nickname||'').trim(),redId=String(profile?.red_id||'').trim();
-   return id===userId&&nickname&&redId?{nickname,redId}:null;
-  }catch{return null;}
- }
+ knownIdentity(userId){return require('./identity').knownIdentity(this.store,userId);}
  // Linger on the profile just read: 1-3 scrolls of its grid and sometimes one
  // note, until the drawn dwell is reached. Time already spent there counts.
  async lingerOnProfile(nav,adb,context,visit){
