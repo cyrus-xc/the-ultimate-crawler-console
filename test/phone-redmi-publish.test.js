@@ -1,0 +1,41 @@
+'use strict';
+// The Redmi's English XHS build, publish / topic-read screens dumped live on
+// 12-02 14:30 hpc (nothing was published; the photo was removed again).
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path');
+const {nodesFromXml}=require('../android/android_adb');
+const {XhsSocial,parsers:p}=require('../adapters/xhs-phone/social');
+const {validateCommand}=require('../service/device_gateway');
+
+const load=name=>nodesFromXml(fs.readFileSync(path.join(__dirname,'fixtures','xhs-phone-redmi','pub_'+name+'.xml'),'utf8'));
+const lbl=n=>String(n.text||n['content-desc']||'').trim();
+
+test('Redmi English build: home, album picker, selection and editor are recognised',()=>{
+ assert.equal(p.isHome(load('home')),true,'Home tab with the "release" plus button');
+ assert.equal(p.isPicker(load('picker_photos')),true,'Drafts / Photos / closure');
+ assert.deepEqual(p.pickerTiles(load('picker_selected')).slice(0,1).map(t=>t.order),[1],'the first photo is selected as 1');
+ assert.equal(p.isEditor(load('editor')),true,'Post notes + two text fields');
+ const f=p.editorFields(load('editor'));
+ assert.deepEqual([f.title.text,f.content.text],['Add a title','Add text']);
+});
+
+test('Redmi English build: topic suggestions read "5B views" style counts',()=>{
+ const rows=p.topicRows(load('topic_suggest')).map(({box,...r})=>r);
+ assert.deepEqual(rows.slice(0,2),[{tag:'food',views:5e9},{tag:'Food',views:24.9e6}]);
+ assert.equal(p.topicViews('894.5K views'),894500);
+ assert.equal(p.topicViews('63.1亿浏览'),6310000000,'the Chinese build still parses');
+});
+
+test('leaving the editor on the English build taps Discard, never Publish',async()=>{
+ const screens=[load('exit4'),load('home')];let i=0;const taps=[];
+ const adb={serial:'7e9c701e',clipboardPort:38617,
+  ui:async()=>screens[Math.min(i,screens.length-1)],
+  tap:async n=>{taps.push(lbl(n));i++;},
+  shell:async(...a)=>{validateCommand(['shell',...a.map(String)],{clipboard_port:38617});if(a[0]==='input'&&a[1]==='keyevent'&&a[2]==='4')i++;return '';},
+  command:async()=>'',wait:async()=>{}};
+ const s=new XhsSocial(adb,{random:()=>.3,sleep:async()=>{},now:()=>Date.now()});
+ await s.discard();
+ assert.deepEqual(taps,['Discard']);
+ assert.ok(!taps.includes('Publish'));
+});

@@ -49,7 +49,7 @@ const DM_REFUSED=/发送失败|消息发送失败|对方(?:已)?(?:关闭|设置
 // Chinese labels from the GM1910 build; the English ones are the Redmi build's
 // names for the same tabs (its home screen has not been dumped yet).
 const TAB=[/^(?:首页|Home)$/i,/^(?:消息|Messages?)$/i,/^(?:我|Me)$/i];
-const tabBar=nodes=>TAB.every(t=>nodes.some(n=>t.test(label(n))&&n.center))&&nodes.some(n=>/^(?:发布|Post|Publish|Create)$/i.test(n['content-desc']||''));
+const tabBar=nodes=>TAB.every(t=>nodes.some(n=>t.test(label(n))&&n.center))&&nodes.some(n=>/^(?:发布|release|Post|Publish|Create)$/i.test(n['content-desc']||''));
 // Home is the selected 首页 tab; the 我 tab also has a (profile) 搜索 icon.
 const isHome=nodes=>tabBar(nodes)&&nodes.some(n=>TAB[0].test(n['content-desc']||'')&&n.selected==='true')&&nodes.some(n=>['搜索','Search'].includes(label(n))&&clickable(n));
 const isProfile=nodes=>nodes.some(n=>RED_ID.test(label(n)))&&nodes.some(n=>/^(?:已选定)?笔记$|^Notes(?: selected)?$/i.test(label(n)));
@@ -57,10 +57,21 @@ const profileRedId=nodes=>{for(const n of nodes){const m=label(n).match(RED_ID);
 const profileName=(nodes,nickname)=>{const {height}=viewport(nodes);return nodes.some(n=>sameName(label(n),nickname)&&rect(n)[1]<height*.25);};
 const isNote=nodes=>isNoteUi(nodes)||nodes.some(n=>n['content-desc']==='评论框');
 const isInbox=nodes=>['赞和收藏','新增关注','评论和@'].every(t=>nodes.some(n=>label(n)===t));
-const isPublishSheet=nodes=>nodes.some(n=>label(n)==='从相册选择');
-const isPicker=nodes=>nodes.some(n=>label(n)==='草稿箱')&&nodes.some(n=>label(n)==='照片')&&nodes.some(n=>n['content-desc']==='关闭');
-const isImageEdit=nodes=>nodes.some(n=>label(n)==='滤镜')&&nodes.some(n=>label(n)==='下一步'&&clickable(n));
-const isEditor=nodes=>nodes.some(n=>label(n)==='发笔记'&&clickable(n))&&nodes.filter(n=>/EditText$/.test(n.class||'')).length>=2;
+// The publish flow on both builds: GM1910 (Chinese) and the Redmi's English
+// build (dumped 12-02: release / Choose from album / Drafts / Photos / closure /
+// Next (1) / Filter / Next / Add a title / Add text / Post notes).
+const ALBUM_ENTRY=/^(?:从相册选择|Choose from album)$/;
+const PLUS_DESC=/^(?:发布|release|Post|Publish|Create)$/i;
+const PHOTOS_TAB=/^(?:照片|Photos)$/;
+const CLOSE_DESC=/^(?:关闭|closure)$/;
+const NEXT=/^(?:下一步|Next)$/;
+const nextWith=count=>new RegExp('^(?:下一步\\('+count+'\\)|Next \\('+count+'\\))$');
+const PUBLISH_BUTTON=/^(?:发笔记|Post notes)$/;
+const TITLE_HINTS=['添加标题','Add a title'],CONTENT_HINTS=['添加正文','Add text'];
+const isPublishSheet=nodes=>nodes.some(n=>ALBUM_ENTRY.test(label(n)));
+const isPicker=nodes=>nodes.some(n=>/^(?:草稿箱|Drafts)$/.test(label(n)))&&nodes.some(n=>PHOTOS_TAB.test(label(n)))&&nodes.some(n=>CLOSE_DESC.test(n['content-desc']||''));
+const isImageEdit=nodes=>nodes.some(n=>/^(?:滤镜|Filter)$/.test(label(n)))&&nodes.some(n=>NEXT.test(label(n))&&clickable(n));
+const isEditor=nodes=>nodes.some(n=>PUBLISH_BUTTON.test(label(n))&&clickable(n))&&nodes.filter(n=>/EditText$/.test(n.class||'')).length>=2;
 
 function searchTabs(nodes){
  const {height}=viewport(nodes);
@@ -198,7 +209,7 @@ function pickerTiles(nodes){
   return {tile,circle,order:mark?+label(mark):null};});
 }
 // Topic suggestions under the editor while a #tag is typed: "上海美食" + "12.3亿浏览".
-const topicViews=t=>{const m=String(t||'').replace(/\s/g,'').match(/^([\d.]+)(亿|万|w|W|k|K)?次?浏览$/);if(!m)return null;return Math.round(Number(m[1])*({亿:1e8,万:1e4,w:1e4,W:1e4,k:1e3,K:1e3}[m[2]]||1));};
+const topicViews=t=>{const m=String(t||'').replace(/\s/g,'').match(/^([\d.]+)(亿|万|w|W|k|K|M|B)?次?(?:浏览|views?)$/i);if(!m)return null;return Math.round(Number(m[1])*({亿:1e8,万:1e4,w:1e4,W:1e4,k:1e3,K:1e3,M:1e6,B:1e9}[m[2]]||1));};
 // Rows are plain TextViews (real dump, 12-01): the name on the left, the
 // count on the right, the name's box spanning the count's line.
 function topicRows(nodes){
@@ -211,7 +222,7 @@ function topicRows(nodes){
  return out;
 }
 const editorFields=nodes=>{const edits=nodes.filter(n=>/EditText$/.test(n.class||'')).sort((a,b)=>rect(a)[1]-rect(b)[1]);return {title:edits[0]||null,content:edits[1]||null};};
-const editorText=(node,hint)=>{const v=String(node?.text||'');return v===hint?'':v;};
+const editorText=(node,hint)=>{const v=String(node?.text||'');return (Array.isArray(hint)?hint:[hint]).includes(v)?'':v;};
 const normalizeText=s=>String(s||'').replace(/\r/g,'').replace(/[ \t]+\n/g,'\n').trim();
 
 // ---- validation -------------------------------------------------------------
@@ -570,14 +581,14 @@ class XhsSocial {
  async pickImages(count){
   let nodes=await this.returnHome();
   await this.pause(800,2500);
-  const plus=nodes.find(n=>n['content-desc']==='发布'&&clickable(n));
+  const plus=nodes.find(n=>PLUS_DESC.test(n['content-desc']||'')&&clickable(n));
   if(!plus)fail('PUBLISH_ENTRY_UNAVAILABLE');
   await this.tap(plus,900,1800);
   nodes=await this.waitFor(isPublishSheet,'PUBLISH_SHEET_UNCONFIRMED');
-  await this.tap(nodes.find(n=>label(n)==='从相册选择'),1000,2200);
+  await this.tap(nodes.find(n=>ALBUM_ENTRY.test(label(n))),1000,2200);
   nodes=await this.waitFor(isPicker,'ALBUM_UNCONFIRMED',{tries:6});
-  const photos=nodes.find(n=>label(n)==='照片'&&rect(n)[1]<600);
-  if(photos&&photos.selected!=='true'){await this.tap(enclosing(nodes,photos)||photos,800,1600);nodes=await this.waitFor(n=>isPicker(n)&&n.some(x=>label(x)==='照片'&&x.selected==='true'),'ALBUM_UNCONFIRMED');}
+  const photos=nodes.find(n=>PHOTOS_TAB.test(label(n))&&rect(n)[1]<600);
+  if(photos&&photos.selected!=='true'){await this.tap(enclosing(nodes,photos)||photos,800,1600);nodes=await this.waitFor(n=>isPicker(n)&&n.some(x=>PHOTOS_TAB.test(label(x))&&x.selected==='true'),'ALBUM_UNCONFIRMED');}
   let tiles=pickerTiles(nodes);
   if(tiles.some(t=>t.order!==null))fail('ALBUM_ALREADY_SELECTED');
   if(tiles.length<count||tiles.slice(0,count).some(t=>!t.circle))fail('ALBUM_TILES_UNAVAILABLE');
@@ -587,22 +598,22 @@ class XhsSocial {
    nodes=await this.ui();tiles=pickerTiles(nodes);
    if(tiles[i]?.order!==i+1)fail('ALBUM_SELECTION_UNCONFIRMED');
   }
-  const next=nodes.find(n=>clickable(n)&&label(n)===`下一步(${count})`);
+  const next=nodes.find(n=>clickable(n)&&nextWith(count).test(label(n)));
   if(!next)fail('ALBUM_SELECTION_UNCONFIRMED');
   this.trace.push('album_selected');
   await this.tap(next,1500,3000);
   nodes=await this.waitFor(isImageEdit,'IMAGE_EDIT_UNCONFIRMED',{tries:8,min:800,max:1800});
   await this.pause(1500,5000);
-  await this.tap(nodes.find(n=>label(n)==='下一步'&&clickable(n)),1500,3000);
+  await this.tap(nodes.find(n=>NEXT.test(label(n))&&clickable(n)),1500,3000);
   return this.waitFor(isEditor,'EDITOR_UNCONFIRMED',{tries:8,min:800,max:1800});
  }
  async fillEditor({title,content,tags=[]}){
   let nodes=await this.paste(title,n=>editorFields(n).title);
-  if(editorText(editorFields(nodes).title,'添加标题')!==title)fail('PUBLISH_TITLE_MISMATCH');
+  if(editorText(editorFields(nodes).title,TITLE_HINTS)!==title)fail('PUBLISH_TITLE_MISMATCH');
   this.trace.push('title');
   await this.pause(1500,5000);
   nodes=await this.paste(content,n=>editorFields(n).content);
-  if(!normalizeText(editorText(editorFields(nodes).content,'添加正文')).startsWith(normalizeText(content)))fail('PUBLISH_CONTENT_MISMATCH');
+  if(!normalizeText(editorText(editorFields(nodes).content,CONTENT_HINTS)).startsWith(normalizeText(content)))fail('PUBLISH_CONTENT_MISMATCH');
   for(const [i,tag] of tags.entries()){
    await this.pause(1200,3500);
    // Tags go on a new line below the text; a picked topic ends with a space.
@@ -618,9 +629,9 @@ class XhsSocial {
    }
   }
   nodes=await this.ui();
-  const text=editorText(editorFields(nodes).content,'添加正文');
+  const text=editorText(editorFields(nodes).content,CONTENT_HINTS);
   if(tags.some(t=>!text.includes('#'+t)))fail('PUBLISH_TAGS_MISMATCH');
-  if(editorText(editorFields(nodes).title,'添加标题')!==title)fail('PUBLISH_TITLE_MISMATCH');
+  if(editorText(editorFields(nodes).title,TITLE_HINTS)!==title)fail('PUBLISH_TITLE_MISMATCH');
   return nodes;
  }
  // Leave the editor without publishing (dry run or failure): never saves.
@@ -628,9 +639,9 @@ class XhsSocial {
   for(let i=0;i<8;i++){
    const nodes=await this.ui();
    if(tabBar(nodes))return;
-   const exit=nodes.find(n=>/^(?:退出|不保存|放弃|丢弃)$/.test(label(n))&&clickable(n));
-   if(exit&&nodes.some(n=>/确定退出|保存|放弃/.test(label(n))))await this.tap(exit);
-   else if(isPicker(nodes))await this.tap(nodes.find(n=>n['content-desc']==='关闭'&&clickable(n)));
+   const exit=nodes.find(n=>/^(?:退出|不保存|放弃|丢弃|Discard)$/.test(label(n))&&clickable(n));
+   if(exit&&nodes.some(n=>/确定退出|保存|放弃|want to quit|Discard/i.test(label(n))))await this.tap(exit);
+   else if(isPicker(nodes))await this.tap(nodes.find(n=>CLOSE_DESC.test(n['content-desc']||'')&&clickable(n)));
    else await this.back();
   }
   await this.returnHome();
@@ -641,7 +652,7 @@ class XhsSocial {
    const nodes=await this.ui();this.actionRisk(nodes);
    if(isEditor(nodes))continue;
    if(!tabBar(nodes)){await this.back();continue;}
-   const me=nodes.find(n=>n['content-desc']==='我'&&clickable(n));
+   const me=nodes.find(n=>/^(?:我|Me)$/.test(n['content-desc']||'')&&clickable(n));
    if(me)await this.tap(me,1200,2500);
    const mine=await this.ui();
    const card=mine.find(n=>{const t=discoveryTitle(n);return label(n)!==t&&(t===title||(t.includes('…')&&title.startsWith(t.split('…')[0])&&t.split('…')[0].length>=4));});
@@ -658,7 +669,7 @@ class XhsSocial {
    await this.pickImages(images.length);
    await this.pause(2000,6000);
    const nodes=await this.fillEditor({title,content,tags});
-   const buttons=nodes.filter(n=>label(n)==='发笔记'&&clickable(n)).sort((a,b)=>area(rect(b))-area(rect(a)));
+   const buttons=nodes.filter(n=>PUBLISH_BUTTON.test(label(n))&&clickable(n)).sort((a,b)=>area(rect(b))-area(rect(a)));
    if(!buttons.length)fail('PUBLISH_CONTROL_UNAVAILABLE');
    if(dry_run){this.trace.push('dry_run_ready');return {state:'ready'};}
    await this.pause(2500,8000);
