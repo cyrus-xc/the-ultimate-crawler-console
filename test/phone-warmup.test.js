@@ -238,3 +238,23 @@ test('a screen the browser cannot place is retried a few minutes later, three ti
  assert.equal(warmup.latest(phone).state,'failed');
  assert.equal(warmup.latest(phone).error,'WARMUP_HOME_UNCONFIRMED');
 });
+
+test('approved phone work takes the phone from browsing and browsing resumes after it',async t=>{
+ let due=false;
+ const {store,warmup}=fixture(t,{activityDue:()=>due});
+ warmup.change(phone,true);
+ warmup.tick();
+ assert.equal(store.devices().find(d=>d.id===phone).owner,OWNER);
+ due=true;
+ const active=warmup.active.get(phone);
+ warmup.tick();
+ await active.done;
+ assert.equal(warmup.latest(phone).state,'paused');
+ assert.equal(store.devices().find(d=>d.id===phone).owner,null,'phone handed over');
+ warmup.tick();
+ assert.equal(store.devices().find(d=>d.id===phone).owner,null,'no browsing while the work is due');
+ due=false;
+ warmup.handoff.clear();
+ warmup.tick();
+ assert.equal(store.devices().find(d=>d.id===phone).owner,OWNER,'browsing resumes');
+});

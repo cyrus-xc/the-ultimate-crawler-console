@@ -41,7 +41,7 @@ class WebActivity {
   // Phones follow/DM/post only when phoneActivity is on (PHONE_ACTIVITY=1),
   // whatever adapter a phone happens to have.
   Object.assign(this,{store,adapters,pacer,random,onError,browseMinutesPerDay,followsPerDay,followGapMs,postsPerWeek,followNoticeMs,plan,phoneActivity});
-  this.running=new Map();this.closing=false;this.idleAt=new Map();this.freeSince=new Map();
+  this.running=new Map();this.closing=false;this.idleAt=new Map();this.freeSince=new Map();this.wantCache=new Map();
   store.db.exec(`CREATE TABLE IF NOT EXISTS activities (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, device_id TEXT NOT NULL, payload TEXT NOT NULL,
     state TEXT NOT NULL, note TEXT, created INTEGER NOT NULL, auto_at INTEGER, decided INTEGER, decided_by TEXT,
@@ -258,6 +258,24 @@ class WebActivity {
   const used=this.store.db.prepare('SELECT ms FROM web_browse WHERE device_id=? AND day=?').get(deviceId,day)?.ms||0;
   const left=this.browseMinutesPerDay*MIN-used;
   return left>=MIN?{kind:'browse',leftMs:left}:null;
+ }
+ // The warm-up runner holds a phone for its whole usage block. It asks here
+ // whether approved phone work (a reply, topic read, inbox check, post, DM or
+ // follow) is due and hands the phone over. Without this a topic read approved
+ // at 00:50 still waited at 12:23 (2026-12-02). Cached 30 s: warm-up polls every 500 ms.
+ phoneWants(id,now=this.now()){
+  const c=this.wantCache.get(id);
+  if(c&&now-c.at<30000)return c.wants;
+  let wants=false;
+  const d=this.store.devices().find(x=>x.id===id);
+  if(d&&d.kind==='android'&&this.pacer&&!this.closing&&!this.running.has(id)&&this.eligible({...d,owner:null})){
+   const st=this.pacer.state(id,now);
+   wants=['ready','gap','break','daily_cap'].includes(st.state)&&this.pacer.inUse(id,now)&&!!this.due(id,now,{phone:true});
+  }
+  // Picked up on the next tick, not after the usual 2-6 min pause.
+  if(wants)this.idleAt.delete(id);
+  this.wantCache.set(id,{at:now,wants});
+  return wants;
  }
  eligible(d){
   return ['web','android'].includes(d.kind)&&d.capabilities.some(c=>c.platform==='xiaohongshu')&&this.capable(d)&&

@@ -147,3 +147,21 @@ test('a phone follow runs under the activity lease instead of finding its own de
  assert.equal(drained.length,1,'phone commands drained before the lease is released');
  assert.equal(store.devices()[0].owner,null,'lease released');
 });
+
+test('a phone in use asks for itself back from browsing when approved work is due',t=>{
+ let now=Date.parse('2026-11-20T06:00:00Z');
+ const store=new Store(':memory:',{now:()=>now,leaseMs:30000});
+ const phone='android:fake';
+ store.register({id:phone,kind:'android',serial:'fake',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
+ store.modes=new DeviceModes(store);
+ const pacer=new Pacer(store,loadProfile('human_v1'),{now:()=>now,random:()=>.5});
+ const activity=new WebActivity(store,new Map([[phone,{activity:async()=>({})}]]),{pacer,random:()=>.5,plan:{devices:{}},phoneActivity:true});
+ t.after(async()=>{await activity.close();store.close();});
+ store.externalLease(phone,'local:phone-warmup');
+ assert.equal(activity.phoneWants(phone),false,'nothing approved');
+ activity.propose('topics',phone,{seeds:['上海美食'],image:'/tmp/x.jpg'});
+ assert.equal(activity.phoneWants(phone),false,'cached for 30 s');
+ now+=31000;
+ assert.equal(activity.phoneWants(phone),true,'a topic read is due even while warm-up holds the phone');
+ assert.equal(activity.idleAt.has(phone),false,'picked up on the next tick');
+});

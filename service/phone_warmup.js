@@ -14,8 +14,8 @@ const transientUi=new Set(['WARMUP_HOME_UNCONFIRMED','WARMUP_FEED_CARDS_UNAVAILA
 const warmupFault=code=>problem(code,409);
 
 class PhoneWarmup {
- constructor(store,gateway,{browse,random=Math.random,wait=sleep,now=store.now,activeNow=()=>performance.now(),onError=()=>{},pacer=null,likesPerDay=8,sessions=false}={}){
-  Object.assign(this,{store,gateway,browse,random,wait,now,activeNow,onError,pacer,likesPerDay,sessions});
+ constructor(store,gateway,{browse,random=Math.random,wait=sleep,now=store.now,activeNow=()=>performance.now(),onError=()=>{},pacer=null,likesPerDay=8,sessions=false,activityDue=null}={}){
+  Object.assign(this,{store,gateway,browse,random,wait,now,activeNow,onError,pacer,likesPerDay,sessions,activityDue});
   this.likes=new Map();this.uiMisses=new Map();
   this.active=new Map();this.handoff=new Map();this.closing=false;
   store.db.exec(`CREATE TABLE IF NOT EXISTS phone_warmup (
@@ -105,6 +105,8 @@ class PhoneWarmup {
   return this.view(device);
  }
  waiting(device){
+  // Approved phone work (web_activity phoneWants) goes before browsing.
+  if(this.activityDue?.(device.id))return true;
   // A pacing break leaves queued work waiting on purpose; browse meanwhile.
   if(this.pacer?.inBreak(device.id)||this.store.modes?.nurturing(device.id))return false;
   return this.store.db.prepare(`SELECT r.payload FROM requests r

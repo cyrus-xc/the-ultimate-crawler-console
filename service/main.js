@@ -82,6 +82,8 @@ async function start({env=process.env,listen=true}={}){
     browse:warmupBrowser(store,gateway),
     // With a pacing profile, warm-up runs as daytime sessions and in pacing breaks.
     pacer,sessions:!!pacer,
+    // Approved phone activities take the phone from browsing (webActivity is set below).
+    activityDue:id=>!!webActivity?.phoneWants(id),
     onError:error=>process.stderr.write((error.code||'WARMUP_SCHEDULER_FAILED')+'\n'),
    }).start();
   }
