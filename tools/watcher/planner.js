@@ -243,8 +243,24 @@ class Planner {
    catch(e){if(!['ACTIVITY_DEVICE_REQUIRED','ACTIVITY_UNSUPPORTED'].includes(e.code)){this.w.journal('topic read failed',String(e.code));return;}}
   }
  }
+ // Once a day, our XHS outreach state (this queue + the desktop momo app copy)
+ // goes to ROCK-HOUSE, where operators see 연락 가능 / 미접촉 (xhs-analysis
+ // tools/rockhouse_contact.py sync-outreach; view creator_contact_status).
+ async syncOutreach(now){
+  const day=localDay(now),key=String(day),s=this.state;s.outreachSync=s.outreachSync||{};
+  if(now-day<PLAN_AT||s.outreachSync[key])return null;
+  if(this.syncContact){s.outreachSync[key]=await this.syncContact();return s.outreachSync[key];}
+  const root=this.w.analysisRoot,py=path.join(root||'','.venv','bin','python');
+  if(!root||!fs.existsSync(py)||!fs.existsSync(path.join(root,'tools','rockhouse_contact.py')))return null;
+  const out=await new Promise(res=>execFile(py,['tools/rockhouse_contact.py','sync-outreach'],{cwd:root,timeout:180000,maxBuffer:4<<20},(e,o)=>res(e?{error:String(e.code||e.message).slice(0,200)}:o)));
+  let result;try{result=typeof out==='string'?JSON.parse(out):out;}catch{result={error:'BAD_OUTPUT'};}
+  s.outreachSync[key]={at:now,...result};
+  this.w.journal('outreach sync',JSON.stringify(result));
+  return result;
+ }
  async cycle(now){
   try{await this.daily(now);}catch(e){this.w.journal('activity plan failed',String(e.code||e.message));}
+  try{await this.syncOutreach(now);}catch(e){this.w.journal('outreach sync failed',String(e.code||e.message));}
   try{await this.topics(now);}catch(e){this.w.journal('topic read failed',String(e.code||e.message));}
   try{await this.approvals();}catch{}
  }

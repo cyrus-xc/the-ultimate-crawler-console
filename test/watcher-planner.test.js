@@ -144,3 +144,12 @@ test('follow candidates come from the ROCK-HOUSE catalog first (best engagement)
  assert.equal(follows.find(p=>p.device_id!=='web:xhs:default').payload.nickname,'catalogKol','a phone gets the catalog creator first');
  assert.equal(follows.filter(p=>p.payload.user_id===uid).length,1);
 });
+
+test('our outreach state goes to ROCK-HOUSE once a day after the plan time',async t=>{
+ const f=fixture(t);let calls=0;
+ f.planner.syncContact=async()=>{calls++;return {creators:3};};
+ assert.equal(await f.planner.syncOutreach(day+9*HOUR),null,'not before 09:30');
+ assert.deepEqual(await f.planner.syncOutreach(day+10*HOUR),{creators:3});
+ assert.equal(await f.planner.syncOutreach(day+15*HOUR),null,'once a day');
+ assert.equal(calls,1);
+});
