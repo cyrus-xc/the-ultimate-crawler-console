@@ -12,7 +12,8 @@ class LocalWorker {
     // A paced device receives no new item until its gap/break/sleep ends.
     const modes=this.store.modes;
     const deviceIds=[...this.adapters.keys()].filter(id=>(!this.pacer||this.pacer.ready(id))&&(!modes||modes.takesQueue(id)));
-    while((claim=this.store.claim({deviceIds}))) {
+    const accepts=this.pacer?.excludes?(id,p)=>!this.pacer.excludes(id,p.operation):null;
+    while((claim=this.store.claim({deviceIds,accepts}))) {
       this.pacer?.started(claim.device_id,claim.payload.operation);
       const adapter=this.adapters.get(claim.device_id);
       if(!adapter){this.store.fail(claim,{code:'ADAPTER_UNAVAILABLE',scope:'device'});continue;}

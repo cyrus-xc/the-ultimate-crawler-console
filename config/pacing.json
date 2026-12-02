@@ -87,6 +87,17 @@
           0.4,
           1.6
         ]
+      },
+      "probation": {
+        "android:c7dee0b3": {
+          "until": "2026-12-05T11:30:00+08:00",
+          "daily_cap": 120,
+          "hourly_cap": 40,
+          "exclude_ops": [
+            "search.posts"
+          ],
+          "why": "VERIFICATION_REQUIRED 12-01 07:38; cleared by operator 12-02 10:28"
+        }
       }
     },
     "web": {

@@ -202,7 +202,9 @@ class Store {
     const hasResults=!!this.db.prepare('SELECT 1 FROM results WHERE request_id=? LIMIT 1').get(id);
     this.state(id,failed?(hasResults?'partial':'failed'):'succeeded');
   }
-  claim({deviceIds=null}={}) {
+  // accepts(deviceId,payload): an extra per-device filter (e.g. a phone on
+  // probation that may not search yet).
+  claim({deviceIds=null,accepts=null}={}) {
     return this.tx(()=>{
       this.expireInside();
       if(deviceIds!==null && !deviceIds.length)return null;
@@ -225,7 +227,7 @@ class Store {
           if(candidates.some(d=>d.quarantined)){this.state(r.id,'waiting_resources','DEVICE_QUARANTINED');continue;}
           this.db.prepare("UPDATE units SET state='failed',error=? WHERE request_id=? AND state='queued'").run(canonical({code:'NO_AVAILABLE_DEVICE'}),r.id);this.settle(r.id);continue;
         }
-        const free=this.preferredDevices(healthy.filter(d=>!d.owner && (deviceIds===null || deviceIds.includes(d.id)) && (!this.modes||this.modes.accepts(d.id,p))));
+        const free=this.preferredDevices(healthy.filter(d=>!d.owner && (deviceIds===null || deviceIds.includes(d.id)) && (!this.modes||this.modes.accepts(d.id,p)) && (!accepts||accepts(d.id,p))));
         let unit,device,waitingReason;
         for(const queued of units){
           const excluded=parse(queued.excluded);

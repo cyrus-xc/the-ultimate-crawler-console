@@ -57,7 +57,20 @@ class Pacer {
  }
  settings(id){
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
-  return kind==='android'?this.profile.android:this.profile.web;
+  const base=kind==='android'?this.profile.android:this.profile.web;
+  // Probation after a platform signal (e.g. OPPO's verification on 12-01):
+  // lower day/hour caps until a set time, then the normal settings again.
+  const p=this.probation(id);
+  return p?{...base,...(p.daily_cap?{daily_cap:p.daily_cap}:{}),...(p.hourly_cap?{hourly_cap:p.hourly_cap}:{})}:base;
+ }
+ probation(id,now=this.now()){
+  const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
+  const p=(kind==='android'?this.profile.android:this.profile.web)?.probation?.[id];
+  return p&&now<Date.parse(p.until)?p:null;
+ }
+ // An operation a device on probation may not take yet (search: both phone
+ // verifications came during searches).
+ excludes(id,op,now=this.now()){return !!this.probation(id,now)?.exclude_ops?.includes(op);
  }
  row(id,now=this.now()){
   const settings=this.settings(id),day=localDay(now);

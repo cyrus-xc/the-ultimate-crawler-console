@@ -13,13 +13,15 @@ const REDMI='android:7e9c701e',ONEPLUS='android:c7dee0b3';
 const profile=loadProfile('human_v1');
 // Usage blocks and speed levels are off unless a test asks for them, so the
 // other pacing rules can be checked at any hour.
-function pacing(t,start,{usage=false,speed=false,random}={}){
+function pacing(t,start,{usage=false,speed=false,random,probation=null}={}){
  let now=start;const store=new Store(':memory:',{now:()=>now});
  store.register({id:REDMI,kind:'android',serial:'7e9c701e'});store.register({id:ONEPLUS,kind:'android',serial:'c7dee0b3'});
  store.register({id:'web:xhs:default',kind:'web'});
  t.after(()=>store.close());
  const prof=JSON.parse(JSON.stringify(profile));
  for(const k of ["android","web"]){if(!usage)delete prof[k].usage;if(!speed)delete prof[k].speed;}
+ // The live config may hold a dated probation; tests set their own.
+ if(probation)prof.android.probation=probation;else delete prof.android.probation;
  const pacer=new Pacer(store,prof,{now:()=>now,...(random?{random}:{})});
  return {store,pacer,at:value=>{now=value;},now:()=>now};
 }
@@ -345,4 +347,24 @@ test('a risk notice whose button cannot be tapped is a restriction, not a repair
  const f=fakeAdb([notice]);
  await assert.rejects(new XhsNavigation(f.adb,{guard:()=>{}}).ui(),{code:'XHS_ACCESS_RESTRICTED'});
  assert.deepEqual(f.commands,[]);
+});
+
+test('a phone on probation has lower day/hour caps and takes no search until the probation ends',t=>{
+ const until=new Date(afternoon+2*DAY).toISOString();
+ const f=pacing(t,afternoon,{probation:{[ONEPLUS]:{until,daily_cap:120,hourly_cap:40,exclude_ops:['search.posts']}}});
+ assert.equal(f.pacer.settings(ONEPLUS).daily_cap,120);assert.equal(f.pacer.settings(REDMI).daily_cap,400,'the other phone keeps its caps');
+ assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true);assert.equal(f.pacer.excludes(ONEPLUS,'post.detail'),false);assert.equal(f.pacer.excludes(REDMI,'search.posts'),false);
+ for(let i=0;i<40;i++){f.pacer.started(ONEPLUS,'post.detail');}
+ assert.equal(f.pacer.state(ONEPLUS).state,'hourly_cap','40 an hour at most');
+ f.at(afternoon+2*DAY+MIN);
+ assert.equal(f.pacer.settings(ONEPLUS).daily_cap,400);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),false,'back to normal after the probation');
+});
+
+test('the worker does not give a probation phone an excluded operation',()=>{
+ const store=new Store(':memory:');
+ store.register({id:ONEPLUS,kind:'android',serial:'c7dee0b3',capabilities:[{platform:'xiaohongshu',operation:'post.detail'}]});
+ store.submit({schema_version:'crawler.request.v1',idempotency_key:'probation-1',platform:'xiaohongshu',operation:'post.detail',effort:'full',targets:[{post_id:'n1'}]});
+ assert.equal(store.claim({accepts:(id,p)=>p.operation!=='post.detail'}),null);
+ assert.ok(store.claim({accepts:()=>true}),'claimable once accepted');
+ store.close();
 });
