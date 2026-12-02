@@ -234,7 +234,10 @@ class WebActivity {
   const [p0,p1]=this.plan.post_every_days||[3,7];
   if(active&&(!posts.last||now-posts.last>=(p0+seeded('post:'+posts.lastId)*(p1-p0))*DAY)){
    // The draft carries its planned time (not_before); never earlier.
-   const p=this.store.db.prepare("SELECT id FROM activities WHERE kind='post' AND device_id=? AND state='approved' AND coalesce(json_extract(payload,'$.not_before'),0)<=? ORDER BY id LIMIT 1").get(deviceId,now);
+   // tools/posts writes it as an ISO time with offset; SQLite ranks any text
+   // above any number, so the SQL comparison never let a post go (12-02 21:00).
+   const at=v=>{const t=v==null?0:typeof v==='number'?v:Date.parse(v);return Number.isFinite(t)?t:Infinity;};
+   const p=this.store.db.prepare("SELECT id,json_extract(payload,'$.not_before') nb FROM activities WHERE kind='post' AND device_id=? AND state='approved' ORDER BY id").all(deviceId).find(r=>at(r.nb)<=now);
    if(p)return {kind:'post',activity:this.get(p.id)};
   }
   // Opening messages 1-3 days (drawn per creator) after the follow.
