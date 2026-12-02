@@ -214,11 +214,13 @@ class Bridge {
    const wechat=String(form?.wechat??flow.wechat??'').trim();
    if(!flowLib.validId(wechat))return {ok:false,message:'Not a WeChat ID (6-20 letters/digits/_/-, starting with a letter) or a mobile number.'};
    const r=this.contacts?await this.contacts.save(t.user_id,wechat):{pending:true};
-   if(r.ok===false){flow.error='Save failed: '+r.code;this.save();return {ok:false,message:flow.error,key:k};}
-   const action=r.pending?'pending':'saved';
-   await this.annotate(t,{reply_action:'saved',reply_action_by:by,wechat_saved:wechat,wechat_pending:r.pending?1:0}).catch(()=>{});
-   Object.assign(flow,{action,saved:wechat,actionBy:by,actionAt:this.now(),error:null});this.save();
-   return {ok:true,message:r.pending?`Kept ${wechat} for ${who}; written to ROCK-HOUSE once the helper is installed.`:`Saved ${wechat} for ${who}: now contactable.`,key:k};
+   // A failed write stays decided (wechat_saved_pending) and is retried hourly.
+   const done=r.ok===true,error=r.ok===false?'ROCK-HOUSE write failed: '+r.code:null;
+   await this.annotate(t,{reply_action:'saved',reply_action_by:by,wechat_saved:wechat,wechat_pending:done?0:1,status:done?'wechat_saved':'wechat_saved_pending'}).catch(()=>{});
+   Object.assign(flow,{action:done?'saved':'pending',saved:wechat,already:!!r.already,actionBy:by,actionAt:this.now(),error,retryAt:error?this.now()+HOUR:null});this.save();
+   if(error)return {ok:false,message:`${error}. Kept ${wechat} for ${who}; retried every hour.`,key:k};
+   return {ok:true,message:r.pending?`Kept ${wechat} for ${who}; written to ROCK-HOUSE once the helper is installed.`:
+    r.already?`${who} already has a WeChat ID in ROCK-HOUSE (not overwritten).`:`Saved ${wechat} for ${who}: now contactable.`,key:k};
   }
   return {ok:false,message:'Unknown action.'};
  }
@@ -226,11 +228,12 @@ class Bridge {
  async retryPending(){
   if(!this.contacts?.available?.())return;
   for(const [k,t] of Object.entries(this.state.threads)){
-   const f=t.flow;if(f?.action!=='pending')continue;
+   const f=t.flow;if(f?.action!=='pending'||(f.retryAt&&f.retryAt>this.now()))continue;
    const r=await this.contacts.save(t.user_id,f.saved);
    if(r.pending)continue;
-   if(r.ok===false){f.error='Save failed: '+r.code;f.action=null;}   // back to the buttons: a person decides again
-   else{f.action='saved';await this.annotate(t,{wechat_pending:0}).catch(()=>{});}
+   if(r.ok===false){const error='ROCK-HOUSE write failed: '+r.code,changed=f.error!==error;f.error=error;f.retryAt=this.now()+HOUR;this.save();if(changed)await this.refreshThread(k);continue;}
+   Object.assign(f,{action:'saved',already:!!r.already,error:null,retryAt:null});
+   await this.annotate(t,{wechat_pending:0,status:'wechat_saved'}).catch(()=>{});
    this.save();await this.refreshThread(k);
   }
  }

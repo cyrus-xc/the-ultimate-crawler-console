@@ -106,8 +106,10 @@ function localAsk({analysisRoot,fetchImpl=fetch,timeoutMs=120000,perHour=30,now=
  };
 }
 
-// Adapter to the main session's helper. save() -> {ok:true} | {pending:true}
-// (helper not there yet) | {ok:false,code}.
+// Adapter to xhs-analysis tools/rockhouse_contact.py save-wechat, which prints
+// JSON {uid,saved:true} or {saved:false,reason:already_has_wechat|creator_not_in_catalog}
+// and never overwrites an existing wx_id. save() -> {ok:true[,already]} |
+// {pending:true} (helper not installed) | {ok:false,code}.
 function contactSaver({analysisRoot,run=execFile}){
  const script=path.join(analysisRoot,'tools','rockhouse_contact.py');
  const venv=path.join(analysisRoot,'.venv','bin','python');
@@ -119,7 +121,10 @@ function contactSaver({analysisRoot,run=execFile}){
    const python=fs.existsSync(venv)?venv:'python3';
    run(python,[script,'save-wechat',uid,wechat],{cwd:analysisRoot,timeout:60000},(error,stdout,stderr)=>{
     if(error)return resolve({ok:false,code:(String(stderr||'').trim().split('\n').pop()||error.code||'SAVE_FAILED').slice(0,160)});
-    resolve({ok:true,out:String(stdout||'').trim().slice(0,200)});
+    let r=null;try{r=JSON.parse(String(stdout||'').trim());}catch{}
+    if(r?.saved===true)return resolve({ok:true});
+    if(r?.saved===false&&r.reason==='already_has_wechat')return resolve({ok:true,already:true});
+    resolve({ok:false,code:String(r?.reason||'UNEXPECTED_OUTPUT').slice(0,80)});
    });
   }),
  };

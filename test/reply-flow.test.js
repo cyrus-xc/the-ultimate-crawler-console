@@ -87,7 +87,8 @@ test('the fixed follow-up passes every DM gate (phone, bridge relay)',()=>{
 
 test('contact saver: pending while the helper is missing, then runs it',async()=>{
  const root=tmp(),runs=[];
- const run=(cmd,args,opts,cb)=>{runs.push(args.slice(1));cb(null,'saved','');};
+ let reply={uid:UID,saved:true};
+ const run=(cmd,args,opts,cb)=>{runs.push(args.slice(1));cb(null,JSON.stringify(reply,null,1),'');};
  const saver=flow.contactSaver({analysisRoot:root,run});
  assert.equal(saver.available(),false);
  assert.deepEqual(await saver.save(UID,'abc123'),{pending:true});
@@ -95,6 +96,10 @@ test('contact saver: pending while the helper is missing, then runs it',async()=
  assert.equal((await saver.save(UID,'abc123')).ok,true);
  assert.deepEqual(runs,[['save-wechat',UID,'abc123']]);
  assert.equal((await saver.save(UID,'x y')).code,'INVALID_INPUT');
+ reply={uid:UID,saved:false,reason:'already_has_wechat'};
+ assert.deepEqual(await saver.save(UID,'abc123'),{ok:true,already:true},'an existing wx_id is never overwritten: done');
+ reply={uid:UID,saved:false,reason:'creator_not_in_catalog'};
+ assert.deepEqual(await saver.save(UID,'abc123'),{ok:false,code:'creator_not_in_catalog'});
  const failing=flow.contactSaver({analysisRoot:root,run:(c,a,o,cb)=>cb(Object.assign(Error('x'),{code:1}),'','Traceback\nNo kol_users row for uid')});
  assert.deepEqual(await failing.save(UID,'abc123'),{ok:false,code:'No kol_users row for uid'});
 });
@@ -181,13 +186,28 @@ test('Save uses the edited ID; pending without the helper, written once it lands
  assert.equal(bad.toast.type,'error');
  const out=await t.bridge.onCardAction(press('dm_save',{form:{wechat:'abc1234'}}));
  assert.equal(out.toast.type,'success');assert.match(out.toast.content,/once the helper/);
- assert.deepEqual(t.svc.annotations.at(-1),{reply_action:'saved',reply_action_by:'feishu:'+APPROVER,wechat_saved:'abc1234',wechat_pending:1});
+ assert.deepEqual(t.svc.annotations.at(-1),{reply_action:'saved',reply_action_by:'feishu:'+APPROVER,wechat_saved:'abc1234',wechat_pending:1,status:'wechat_saved_pending'});
  assert.match(flat(out.card.data),/WeChat ID kept/);
  available=true;await t.bridge.sync();
  assert.deepEqual(saves,[[UID,'abc1234']]);
- assert.deepEqual(t.svc.annotations.at(-1),{wechat_pending:0});
+ assert.deepEqual(t.svc.annotations.at(-1),{wechat_pending:0,status:'wechat_saved'});
  assert.match(flat(t.feishu.updates.at(-1).card),/WeChat ID saved/);
  await t.bridge.sync();assert.equal(saves.length,1,'saved once');
+});
+
+test('a failed ROCK-HOUSE write stays pending and is retried hourly',async()=>{
+ let result={ok:false,code:'creator_not_in_catalog'};const saves=[];
+ const contacts={available:()=>true,save:async(uid,w)=>{saves.push(w);return result;}};
+ const t=setup({text:'v: abc123',answer:'{"class":"gave_contact","wechat":"abc123"}',contacts});await t.bridge.sync();
+ const out=await t.bridge.onCardAction(press('dm_save'));
+ assert.equal(out.toast.type,'error');assert.match(out.toast.content,/creator_not_in_catalog/);
+ assert.equal(t.svc.annotations.at(-1).status,'wechat_saved_pending');
+ assert.match(flat(out.card.data),/retried every hour/);
+ t.tick(10*MIN);await t.bridge.sync();assert.equal(saves.length,1,'not before an hour');
+ result={ok:true};t.tick(HOUR);await t.bridge.sync();
+ assert.equal(saves.length,2);assert.equal(t.svc.annotations.at(-1).status,'wechat_saved');
+ assert.match(flat(t.feishu.updates.at(-1).card),/WeChat ID saved/);
+ t.tick(7*HOUR);await t.bridge.sync();assert.equal(t.feishu.texts.length,0,'decided: no reminders');
 });
 
 test('Skip closes the card; no reminders afterwards',async()=>{
@@ -244,7 +264,9 @@ test('annotate stores the reading on the thread and refuses unknown fields or cl
  const done=s.activity.annotate(DEV,UID,{reply_action:'saved',wechat_saved:'abc123',wechat_pending:1});
  assert.equal(done.reply_action_at,T0);assert.equal(done.wechat_pending,1);
  assert.throws(()=>s.activity.annotate(DEV,UID,{reply_class:'maybe'}),/ACTIVITY_PAYLOAD_INVALID/);
- assert.throws(()=>s.activity.annotate(DEV,UID,{status:'x'}),/ACTIVITY_PAYLOAD_INVALID/);
+ assert.throws(()=>s.activity.annotate(DEV,UID,{status:'no_response'}),/ACTIVITY_PAYLOAD_INVALID/,'only the service sets no_response');
+ assert.equal(s.activity.annotate(DEV,UID,{status:'wechat_saved'}).status_at,T0);
+ s.tick(10*24*HOUR);assert.deepEqual(s.activity.markSilent(),[],'a saved WeChat ID is never turned into no_response');
  assert.throws(()=>s.activity.annotate(DEV,'ffffffffffffffffffffffff',{}),/DM_THREAD_NOT_FOUND/);
 });
 

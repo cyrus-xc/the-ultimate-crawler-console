@@ -29,6 +29,10 @@ const THREAD_COLUMNS={reply_class:'TEXT',reply_wechat:'TEXT',reply_for:'INTEGER'
  reply_action_by:'TEXT',wechat_saved:'TEXT',wechat_pending:'INTEGER',status:'TEXT',status_at:'INTEGER'};
 const REPLY_CLASSES=new Set(['interested','question','declined','gave_contact','other','unclassified']);
 const REPLY_ACTIONS=new Set(['sent','saved','skipped']);
+// status values the ROCK-HOUSE outreach sync maps (xhs-analysis rockhouse_contact.py):
+// wechat_saved (written to kol_users.wx_id), wechat_saved_pending (decided, the
+// write failed or waits), no_response (3-day silence, set here only).
+const SAVE_STATUS=new Set(['wechat_saved','wechat_saved_pending']);
 const NO_RESPONSE_MS=3*DAY;
 
 class WebActivity {
@@ -158,17 +162,19 @@ class WebActivity {
  annotate(deviceId,userId,fields){
   const t=this.store.db.prepare('SELECT 1 FROM dm_threads WHERE device_id=? AND user_id=?').get(deviceId,userId);
   if(!t)throw problem('DM_THREAD_NOT_FOUND',404);
-  const allowed=['reply_class','reply_wechat','reply_for','reply_action','reply_action_by','wechat_saved','wechat_pending'];
+  const allowed=['reply_class','reply_wechat','reply_for','reply_action','reply_action_by','wechat_saved','wechat_pending','status'];
   const set={};
   for(const [k,v] of Object.entries(fields||{})){
    if(!allowed.includes(k))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
    if(k==='reply_class'&&!REPLY_CLASSES.has(v))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
    if(k==='reply_action'&&v!==null&&!REPLY_ACTIONS.has(v))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
+   if(k==='status'&&!SAVE_STATUS.has(v))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
    if(['reply_for','wechat_pending'].includes(k)&&v!==null&&!Number.isFinite(v))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
    if(['reply_wechat','wechat_saved','reply_action_by'].includes(k)&&v!==null&&(typeof v!=='string'||v.length>64))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
    set[k]=v;
   }
   if('reply_action' in set)set.reply_action_at=set.reply_action?this.now():null;
+  if('status' in set)set.status_at=this.now();
   const keys=Object.keys(set);
   if(keys.length)this.store.db.prepare(`UPDATE dm_threads SET ${keys.map(k=>k+'=?').join(',')} WHERE device_id=? AND user_id=?`).run(...keys.map(k=>set[k]),deviceId,userId);
   const row=this.store.db.prepare('SELECT * FROM dm_threads WHERE device_id=? AND user_id=?').get(deviceId,userId);
@@ -179,7 +185,8 @@ class WebActivity {
  // no_response; any DM still waiting for that creator is withdrawn.
  markSilent(now=this.now()){
   const marked=[];
-  for(const t of this.store.db.prepare(`SELECT device_id,user_id,nickname,messages FROM dm_threads WHERE coalesce(status,'')<>'no_response'`).all()){
+  // A thread with a saved WeChat ID keeps that status: the creator answered.
+  for(const t of this.store.db.prepare(`SELECT device_id,user_id,nickname,messages FROM dm_threads WHERE status IS NULL`).all()){
    const messages=JSON.parse(t.messages||'[]'),last=messages[messages.length-1];
    if(!last||last.dir!=='out'||!last.at||now-last.at<NO_RESPONSE_MS)continue;
    this.store.db.prepare(`UPDATE dm_threads SET status='no_response',status_at=? WHERE device_id=? AND user_id=?`).run(now,t.device_id,t.user_id);

@@ -114,8 +114,9 @@ function flowElements(t,flow){
 **WeChat ID found:** ${flow.wechat?'`'+md(flow.wechat)+'`':'none'}`));
  const who=flow.actionBy?` by ${String(flow.actionBy).replace(/^feishu:/,'Feishu ')}`:'',when=flow.actionAt?` at ${hhmm(flow.actionAt)}`:'';
  if(flow.action==='sent')return [...out,text(`**Follow-up queued**${flow.activityId?` as D${flow.activityId}`:''}${who}${when}: ${md(flow.sentText||FOLLOW_UP)}`)];
- if(flow.action==='saved')return [...out,text(`**WeChat ID saved** \`${md(flow.saved)}\`${who}${when}: the creator is now contactable in ROCK-HOUSE.`)];
- if(flow.action==='pending')return [...out,text(`**WeChat ID kept** \`${md(flow.saved)}\`${who}${when}: written to ROCK-HOUSE as soon as the save helper is available.`)];
+ if(flow.action==='saved')return [...out,text(flow.already?`**Not saved** \`${md(flow.saved)}\`${who}${when}: the creator already has a WeChat ID in ROCK-HOUSE (never overwritten).`:
+  `**WeChat ID saved** \`${md(flow.saved)}\`${who}${when}: the creator is now contactable in ROCK-HOUSE.`)];
+ if(flow.action==='pending')return [...out,text(`**WeChat ID kept** \`${md(flow.saved)}\`${who}${when}: `+(flow.error?`<font color='red'>${md(flow.error)}</font>; retried every hour.`:'written to ROCK-HOUSE as soon as the save helper is available.'))];
  if(flow.action==='skipped')return [...out,text(`**Skipped**${who}${when}.`)];
  if(flow.action==='superseded')return [...out,text(`<font color='grey'>A newer reply came in: see the card below.</font>`)];
  const value=op=>({op,key:t.device_id+'|'+t.user_id,for:flow.for});
