@@ -262,6 +262,12 @@ class PhoneConsumer {
      else result=await capture(NATIVE[operation],values,trigger);
     }
     catch(error){
+     // A later search page that never loads (end of results, or XHS giving no
+     // more) is about this keyword, not the phone: earlier pages are kept and
+     // the phone stays available. As a phone fault it stopped the Redmi 5 times
+     // on 12-02 and used up the day's automatic fixes.
+     if(operation==='search.posts'&&page>0&&error.code==='PHONE_PAGE_RESPONSE_UNOBSERVED')
+      throw failure('SEARCH_NEXT_PAGE_UNAVAILABLE','item');
      if(operation==='post.comments'&&error.code==='PHONE_PAGE_RESPONSE_UNOBSERVED'&&lastCommentPage&&seen.size>0){
       const partial={...lastCommentPage,data:{...lastCommentPage.data,raw:{comments:{list:[]}},end_observed:false,comments_complete:false,comment_error:error.code,stop_reason:'phone_page_response_unobserved'}};
       context.commit({items:[{key:'post.comments:partial:'+claim.target.post_id,value:partial}],checkpoint:lastCommentCheckpoint});

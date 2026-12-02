@@ -340,3 +340,14 @@ test('a device-scoped failure releases observer, forward and server so a repair 
  assert.deepEqual(f.events,['observer-close','runtime-close:release']);
  assert.deepEqual(JSON.parse(f.fs.readFileSync(f.stateFile,'utf8')),{forward:null,ownedServer:null});
 });
+
+test('a later search page that never loads fails only the keyword: earlier results stay, the phone stays available',async t=>{
+ const f=fixture(t,{...base,params:{max_items:10}});
+ f.replies[0].response.data.has_more=true;f.replies[0].response.data.cursor='actual1';
+ f.replies.push(Object.assign(Error('PHONE_PAGE_RESPONSE_UNOBSERVED'),{code:'PHONE_PAGE_RESPONSE_UNOBSERVED',scope:'device'}));
+ f.worker.dispatch();await Promise.all(f.worker.active.values());
+ const r=f.store.request(f.request.id);
+ assert.equal(r.units[0].error.code,'SEARCH_NEXT_PAGE_UNAVAILABLE');assert.equal(r.units[0].error.scope,'item');
+ assert.equal(f.store.devices().find(d=>d.id==='p').health,'ready','the phone is not taken out of service');
+ assert.ok(f.store.results(f.request.id).length>=1,'the first page is kept');
+});
