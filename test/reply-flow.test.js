@@ -62,7 +62,7 @@ test('classify sends our last message and the reply to the model',async()=>{
 test('localAsk only talks to a local provider; a metered source is never called',async()=>{
  const root=tmp();fs.mkdirSync(path.join(root,'runtime'));fs.mkdirSync(path.join(root,'core','llm'),{recursive:true});
  const write=(agent,catalog)=>{fs.writeFileSync(path.join(root,'runtime','llm-settings.json'),JSON.stringify({agent}));fs.writeFileSync(path.join(root,'core','llm','sources.json'),JSON.stringify(catalog));};
- const calls=[];const fetchImpl=async(url,o)=>{calls.push(url);return {ok:true,json:async()=>({choices:[{message:{content:'{"class":"interested"}'}}]})};};
+ const calls=[],bodies=[];const fetchImpl=async(url,o)=>{calls.push(url);bodies.push(JSON.parse(o.body));return {ok:true,json:async()=>({choices:[{message:{content:'{"class":"interested"}'}}]})};};
  write('paid',{paid:{provider:'deepseek',base_url:'https://api.deepseek.com',model:'deepseek-chat'}});
  assert.equal(await flow.localAsk({analysisRoot:root,fetchImpl})('s','u'),null);
  write('local',{local:{provider:'local',base_url:'https://api.example.com',model:'x'}});
@@ -73,6 +73,7 @@ test('localAsk only talks to a local provider; a metered source is never called'
  assert.equal(await ask('s','u'),'{"class":"interested"}');
  await ask('s','u');assert.equal(await ask('s','u'),null,'hourly cap');
  assert.deepEqual(calls,['http://127.0.0.1:18190/v1/chat/completions','http://127.0.0.1:18190/v1/chat/completions']);
+ assert.ok(bodies[0].max_tokens>=600,'room for the model to reason before answering');
 });
 
 test('the fixed follow-up passes every DM gate (phone, bridge relay)',()=>{

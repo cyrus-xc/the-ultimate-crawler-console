@@ -13,6 +13,9 @@ const fs=require('node:fs'),path=require('node:path');
 const {execFile}=require('node:child_process');
 
 const FOLLOW_UP='那怎么联系你比较方便呀？';
+// The local model reasons first (~150-250 tokens); 200 left the answer empty
+// in 1 of 3 live calls (12-02 smoke), so leave room.
+const MAX_TOKENS=800;
 const CLASSES=['interested','question','declined','gave_contact','other'];
 const SEND_FOR=new Set(['interested','question']);
 // WeChat ID rule: 6-20 chars, starts with a letter; or a mainland mobile number.
@@ -68,6 +71,7 @@ class is one of:
 - question: asks about details (where, when, what, cost, how)
 - declined: not interested, refuses, asks us to stop
 - other: anything else
+If the reply is positive and also asks something, answer question.
 wechat: the WeChat ID or phone number exactly as the creator wrote it, or null. Never invent one.`;
 
 async function classify(thread,{ask}={}){
@@ -93,7 +97,7 @@ function localAsk({analysisRoot,fetchImpl=fetch,timeoutMs=120000,perHour=30,now=
   if(calls.length>=perHour)return null;calls.push(t);
   try{
    const res=await fetchImpl(source.base_url.replace(/\/$/,'')+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({model:source.model,temperature:0,max_tokens:200,reasoning_effort:'low',messages:[{role:'system',content:system},{role:'user',content:user}]}),
+    body:JSON.stringify({model:source.model,temperature:0,max_tokens:MAX_TOKENS,reasoning_effort:'low',messages:[{role:'system',content:system},{role:'user',content:user}]}),
     signal:AbortSignal.timeout(timeoutMs)});
    if(!res.ok)return null;
    const body=await res.json();
@@ -121,4 +125,4 @@ function contactSaver({analysisRoot,run=execFile}){
  };
 }
 
-module.exports={FOLLOW_UP,CLASSES,SEND_FOR,validId,extractWechat,latestInbound,parseAnswer,classify,localAsk,contactSaver,SYSTEM};
+module.exports={MAX_TOKENS,FOLLOW_UP,CLASSES,SEND_FOR,validId,extractWechat,latestInbound,parseAnswer,classify,localAsk,contactSaver,SYSTEM};
