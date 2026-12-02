@@ -10,8 +10,14 @@
 //    person replies to that card with @bot and the text is queued through
 //    POST /v1/dm/reply. The bridge itself never writes to KOLs, and it refuses
 //    texts that ask for WeChat, phone numbers or links.
+//  - reply flow: each new reply is read by the LOCAL model (class + a WeChat
+//    ID written indirectly), stored on the thread, and the card offers
+//    [Send the one fixed follow-up] [Save WeChat ID] [Skip]. A card nobody
+//    touched gets one reminder after 6 h, and a "reply window closing" notice
+//    24 h after the creator's reply.
 const fs=require('node:fs'),path=require('node:path');
 const cards=require('./cards');
+const flowLib=require('./reply_flow');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const FOLLOW_SETTLE=2*MIN,CALLBACK_BUDGET=2500,MAX_REPLY=500;
@@ -19,6 +25,7 @@ const COMMAND=/^(ok|approve|yes|reject|no)\s+([DPF])\s*(\d+)$/i;
 const BARE=/^(ok|approve|yes|reject|no)$/i;
 const APPROVE=/^(ok|approve|yes)$/i;
 const CARD_KINDS=new Set(['dm','post','publish']);
+const REMIND_AFTER=6*HOUR,CLOSING_AFTER=24*HOUR;
 
 function readEnv(file){
  const env={};try{for(const line of fs.readFileSync(file,'utf8').split('\n')){const m=line.match(/^([A-Z0-9_]+)=(.*)$/);if(m)env[m[1]]=m[2].trim().replace(/^"|"$/g,'');}}catch{}
@@ -28,8 +35,10 @@ const keyOf=t=>t.device_id+'|'+t.user_id;
 const actOf=v=>v?.activity&&typeof v.activity==='object'?v.activity:v;
 
 class Bridge {
- constructor({runtime,feishu,service,chatId,approvers=[],now=Date.now,log=()=>{},stateName='state.json'}){
-  Object.assign(this,{feishu,service,chatId,approvers:new Set(approvers.filter(Boolean)),now,log});
+ constructor({runtime,feishu,service,chatId,approvers=[],now=Date.now,log=()=>{},stateName='state.json',ask=null,contacts=null}){
+  // ask: the local model (reply_flow.localAsk), null = rules only.
+  // contacts: reply_flow.contactSaver (null = every save stays pending).
+  Object.assign(this,{feishu,service,chatId,approvers:new Set(approvers.filter(Boolean)),now,log,ask,contacts});
   this.dir=path.join(runtime,'feishu-bridge');fs.mkdirSync(this.dir,{recursive:true,mode:0o700});
   this.file=path.join(this.dir,stateName);
   this.state={cards:{},groups:{},threads:{},threadMsgs:{},images:{},seen:[],startedAt:now(),...this.load()};
@@ -142,8 +151,9 @@ class Bridge {
    const k=keyOf(t),seen=this.state.threads[k]||{lastIn:0,msgs:[]};
    const lastIn=t.last_in_at||Math.max(0,...(t.messages||[]).filter(m=>m.dir==='in').map(m=>m.at||0));
    if(!lastIn||lastIn<=seen.lastIn||lastIn<since)continue;
+   const flow=await this.read(t,lastIn);
    this.state.threads[k]={...seen,lastIn,nickname:t.nickname,device_id:t.device_id,user_id:t.user_id,sending:now};this.save();
-   const card=cards.threadCard(t,{activityId:seen.lastRelay});
+   const card=cards.threadCard(t,{activityId:seen.lastRelay,flow});
    let msg=null;
    try{
     // Later replies go under the first card, so one KOL stays one thread in Feishu.
@@ -151,9 +161,92 @@ class Bridge {
     msg=first?await this.feishu.replyCard(first,card).catch(()=>this.feishu.sendCard(this.chatId,card)):await this.feishu.sendCard(this.chatId,card);
    }catch(e){this.state.threads[k]=seen;this.save();this.log('thread card not sent: '+(e.code||e.message));continue;}
    const entry=this.state.threads[k];delete entry.sending;
-   entry.msgs=[...seen.msgs,msg].slice(-20);this.state.threadMsgs[msg]=k;this.save();n++;
+   // The previous card's buttons are for an older reply: say so there.
+   if(seen.flow&&!seen.flow.action&&seen.flow.msg){const old={...seen.flow,action:'superseded'};await this.feishu.updateCard(seen.flow.msg,cards.threadCard(seen.snap||t,{flow:old})).catch(()=>{});}
+   entry.msgs=[...seen.msgs,msg].slice(-20);this.state.threadMsgs[msg]=k;
+   entry.snap=this.threadSnap(t);entry.flow={...flow,msg,cardAt:now};this.save();n++;
   }
+  await this.retryPending();
+  await this.remind(now);
   return n;
+ }
+
+ // ---- reply flow ----
+ threadSnap(t){return {device_id:t.device_id,user_id:t.user_id,nickname:t.nickname,profile_url:t.profile_url||null,messages:(t.messages||[]).slice(-30)};}
+ // Read the newest reply (local model, rules as fallback) and store it on the thread.
+ async read(t,lastIn){
+  let r;
+  try{r=await flowLib.classify(t,{ask:this.ask});}
+  catch(e){r={class:'unclassified',wechat:flowLib.extractWechat(flowLib.latestInbound(t.messages)),by:'rules'};}
+  const flow={class:r.class,wechat:r.wechat||null,by:r.by,for:lastIn,action:null};
+  await this.annotate(t,{reply_class:flow.class,reply_wechat:flow.wechat,reply_for:lastIn,reply_action:null}).catch(e=>this.log('annotate failed: '+(e.code||e.message)));
+  return flow;
+ }
+ async annotate(t,fields){
+  try{return await this.api('POST','/v1/dm/annotate',{device_id:t.device_id,user_id:t.user_id,fields});}
+  catch(e){if(e.status===404&&e.code!=='DM_THREAD_NOT_FOUND')return null;throw e;}   // older service build
+ }
+ renderThread(k){const t=this.state.threads[k];return cards.threadCard(t.snap||t,{activityId:t.lastRelay,flow:t.flow});}
+ async refreshThread(k){const f=this.state.threads[k]?.flow;if(f?.msg)await this.feishu.updateCard(f.msg,this.renderThread(k)).catch(e=>this.log('card update failed: '+(e.code||e.message)));}
+ // A button on a reply card: dm_send / dm_save / dm_skip.
+ async flowAction(op,value,form,openId){
+  const k=value?.key,t=k&&this.state.threads[k],flow=t?.flow;
+  if(!flow)return {ok:false,message:'This reply card is no longer tracked.'};
+  if(value.for!==flow.for)return {ok:false,info:true,message:'This card is for an older reply; use the newest card.'};
+  if(flow.action)return {ok:false,info:true,message:`Already handled (${flow.action}).`,key:k};
+  const by='feishu:'+openId,who=t.nickname||t.user_id;
+  if(op==='dm_skip'){
+   await this.annotate(t,{reply_action:'skipped',reply_action_by:by}).catch(()=>{});
+   Object.assign(flow,{action:'skipped',actionBy:by,actionAt:this.now(),error:null});this.save();
+   return {ok:true,message:`Skipped ${who}.`,key:k};
+  }
+  if(op==='dm_send'){
+   if(!flowLib.SEND_FOR.has(flow.class))return {ok:false,message:'The follow-up is only offered for interested replies and questions.',key:k};
+   try{
+    const a=actOf(await this.api('POST','/v1/dm/reply',{device_id:t.device_id,user_id:t.user_id,text:flowLib.FOLLOW_UP,by}));
+    if(a?.id)t.lastRelay=a.id;
+    await this.annotate(t,{reply_action:'sent',reply_action_by:by}).catch(()=>{});
+    Object.assign(flow,{action:'sent',actionBy:by,actionAt:this.now(),activityId:a?.id||null,sentText:flowLib.FOLLOW_UP,error:null});this.save();
+    return {ok:true,message:`Queued${a?.id?' as D'+a.id:''}: sent to ${who} in the phone's next active block.`,key:k};
+   }catch(e){flow.error='Send failed: '+(e.code||e.message);this.save();return {ok:false,message:flow.error,key:k};}
+  }
+  if(op==='dm_save'){
+   const wechat=String(form?.wechat??flow.wechat??'').trim();
+   if(!flowLib.validId(wechat))return {ok:false,message:'Not a WeChat ID (6-20 letters/digits/_/-, starting with a letter) or a mobile number.'};
+   const r=this.contacts?await this.contacts.save(t.user_id,wechat):{pending:true};
+   if(r.ok===false){flow.error='Save failed: '+r.code;this.save();return {ok:false,message:flow.error,key:k};}
+   const action=r.pending?'pending':'saved';
+   await this.annotate(t,{reply_action:'saved',reply_action_by:by,wechat_saved:wechat,wechat_pending:r.pending?1:0}).catch(()=>{});
+   Object.assign(flow,{action,saved:wechat,actionBy:by,actionAt:this.now(),error:null});this.save();
+   return {ok:true,message:r.pending?`Kept ${wechat} for ${who}; written to ROCK-HOUSE once the helper is installed.`:`Saved ${wechat} for ${who}: now contactable.`,key:k};
+  }
+  return {ok:false,message:'Unknown action.'};
+ }
+ // Saves decided while the helper was missing go through once it exists.
+ async retryPending(){
+  if(!this.contacts?.available?.())return;
+  for(const [k,t] of Object.entries(this.state.threads)){
+   const f=t.flow;if(f?.action!=='pending')continue;
+   const r=await this.contacts.save(t.user_id,f.saved);
+   if(r.pending)continue;
+   if(r.ok===false){f.error='Save failed: '+r.code;f.action=null;}   // back to the buttons: a person decides again
+   else{f.action='saved';await this.annotate(t,{wechat_pending:0}).catch(()=>{});}
+   this.save();await this.refreshThread(k);
+  }
+ }
+ // Our side is slow: one reminder after 6 h untouched, one "closing" notice at 24 h.
+ async remind(now){
+  for(const t of Object.values(this.state.threads)){
+   const f=t.flow;if(!f||f.action||!f.msg||f.for<now-3*DAY)continue;
+   const who=t.nickname||t.user_id;
+   if(!f.closing&&now-f.for>=CLOSING_AFTER){
+    f.closing=f.reminded=true;this.save();
+    await this.feishu.replyText(f.msg,`Reply window closing: ${who} replied at ${cards.hhmm(f.for)} (24 h ago) and has had no answer from us. Send, Save or Skip on the card above.`).catch(e=>this.log('notice failed: '+(e.code||e.message)));
+   }else if(!f.reminded&&now-f.cardAt>=REMIND_AFTER){
+    f.reminded=true;this.save();
+    await this.feishu.replyText(f.msg,`Reminder: ${who}'s reply has waited 6 h with no decision. Send, Save or Skip on the card above.`).catch(e=>this.log('reminder failed: '+(e.code||e.message)));
+   }
+  }
  }
 
  // ---- Feishu events (long connection) ----
@@ -170,6 +263,15 @@ class Bridge {
   let value=data?.action?.value;if(typeof value==='string'){try{value=JSON.parse(value);}catch{value={};}}
   const id=Number(value?.id),op=value?.op;
   if(!this.approver(openId))return {toast:{type:'error',content:'Only the approver can decide.'}};
+  if(typeof op==='string'&&op.startsWith('dm_')){
+   const work=this.flowAction(op,value,data?.action?.form_value,openId);
+   const timer=new Promise(r=>setTimeout(()=>r(null),CALLBACK_BUDGET).unref?.());
+   const done=await Promise.race([work,timer]);
+   if(!done){work.then(r=>r.key&&this.refreshThread(r.key)).catch(()=>{});return {toast:{type:'info',content:'Working on it…'}};}
+   const out={toast:{type:done.ok?'success':done.info?'info':'error',content:done.message}};
+   if(done.key)out.card={type:'raw',data:this.renderThread(done.key)};
+   return out;
+  }
   if(!id||!['approve','reject'].includes(op))return {toast:{type:'error',content:'Unknown action.'}};
   const work=this.decideAndShow(id,op==='approve',openId,{patch:false});
   const timer=new Promise(r=>setTimeout(()=>r(null),CALLBACK_BUDGET).unref?.());
@@ -233,6 +335,9 @@ class Bridge {
   try{
    const a=actOf(await this.api('POST','/v1/dm/reply',{device_id:t.device_id,user_id:t.user_id,text}));
    if(a?.id){t.lastRelay=a.id;this.save();}
+   // A typed answer counts as our reply: no reminders, buttons closed.
+   if(t.flow&&!t.flow.action){Object.assign(t.flow,{action:'sent',actionBy:'feishu:relay',actionAt:this.now(),activityId:a?.id||null,sentText:text});this.save();
+    await this.annotate(t,{reply_action:'sent',reply_action_by:'feishu:relay'}).catch(()=>{});await this.refreshThread(key);}
    const who=(cards.PERSONAS[t.device_id]||t.device_id).replace(/ \(.*\)$/,'');
    await reply(`Queued${a?.id?' as D'+a.id:''}: ${who} sends it to ${t.nickname||t.user_id} in its next active block.`);
    return {relayed:a};
@@ -276,7 +381,9 @@ function fromEnv({analysisRoot,runtime,env=process.env,fetchImpl=fetch,log=m=>pr
  };
  const approvers=String(all.FEISHU_APPROVER_OPEN_ID||'').split(',').map(s=>s.trim()).filter(Boolean);
  if(!approvers.length)log('FEISHU_APPROVER_OPEN_ID is not set: nobody can decide from Feishu');
- return {bridge:new Bridge({runtime,feishu,service,chatId,approvers,log,stateName:dry?'state.dry-run.json':'state.json'}),dry};
+ const ask=all.FEISHU_BRIDGE_CLASSIFY==='0'?null:flowLib.localAsk({analysisRoot,fetchImpl});
+ const contacts=flowLib.contactSaver({analysisRoot});
+ return {bridge:new Bridge({runtime,feishu,service,chatId,approvers,log,stateName:dry?'state.dry-run.json':'state.json',ask,contacts}),dry};
 }
 // Dry run: cards are printed, nothing reaches Feishu (own state file).
 function dryFeishu(appId,log){

@@ -21,6 +21,15 @@ const ALIAS={publish:'post'};
 const clock=t=>{const [h,m]=String(t).split(':').map(Number);return (h*60+m)*MIN;};
 function loadPlan(file=path.join(__dirname,'..','config','activity.json')){try{return JSON.parse(fs.readFileSync(file,'utf8'));}catch{return {devices:{}};}}
 const accountFault=/LOGIN|VERIFICATION|ACCOUNT|RELOGIN|RESTRICTED/;
+// Reply flow columns on dm_threads. reply_for = the last_in_at the reading is
+// for; status 'no_response' = the creator stayed silent NO_RESPONSE_MS after
+// our last message: nothing more is ever sent to that creator (any account)
+// until they write again.
+const THREAD_COLUMNS={reply_class:'TEXT',reply_wechat:'TEXT',reply_for:'INTEGER',reply_action:'TEXT',reply_action_at:'INTEGER',
+ reply_action_by:'TEXT',wechat_saved:'TEXT',wechat_pending:'INTEGER',status:'TEXT',status_at:'INTEGER'};
+const REPLY_CLASSES=new Set(['interested','question','declined','gave_contact','other','unclassified']);
+const REPLY_ACTIONS=new Set(['sent','saved','skipped']);
+const NO_RESPONSE_MS=3*DAY;
 
 class WebActivity {
  constructor(store,adapters,{pacer=null,random=Math.random,onError=()=>{},browseMinutesPerDay=90,followsPerDay=5,
@@ -37,6 +46,10 @@ class WebActivity {
    CREATE TABLE IF NOT EXISTS dm_threads (device_id TEXT NOT NULL, user_id TEXT NOT NULL, nickname TEXT, profile_url TEXT,
     messages TEXT NOT NULL DEFAULT '[]', last_in_at INTEGER, notified_at INTEGER, checked_at INTEGER, PRIMARY KEY(device_id,user_id));`);
   this.store.db.prepare("UPDATE activities SET kind='post' WHERE kind='publish'").run();
+  // Reply flow (added 2026-12): the bridge's reading of the latest creator
+  // reply, what a person did with it, and a creator who went silent.
+  const cols=new Set(this.store.db.prepare('PRAGMA table_info(dm_threads)').all().map(c=>c.name));
+  for(const [name,type] of Object.entries(THREAD_COLUMNS))if(!cols.has(name))this.store.db.exec(`ALTER TABLE dm_threads ADD COLUMN ${name} ${type}`);
  }
  now(){return this.store.now();}
  // phoneActivity: true (every phone) or a Set of phone ids (e.g. a new account waits).
@@ -60,6 +73,8 @@ class WebActivity {
    if(d.kind==='web')throw problem('ACTIVITY_UNSUPPORTED',400);
    if(!/^[a-f0-9]{24}$/i.test(payload?.user_id||'')||typeof payload?.message!=='string'||!payload.message.trim()||payload.message.length>500)
     throw problem('ACTIVITY_PAYLOAD_INVALID',400);
+   // A creator who stayed silent after our last message gets nothing more.
+   if(this.silent(payload.user_id))throw problem('DM_NO_RESPONSE',409);
    // One opening message per creator, ever; replies come through reply().
    const seen=!payload.reply&&this.store.db.prepare(`SELECT id FROM activities WHERE kind='dm' AND json_extract(payload,'$.user_id')=? AND json_extract(payload,'$.reply') IS NULL AND state NOT IN ('failed','expired','rejected')`).get(payload.user_id);
    if(seen)return this.get(seen.id);
@@ -112,6 +127,7 @@ class WebActivity {
  }
  // ---- direct messages: threads read from the inbox ----
  threads({since=0}={}){
+  this.markSilent();
   return this.store.db.prepare('SELECT * FROM dm_threads WHERE coalesce(last_in_at,0)>=? ORDER BY coalesce(last_in_at,0) DESC').all(since)
    .map(t=>({...t,messages:JSON.parse(t.messages)}));
  }
@@ -120,6 +136,7 @@ class WebActivity {
   const t=this.store.db.prepare('SELECT * FROM dm_threads WHERE device_id=? AND user_id=?').get(deviceId,userId);
   if(!t)throw problem('DM_THREAD_NOT_FOUND',404);
   if(typeof text!=='string'||!text.trim()||text.length>500)throw problem('ACTIVITY_PAYLOAD_INVALID',400);
+  if(this.silent(userId))throw problem('DM_NO_RESPONSE',409);
   const a=this.propose('dm',deviceId,{user_id:userId,nickname:t.nickname,profile_url:t.profile_url,message:text.trim(),reply:true});
   return this.decide(a.id,true,by);
  }
@@ -131,7 +148,46 @@ class WebActivity {
   this.store.db.prepare(`INSERT INTO dm_threads(device_id,user_id,nickname,profile_url,messages,last_in_at,checked_at) VALUES (?,?,?,?,?,?,?)
    ON CONFLICT(device_id,user_id) DO UPDATE SET nickname=excluded.nickname,profile_url=coalesce(excluded.profile_url,profile_url),messages=excluded.messages,last_in_at=excluded.last_in_at,checked_at=excluded.checked_at`)
    .run(deviceId,thread.user_id,thread.nickname||prev?.nickname||null,thread.profile_url||prev?.profile_url||null,JSON.stringify(messages),lastIn,this.now());
-  if(inbound>before)this.store.event(null,'dm.replied',{device_id:deviceId,user_id:thread.user_id,nickname:thread.nickname});
+  if(inbound>before){
+   // The creator wrote again: no longer silent, and a new reply to read.
+   this.store.db.prepare(`UPDATE dm_threads SET status=NULL,status_at=NULL WHERE user_id=? AND status='no_response'`).run(thread.user_id);
+   this.store.event(null,'dm.replied',{device_id:deviceId,user_id:thread.user_id,nickname:thread.nickname});
+  }
+ }
+ // The bridge stores its reading of a reply and what a person did with it.
+ annotate(deviceId,userId,fields){
+  const t=this.store.db.prepare('SELECT 1 FROM dm_threads WHERE device_id=? AND user_id=?').get(deviceId,userId);
+  if(!t)throw problem('DM_THREAD_NOT_FOUND',404);
+  const allowed=['reply_class','reply_wechat','reply_for','reply_action','reply_action_by','wechat_saved','wechat_pending'];
+  const set={};
+  for(const [k,v] of Object.entries(fields||{})){
+   if(!allowed.includes(k))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
+   if(k==='reply_class'&&!REPLY_CLASSES.has(v))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
+   if(k==='reply_action'&&v!==null&&!REPLY_ACTIONS.has(v))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
+   if(['reply_for','wechat_pending'].includes(k)&&v!==null&&!Number.isFinite(v))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
+   if(['reply_wechat','wechat_saved','reply_action_by'].includes(k)&&v!==null&&(typeof v!=='string'||v.length>64))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
+   set[k]=v;
+  }
+  if('reply_action' in set)set.reply_action_at=set.reply_action?this.now():null;
+  const keys=Object.keys(set);
+  if(keys.length)this.store.db.prepare(`UPDATE dm_threads SET ${keys.map(k=>k+'=?').join(',')} WHERE device_id=? AND user_id=?`).run(...keys.map(k=>set[k]),deviceId,userId);
+  const row=this.store.db.prepare('SELECT * FROM dm_threads WHERE device_id=? AND user_id=?').get(deviceId,userId);
+  return {...row,messages:JSON.parse(row.messages)};
+ }
+ silent(userId){return !!this.store.db.prepare(`SELECT 1 FROM dm_threads WHERE user_id=? AND status='no_response'`).get(userId);}
+ // Threads whose last message is ours and older than NO_RESPONSE_MS become
+ // no_response; any DM still waiting for that creator is withdrawn.
+ markSilent(now=this.now()){
+  const marked=[];
+  for(const t of this.store.db.prepare(`SELECT device_id,user_id,nickname,messages FROM dm_threads WHERE coalesce(status,'')<>'no_response'`).all()){
+   const messages=JSON.parse(t.messages||'[]'),last=messages[messages.length-1];
+   if(!last||last.dir!=='out'||!last.at||now-last.at<NO_RESPONSE_MS)continue;
+   this.store.db.prepare(`UPDATE dm_threads SET status='no_response',status_at=? WHERE device_id=? AND user_id=?`).run(now,t.device_id,t.user_id);
+   this.store.db.prepare(`UPDATE activities SET state='rejected',decided=?,decided_by='no_response' WHERE kind='dm' AND state IN ('proposed','approved') AND json_extract(payload,'$.user_id')=?`).run(now,t.user_id);
+   this.store.event(null,'dm.no_response',{device_id:t.device_id,user_id:t.user_id,nickname:t.nickname,last_out_at:last.at});
+   marked.push(t.user_id);
+  }
+  return marked;
  }
  decide(id,approve,by='operator'){
   const a=this.get(id);
@@ -152,6 +208,8 @@ class WebActivity {
   // A failed try spaces the next one too: never several tries back to back.
   const spaced=kind=>{const d=this.store.db.prepare(`SELECT max(done_at) last,max(id) lastId FROM activities WHERE kind=? AND device_id=? AND state IN ('done','failed') AND done_at>=?`).get(kind,deviceId,now-DAY);return !d.last||now-d.last>=this.gapAfter(d.lastId);};
   const active=this.active(deviceId,now);
+  // Silent creators first: their waiting DMs are withdrawn before any is picked.
+  this.markSilent(now);
   // Replies a person wrote go out first, whenever the account is on.
   const reply=first('dm',"AND json_extract(payload,'$.reply')=1");
   if(reply)return {kind:'dm',activity:this.get(reply.id)};
@@ -308,4 +366,4 @@ class WebActivity {
   await Promise.allSettled([...this.running.values()].map(r=>r.task));
  }
 }
-module.exports={WebActivity,OWNER};
+module.exports={WebActivity,OWNER,NO_RESPONSE_MS,REPLY_CLASSES};

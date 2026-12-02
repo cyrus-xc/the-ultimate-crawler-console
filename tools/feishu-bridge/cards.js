@@ -3,6 +3,7 @@
 // Every card is in English (a partner reads them); Chinese content from XHS is
 // shown as-is. Buttons carry {op, id} in their callback value.
 const OFFSET=8*3600000;
+const {FOLLOW_UP,SEND_FOR}=require('./reply_flow');
 const hhmm=ms=>ms?new Date(ms+OFFSET).toISOString().slice(5,16).replace('T',' '):'';
 const PERSONAS={'web:xhs:default':'林夏 (web)','android:7e9c701e':'阿杰 (phone)','android:c7dee0b3':'小满 (phone)'};
 const account=id=>PERSONAS[id]?`${PERSONAS[id]} · ${id}`:id;
@@ -101,8 +102,39 @@ function followPlanCard(list,{day}={}){
  ],`Follow plan: ${list.length} creators`);
 }
 
+// The reply flow block: the local model's reading, then the three buttons
+// (Send the one fixed follow-up / Save the WeChat ID, editable / Skip), or
+// what a person already did.
+const CLASS_LABEL={interested:'Interested',question:'Asks a question',declined:'Declined',gave_contact:'Gave a contact',other:'Other',unclassified:'Not classified (local model unavailable)'};
+function flowElements(t,flow){
+ if(!flow)return [];
+ const out=[hr];
+ const by=flow.by==='model'?'local DeepSeek':'rules only, local model unavailable';
+ out.push(text(`**Reading:** ${CLASS_LABEL[flow.class]||md(flow.class)} <font color='grey'>(${by})</font>
+**WeChat ID found:** ${flow.wechat?'`'+md(flow.wechat)+'`':'none'}`));
+ const who=flow.actionBy?` by ${String(flow.actionBy).replace(/^feishu:/,'Feishu ')}`:'',when=flow.actionAt?` at ${hhmm(flow.actionAt)}`:'';
+ if(flow.action==='sent')return [...out,text(`**Follow-up queued**${flow.activityId?` as D${flow.activityId}`:''}${who}${when}: ${md(flow.sentText||FOLLOW_UP)}`)];
+ if(flow.action==='saved')return [...out,text(`**WeChat ID saved** \`${md(flow.saved)}\`${who}${when}: the creator is now contactable in ROCK-HOUSE.`)];
+ if(flow.action==='pending')return [...out,text(`**WeChat ID kept** \`${md(flow.saved)}\`${who}${when}: written to ROCK-HOUSE as soon as the save helper is available.`)];
+ if(flow.action==='skipped')return [...out,text(`**Skipped**${who}${when}.`)];
+ if(flow.action==='superseded')return [...out,text(`<font color='grey'>A newer reply came in: see the card below.</font>`)];
+ const value=op=>({op,key:t.device_id+'|'+t.user_id,for:flow.for});
+ const row=[];
+ if(SEND_FOR.has(flow.class))row.push({tag:'column',width:'auto',elements:[button(`Send "${FOLLOW_UP}"`,'primary_filled',value('dm_send'))]});
+ row.push({tag:'column',width:'auto',elements:[button('Skip','default',value('dm_skip'))]});
+ if(SEND_FOR.has(flow.class))out.push(text(`Suggested follow-up (the one fixed line): **${FOLLOW_UP}**`));
+ if(flow.error)out.push(text(`<font color='red'>${md(flow.error)}</font>`));
+ out.push({tag:'column_set',horizontal_spacing:'8px',columns:row});
+ if(flow.wechat)out.push({tag:'form',name:'wechat_form',elements:[
+  {tag:'input',name:'wechat',default_value:flow.wechat,placeholder:{tag:'plain_text',content:'WeChat ID'},width:'fill',max_length:30},
+  {tag:'button',name:'save_wechat',text:{tag:'plain_text',content:'Save WeChat ID'},type:'primary',width:'default',form_action_type:'submit',
+   behaviors:[{type:'callback',value:value('dm_save')}]},
+ ]});
+ return out;
+}
+
 // A KOL replied: the whole thread, so a person can answer from Feishu.
-function threadCard(t,{activityId=null}={}){
+function threadCard(t,{activityId=null,flow=null}={}){
  const url=profileUrl(t),me=(PERSONAS[t.device_id]||t.device_id).replace(/ \(.*\)$/,'');
  const lines=(t.messages||[]).slice(-30).map(m=>`${m.dir==='in'?'🟢 **'+md(t.nickname||'KOL')+'**':'⚪ **'+md(me)+' (us)**'}${m.at?` <font color='grey'>${hhmm(m.at)}</font>`:''}\n${md(m.text)}`);
  return card(header(`KOL replied · ${t.nickname||t.user_id}`,'turquoise',account(t.device_id)),[
@@ -112,7 +144,8 @@ function threadCard(t,{activityId=null}={}){
   hr,
   text(`To answer, **reply to this card** and @bot with the text. It is sent from ${md(me)} in its next active block.\n<font color='grey'>Never ask for WeChat, phone numbers or links in XHS DMs: the account gets restricted.</font>`),
   ...(activityId?[text(`<font color='grey'>Last relayed reply: D${activityId}</font>`)]:[]),
+  ...flowElements(t,flow),
  ],`${t.nickname||''} replied`);
 }
 
-module.exports={dmCard,postCard,followPlanCard,threadCard,tag,CONTACT,SYSTEM_CONTACT,PERSONAS,dmBlocked,profileUrl,hhmm};
+module.exports={CLASS_LABEL,dmCard,postCard,followPlanCard,threadCard,tag,CONTACT,SYSTEM_CONTACT,PERSONAS,dmBlocked,profileUrl,hhmm};

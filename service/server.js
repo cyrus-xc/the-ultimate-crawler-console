@@ -84,6 +84,12 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         if(!input||typeof input.device_id!=='string'||typeof input.user_id!=='string'||typeof input.text!=='string')throw problem('INVALID_ACTIVITY',400);
         return send(201,webActivity.reply(input.device_id,input.user_id,input.text,typeof input.by==='string'?input.by.slice(0,60):'operator'));
       }
+      if(url.pathname==='/v1/dm/annotate'&&req.method==='POST'){
+        if(!webActivity)throw problem('ACTIVITY_UNAVAILABLE',503);
+        const input=await body(req);
+        if(!input||typeof input.device_id!=='string'||typeof input.user_id!=='string'||typeof input.fields!=='object'||!input.fields)throw problem('INVALID_ACTIVITY',400);
+        return send(200,webActivity.annotate(input.device_id,input.user_id,input.fields));
+      }
       if(url.pathname==='/v1/activities/decide'&&req.method==='POST'){
         if(!webActivity)throw problem('ACTIVITY_UNAVAILABLE',503);
         const input=await body(req);
