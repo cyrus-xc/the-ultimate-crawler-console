@@ -394,7 +394,7 @@ test('publish dry run fills the real editor, stops before 发笔记 and discards
  const pushed=phone.log.filter(e=>e[0]==='command'&&e[1]==='push').map(e=>e[3]);
  assert.equal(pushed.length,2);
  assert.ok(pushed.every(f=>/^\/sdcard\/DCIM\/Camera\/IMG_\d{8}_\d{6}_\d\.jpg$/.test(f)));
- assert.deepEqual(phone.log.filter(e=>e[0]==='rm').map(e=>e[2]),pushed,'dry-run images removed');
+ assert.deepEqual(phone.log.filter(e=>e[0]==='rm').map(e=>e[2]).sort(),[...pushed].sort(),'dry-run images removed');
  assert.ok(!phone.log.some(e=>e[0]==='tap'&&/存草稿|发日常/.test(e[2])));
 });
 
@@ -534,4 +534,21 @@ test('a phone that searches by link but has the clipboard helper can still type 
  const [image]=images(t,1);
  assert.equal((await s.run('/topics',{seeds:['上海美食'],image})).tags.length,4);
  await assert.rejects(social(publishWorld(),{searchInput:'deeplink'}).s.run('/topics',{seeds:['上海美食'],image}),{code:'PHONE_TEXT_INPUT_UNSUPPORTED'});
+});
+
+test('on MIUI (date_modified empty) the album order follows date_added: the first image is added last',async t=>{
+ const phone=publishWorld();
+ let added=1796185000;const addedAt=new Map();
+ phone.respond=a=>{
+  if(a[0]==='content')return [['/storage/emulated/0/Pictures/WeChat/old.jpg',1795092230],...[...addedAt].map(([f,at])=>[f.replace('/sdcard/','/storage/emulated/0/'),at])]
+   .map(([f,at],i)=>`Row: ${i} _data=${f}, date_modified=NULL, date_added=${at}`).join('\n');
+  return '';
+ };
+ const command=phone.command.bind(phone);
+ phone.command=async args=>{if(args[0]==='push')addedAt.set(args[2],added++);return command(args);};
+ const {s}=social(phone);
+ const files=images(t,3);
+ const remote=await s.pushImages(files);
+ assert.deepEqual(remote.map(f=>f.slice(-6)),['_1.jpg','_2.jpg','_3.jpg']);
+ assert.ok(addedAt.get(remote[0])>addedAt.get(remote[1])&&addedAt.get(remote[1])>addedAt.get(remote[2]),'image 1 is the newest');
 });

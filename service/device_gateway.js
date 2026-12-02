@@ -69,7 +69,7 @@ function validateCommand(args, device) {
   else if (command === 'cat') valid = rest.length === 1 && DUMPS.has(rest[0]);
   else if (command === 'rm') valid = rest.length === 2 && rest[0] === '-f' && (DUMPS.has(rest[1]) || CAMERA_FILE.test(rest[1]));
   else if (command === 'touch') valid = rest.length === 4 && rest[0] === '-m' && rest[1] === '-d' && /^@\d{9,11}$/.test(rest[2]) && CAMERA_FILE.test(rest[3]);
-  else if (command === 'content') valid = rest.length === 5 && rest[0] === 'query' && rest[1] === '--uri' && rest[2] === 'content://media/external/images/media' && rest[3] === '--projection' && rest[4] === '_data:date_modified';
+  else if (command === 'content') valid = rest.length === 5 && rest[0] === 'query' && rest[1] === '--uri' && rest[2] === 'content://media/external/images/media' && rest[3] === '--projection' && ['_data:date_modified', '_data:date_modified:date_added'].includes(rest[4]);
   else if (command === 'am' && rest[0] === 'broadcast') valid = rest.length === 5 && rest[1] === '-a' && rest[2] === 'android.intent.action.MEDIA_SCANNER_SCAN_FILE' && rest[3] === '-d' && rest[4].startsWith('file://') && CAMERA_FILE.test(rest[4].slice(7));
   else if (command === 'wm') valid = rest.length === 1 && rest[0] === 'size';
   else if (command === 'dumpsys') valid = (rest.length === 2 && rest[0] === 'activity' && rest[1] === 'activities') || (rest.length === 2 && rest[0] === 'package' && PACKAGES.has(rest[1]));

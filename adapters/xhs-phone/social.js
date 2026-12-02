@@ -538,20 +538,23 @@ class XhsSocial {
  // them newest-first in the requested order (verified against MediaStore).
  async pushImages(images){
   const stamp=new Date(this.now()+TZ).toISOString().replace(/[-:T]/g,'').slice(0,14);
-  const base=Math.floor(this.now()/1000),remote=[];
-  let offset=0;
-  for(const [i,file] of images.entries()){
-   const target=`/sdcard/DCIM/Camera/IMG_${stamp.slice(0,8)}_${stamp.slice(8)}_${i+1}${path.extname(file).toLowerCase()}`;
-   this.guard();await this.adb.command(['push',file,target]);
-   offset+=2+Math.floor(this.random()*20);
-   await this.adb.shell('touch','-m','-d','@'+(base-offset),target);
-   await this.adb.shell('am','broadcast','-a','android.intent.action.MEDIA_SCANNER_SCAN_FILE','-d','file://'+target);
-   remote.push(target);
+  const base=Math.floor(this.now()/1000);
+  const remote=images.map((file,i)=>`/sdcard/DCIM/Camera/IMG_${stamp.slice(0,8)}_${stamp.slice(8)}_${i+1}${path.extname(file).toLowerCase()}`);
+  let offset=0;const offsets=images.map(()=>offset+=2+Math.floor(this.random()*20));
+  // Last image first, a second apart: MIUI (Redmi) leaves date_modified empty
+  // and orders by date_added, so the first image must be added last; phones
+  // that keep date_modified get the descending mtimes as before.
+  for(let i=images.length-1;i>=0;i--){
+   if(i<images.length-1)await this.pause(1100,1800);
+   this.guard();await this.adb.command(['push',images[i],remote[i]]);
+   await this.adb.shell('touch','-m','-d','@'+(base-offsets[i]),remote[i]);
+   await this.adb.shell('am','broadcast','-a','android.intent.action.MEDIA_SCANNER_SCAN_FILE','-d','file://'+remote[i]);
   }
   for(let attempt=0;attempt<5;attempt++){
    await this.pause(700,1500);
-   const rows=String(await this.adb.shell('content','query','--uri','content://media/external/images/media','--projection','_data:date_modified'))
-    .split('\n').map(line=>({file:(line.match(/_data=(.*?), date_modified=/)||[])[1],at:+((line.match(/date_modified=(\d+)/)||[])[1]||0)})).filter(r=>r.file);
+   const rows=String(await this.adb.shell('content','query','--uri','content://media/external/images/media','--projection','_data:date_modified:date_added'))
+    .split('\n').map(line=>({file:(line.match(/_data=(.*?), date_modified=/)||[])[1],
+     at:+((line.match(/date_modified=(\d+)/)||[])[1]||(line.match(/date_added=(\d+)/)||[])[1]||0)})).filter(r=>r.file);
    const newest=rows.sort((a,b)=>b.at-a.at).slice(0,remote.length).map(r=>r.file.replace(/^\/storage\/emulated\/0\//,'/sdcard/'));
    if(newest.join('\n')===remote.join('\n'))return remote;
   }
