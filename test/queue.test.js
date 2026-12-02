@@ -166,3 +166,13 @@ test('a keyword whose search page has no filter bar fails as an item after its f
   assert.equal(s.db.prepare('SELECT state FROM units WHERE id=?').get(c.unit_id).state,'failed');
   assert.ok([one.id,two.id].includes(c.request_id));
 });
+
+test('cancelling a paused request cancels its waiting units too',t=>{
+ const s=setup(t);phone(s);
+ const r=s.submit(input({idempotency_key:'cancel-units'}));
+ s.transition(r.id,'pause');assert.equal(s.request(r.id).state,'paused');
+ s.transition(r.id,'cancel');
+ const after=s.request(r.id);
+ assert.equal(after.state,'cancelled');
+ assert.deepEqual(after.units.map(u=>u.state),['cancelled','cancelled'],'no unit left queued under a cancelled request');
+});

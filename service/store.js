@@ -193,7 +193,13 @@ class Store {
     const r=this.request(id);if(TERMINAL.has(r.state))return;
     const active=r.units.some(u=>['running','waiting_decision'].includes(u.state));
     if(r.state==='pausing'||r.state==='cancelling') {
-      if(!active)this.state(id,r.state==='pausing'?'paused':'cancelled'); return;
+      if(!active){
+        // A cancelled request's waiting units are cancelled too; left "queued"
+        // they piled up (343 on 12-02) and made the queue look full.
+        if(r.state==='cancelling')this.db.prepare("UPDATE units SET state='cancelled' WHERE request_id=? AND state='queued'").run(id);
+        this.state(id,r.state==='pausing'?'paused':'cancelled');
+      }
+      return;
     }
     if(r.state==='paused')return;
     if(active){this.state(id,'running');return;}
