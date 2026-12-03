@@ -18,6 +18,8 @@ const OWNER='local:web-activity',FOLLOW_TTL=2*DAY;
 // (read only, never published), so it needs no person's approval.
 const KINDS=new Set(['follow','dm','post','topics']);
 const ALIAS={publish:'post'};
+// SQL: the activity is not a dry run.
+const REAL="coalesce(json_extract(payload,'$.dry_run'),0)=0";
 const clock=t=>{const [h,m]=String(t).split(':').map(Number);return (h*60+m)*MIN;};
 function loadPlan(file=path.join(__dirname,'..','config','activity.json')){try{return JSON.parse(fs.readFileSync(file,'utf8'));}catch{return {devices:{}};}}
 const accountFault=/LOGIN|VERIFICATION|ACCOUNT|RELOGIN|RESTRICTED/;
@@ -97,6 +99,12 @@ class WebActivity {
   }
   if(kind==='post'&&!(typeof payload?.title==='string'&&typeof payload?.content==='string'&&Array.isArray(payload?.images)&&payload.images.length))
    throw problem('ACTIVITY_PAYLOAD_INVALID',400);
+  // Only a phone post can rehearse (fill the editor, publish nothing); any
+  // other dry run would act for real, so it is refused here.
+  if(payload?.dry_run!==undefined){
+   if(typeof payload.dry_run!=='boolean')throw problem('ACTIVITY_PAYLOAD_INVALID',400);
+   if(payload.dry_run&&!(kind==='post'&&d.kind==='android'))throw problem('ACTIVITY_DRY_RUN_UNSUPPORTED',400);
+  }
   const now=this.now();
   const id=this.store.db.prepare(`INSERT INTO activities(kind,device_id,payload,state,note,created,auto_at) VALUES (?,?,?,?,?,?,?)`)
    .run(kind,deviceId,JSON.stringify(payload),kind==='topics'?'approved':'proposed',note,now,kind==='follow'?now+this.followNoticeMs:null).lastInsertRowid;
@@ -210,10 +218,12 @@ class WebActivity {
   // Follows not run within FOLLOW_TTL expire, so stale proposals never pile up.
   this.store.db.prepare(`UPDATE activities SET state='expired',done_at=? WHERE kind='follow' AND state IN ('proposed','approved') AND created<=?`).run(now,now-FOLLOW_TTL);
   this.store.db.prepare(`UPDATE activities SET state='approved',decided=?,decided_by='notice' WHERE kind='follow' AND state='proposed' AND auto_at<=?`).run(now,now);
-  const done=(kind,since)=>this.store.db.prepare(`SELECT count(*) n,max(done_at) last,max(id) lastId FROM activities WHERE kind=? AND device_id=? AND state='done' AND done_at>=?`).get(kind,deviceId,since);
+  // A dry run (editor filled, nothing published) is not a post: it neither
+  // counts nor spaces the real ones.
+  const done=(kind,since)=>this.store.db.prepare(`SELECT count(*) n,max(done_at) last,max(id) lastId FROM activities WHERE kind=? AND device_id=? AND state='done' AND done_at>=? AND ${REAL}`).get(kind,deviceId,since);
   const first=(kind,extra='')=>this.store.db.prepare(`SELECT id FROM activities WHERE kind=? AND device_id=? AND state='approved' ${extra} ORDER BY id LIMIT 1`).get(kind,deviceId);
   // A failed try spaces the next one too: never several tries back to back.
-  const spaced=kind=>{const d=this.store.db.prepare(`SELECT max(done_at) last,max(id) lastId FROM activities WHERE kind=? AND device_id=? AND state IN ('done','failed') AND done_at>=?`).get(kind,deviceId,now-DAY);return !d.last||now-d.last>=this.gapAfter(d.lastId);};
+  const spaced=kind=>{const d=this.store.db.prepare(`SELECT max(done_at) last,max(id) lastId FROM activities WHERE kind=? AND device_id=? AND state IN ('done','failed') AND done_at>=? AND ${REAL}`).get(kind,deviceId,now-DAY);return !d.last||now-d.last>=this.gapAfter(d.lastId);};
   const active=this.active(deviceId,now);
   // Silent creators first: their waiting DMs are withdrawn before any is picked.
   this.markSilent(now);
@@ -229,15 +239,18 @@ class WebActivity {
    const [lo,hi]=this.plan.inbox_every_min||[40,120];
    if(now-last>=(lo+seeded('inbox:'+deviceId+':'+last)*(hi-lo))*MIN)return {kind:'inbox'};
   }
+  // The draft carries its planned time (not_before); never earlier.
+  // tools/posts writes it as an ISO time with offset; SQLite ranks any text
+  // above any number, so the SQL comparison never let a post go (12-02 21:00).
+  const at=v=>{const t=v==null?0:typeof v==='number'?v:Date.parse(v);return Number.isFinite(t)?t:Infinity;};
+  const approvedPost=real=>this.store.db.prepare(`SELECT id,json_extract(payload,'$.not_before') nb FROM activities WHERE kind='post' AND device_id=? AND state='approved' AND ${real?REAL:'NOT '+REAL} ORDER BY id`).all(deviceId).find(r=>at(r.nb)<=now);
+  // A dry run only rehearses: it goes in the active hours without waiting the days between posts.
+  if(active){const dry=approvedPost(false);if(dry)return {kind:'post',activity:this.get(dry.id)};}
   // A post every 3-7 days (drawn per post), inside the active hours.
   const posts=done('post',now-30*DAY);
   const [p0,p1]=this.plan.post_every_days||[3,7];
   if(active&&(!posts.last||now-posts.last>=(p0+seeded('post:'+posts.lastId)*(p1-p0))*DAY)){
-   // The draft carries its planned time (not_before); never earlier.
-   // tools/posts writes it as an ISO time with offset; SQLite ranks any text
-   // above any number, so the SQL comparison never let a post go (12-02 21:00).
-   const at=v=>{const t=v==null?0:typeof v==='number'?v:Date.parse(v);return Number.isFinite(t)?t:Infinity;};
-   const p=this.store.db.prepare("SELECT id,json_extract(payload,'$.not_before') nb FROM activities WHERE kind='post' AND device_id=? AND state='approved' ORDER BY id").all(deviceId).find(r=>at(r.nb)<=now);
+   const p=approvedPost(true);
    if(p)return {kind:'post',activity:this.get(p.id)};
   }
   // Opening messages 1-3 days (drawn per creator) after the follow.
@@ -350,7 +363,10 @@ class WebActivity {
       a.kind==='topics'?{seeds:p.seeds,image:p.image}:
       {title:p.title,content:p.content,tags:p.tags||[],images:p.images,visibility:p.visibility||'',
        // Only an approved post reaches here; the phone refuses to publish without this.
-       ...(device.kind==='android'?{confirm_publish:true}:{})};
+       ...(device.kind==='android'?{confirm_publish:true}:{}),
+       // A dry run must reach the phone: dropped, it published for real (12-03, #74 caught before 21:00).
+       ...(p.dry_run===true?{dry_run:true}:{})};
+     if(p.dry_run===true&&!(a.kind==='post'&&device.kind==='android'))throw Object.assign(Error('ACTIVITY_DRY_RUN_UNSUPPORTED'),{code:'ACTIVITY_DRY_RUN_UNSUPPORTED',scope:'item'});
      const data=await adapter.activity(a.kind==='post'?'/publish':'/'+a.kind,body,{signal:controller.signal,lease});
      if(a.kind==='dm'){
       const t=this.store.db.prepare('SELECT messages FROM dm_threads WHERE device_id=? AND user_id=?').get(device.id,p.user_id);

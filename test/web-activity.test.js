@@ -183,3 +183,35 @@ test('a post draft with an ISO not_before goes at that time, not never',t=>{
  const job=activity.due(phone,now,{phone:true});
  assert.equal(job?.kind,'post');assert.equal(job.activity.id,later);assert.notEqual(job.activity.id,bad);
 });
+
+test('a dry-run post reaches the phone as a dry run, goes without the days between posts and does not count as a post',async t=>{
+ let now=Date.parse('2026-11-20T13:01:00Z');
+ const store=new Store(':memory:',{now:()=>now,leaseMs:30000});
+ const phone='android:fake';
+ store.register({id:phone,kind:'android',serial:'fake',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
+ store.register({id:web,kind:'web',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
+ store.modes=new DeviceModes(store);
+ const pacer=new Pacer(store,loadProfile('human_v1'),{now:()=>now,random:()=>.5});
+ const calls=[];
+ const adapter={activity:async(route,body)=>{calls.push([route,body]);return {state:body.dry_run?'ready':'published'};}};
+ const activity=new WebActivity(store,new Map([[phone,adapter],[web,adapter]]),{pacer,random:()=>.5,plan:{devices:{}},phoneActivity:true});
+ t.after(async()=>{await activity.close();store.close();});
+ const post={title:'t',content:'c',tags:[],images:['/tmp/x.jpg']};
+ // Refused where it could not be honoured: anything but a phone post.
+ assert.throws(()=>activity.propose('post',web,{...post,dry_run:true}),{code:'ACTIVITY_DRY_RUN_UNSUPPORTED'});
+ assert.throws(()=>activity.propose('post',phone,{...post,dry_run:'yes'}),{code:'ACTIVITY_PAYLOAD_INVALID'});
+ // A real post was just published: the next real one waits days, a dry run does not.
+ store.db.prepare("INSERT INTO activities(kind,device_id,payload,state,created,done_at) VALUES('post',?,?,'done',?,?)").run(phone,JSON.stringify(post),now,now-HOUR);
+ const real=store.db.prepare("INSERT INTO activities(kind,device_id,payload,state,created) VALUES('post',?,?,'approved',?)").run(phone,JSON.stringify(post),now).lastInsertRowid;
+ const dry=store.db.prepare("INSERT INTO activities(kind,device_id,payload,state,created) VALUES('post',?,?,'approved',?)").run(phone,JSON.stringify({...post,dry_run:true}),now).lastInsertRowid;
+ const job=activity.due(phone,now,{phone:true});
+ assert.equal(job?.activity?.id,Number(dry));
+ activity.run(store.devices().find(d=>d.id===phone),job,15*MIN);await settle(activity);
+ assert.equal(calls.length,1);assert.equal(calls[0][0],'/publish');
+ assert.equal(calls[0][1].dry_run,true,'the dry run reaches the phone');
+ assert.equal(activity.get(dry).state,'done');
+ // The finished dry run neither counts nor lets the real post jump the gap.
+ assert.equal(activity.due(phone,now+MIN,{phone:true})?.activity?.id===Number(real),false);
+ now+=8*24*HOUR;
+ assert.equal(activity.due(phone,now,{phone:true})?.activity?.id,Number(real));
+});

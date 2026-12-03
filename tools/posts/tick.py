@@ -22,6 +22,10 @@ def reconcile(schedule, activities):
     changes = []
     acts = sorted((a for a in activities if a.get('device_id') in schedule.personas), key=lambda a: a.get('id') or 0)
     for a in acts:
+        # A dry run publishes nothing: done is not a post, and rejecting one
+        # does not release the real draft it rehearsed (12-03, #74).
+        if (a.get('payload') or {}).get('dry_run') is True:
+            continue
         acc, state = a['device_id'], a.get('state')
         s = schedule.state.get(acc, {})
         if state == 'done' and a.get('done_at'):

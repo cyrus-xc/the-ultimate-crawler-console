@@ -85,6 +85,17 @@ class ReconcileTest(unittest.TestCase):
             self.assertTrue(2 <= gap <= 7, gap)
             self.assertIsNone(s.state[WEB]['drafted_id'])
 
+    def test_a_dry_run_is_neither_a_post_nor_a_release(self):
+        with tempfile.TemporaryDirectory() as d:
+            s, clock = schedule_for(d)
+            s.next_at(WEB)
+            s.mark_drafted(WEB, 'd3', 13)
+            acts = [{'id': 14, 'device_id': WEB, 'state': 'rejected', 'payload': {'draft_id': 'd3', 'dry_run': True}},
+                    {'id': 15, 'device_id': WEB, 'state': 'done', 'done_at': ms(clock.at),
+                     'payload': {'draft_id': 'd3', 'dry_run': True}}]
+            self.assertEqual(reconcile(s, acts), [])
+            self.assertEqual(s.state[WEB]['drafted_id'], 'd3')
+
 
 class LeaseTest(unittest.TestCase):
     def lease(self, up, free, start_ok=True, **kw):

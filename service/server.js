@@ -69,7 +69,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         if(!store.devices().some(d=>d.id===id))throw problem('DEVICE_NOT_FOUND',404);
         const plan=pacer.plan(id),now=plan.now,day=Math.floor((now+8*3600000)/86400000)*86400000-8*3600000;
         const counts={};
-        if(webActivity)for(const kind of ['follow','dm','post'])counts[kind]={done:store.db.prepare("SELECT count(*) n FROM activities WHERE kind=? AND device_id=? AND state='done' AND done_at>=?").get(kind,id,day).n,
+        if(webActivity)for(const kind of ['follow','dm','post'])counts[kind]={done:store.db.prepare("SELECT count(*) n FROM activities WHERE kind=? AND device_id=? AND state='done' AND done_at>=? AND coalesce(json_extract(payload,'$.dry_run'),0)=0").get(kind,id,day).n,
           target:kind==='post'?null:webActivity.target(id,kind,day)};
         const warm=warmup?.latest?.(id);
         return send(200,{device_id:id,...plan,used_ms:warm?.elapsed_ms??null,counts});
