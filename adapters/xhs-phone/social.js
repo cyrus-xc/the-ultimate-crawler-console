@@ -320,7 +320,12 @@ class XhsSocial {
   this.guard();await this.adb.shell('input','swipe',...[r[0]+w*this.between(.70,.85),row,r[0]+w*this.between(.15,.30),row+this.between(-25,25)].map(Math.round),String(Math.round(this.between(220,480))));
  }
  async returnHome(){
-  let nodes=await this.ui();
+  // A playing video cannot be dumped (UI_DUMP_UNAVAILABLE): leave it with
+  // Back, as a person would, and read the screen again (12-02 22:34, warm-up
+  // left the Redmi on a video note right before the post).
+  let nodes;
+  try{nodes=await this.ui();}
+  catch(error){if(error?.code!=='UI_DUMP_UNAVAILABLE')throw error;await this.back();nodes=await this.ui();}
   // At most two steps back (a person does not press Back again and again);
   // anything deeper is closed and reopened once.
   for(let depth=0;depth<2&&!isHome(nodes);depth++){

@@ -39,3 +39,32 @@ test('leaving the editor on the English build taps Discard, never Publish',async
  assert.deepEqual(taps,['Discard']);
  assert.ok(!taps.includes('Publish'));
 });
+
+// 12-02 22:34: warm-up left the Redmi on a playing video; uiautomator printed
+// an idle-state error and kept the old Home dump, which was read as Home, and
+// the publish button was tapped on the video.
+test('a failed uiautomator dump is never read: the old screen in the file is not returned',async()=>{
+ const {AndroidAdb}=require('../android/android_adb');
+ const homeXml=fs.readFileSync(path.join(__dirname,'fixtures','xhs-phone-redmi','pub_home.xml'),'utf8');
+ const run=outcomes=>{let dumps=0;const adb=new AndroidAdb('7e9c701e',{execute:async(bin,args)=>{
+  if(args.includes("'dump'"))return {stdout:outcomes[Math.min(dumps++,outcomes.length-1)]};
+  if(args.includes("'cat'"))return {stdout:homeXml};
+  return {stdout:''};}});adb.wait=async()=>{};return adb;};
+ const stuck=run(['ERROR: could not get idle state.']);
+ await assert.rejects(stuck.ui(),e=>e.code==='UI_DUMP_UNAVAILABLE'&&e.scope==='item');
+ const recovered=run(['ERROR: could not get idle state.','UI hierchary dumped to: /sdcard/handygadgets-ui.xml']);
+ assert.equal(p.isHome(await recovered.ui()),true,'a later good dump is used');
+});
+
+test('returning Home from an undumpable video presses Back once, then reads Home',async()=>{
+ const keys=[];let video=true;
+ const adb={serial:'7e9c701e',clipboardPort:38617,
+  ui:async()=>{if(video)throw Object.assign(Error('video'),{code:'UI_DUMP_UNAVAILABLE',scope:'item',pause:true});return load('home');},
+  tap:async()=>{},
+  shell:async(...a)=>{validateCommand(['shell',...a.map(String)],{clipboard_port:38617});if(a[0]==='input'&&a[1]==='keyevent'){keys.push(a[2]);video=false;}return '';},
+  command:async()=>'',wait:async()=>{}};
+ const s=new XhsSocial(adb,{random:()=>.3,sleep:async()=>{},now:()=>Date.now()});
+ const nodes=await s.returnHome();
+ assert.equal(p.isHome(nodes),true);
+ assert.deepEqual(keys,['4']);
+});

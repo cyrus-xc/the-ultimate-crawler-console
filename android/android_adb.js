@@ -78,7 +78,16 @@ class AndroidAdb {
   }
   async ui() {
     for (let attempt = 0; attempt < 3; attempt++) {
-      await this.shell('uiautomator', 'dump', '/sdcard/handygadgets-ui.xml');
+      // While a video plays uiautomator can print "ERROR: could not get idle
+      // state" and leave the previous dump file in place; reading it then
+      // returns an old screen (12-02 22:34: the Redmi took a playing video for
+      // Home and tapped the publish button on it). Such a dump is never read.
+      const dumped = String(await this.shell('uiautomator', 'dump', '/sdcard/handygadgets-ui.xml') ?? '');
+      if (/ERROR|could not get idle|null root node/i.test(dumped)) {
+        if (attempt < 2) { await this.wait(1000 + Math.round(1000 * Math.random())); continue; }
+        // The screen, not the phone: one task fails, the phone stays in service.
+        throw Object.assign(new DevicePause('UI_DUMP_UNAVAILABLE', 'The phone screen could not be read (a video may be playing)'), { scope: 'item' });
+      }
       const xml = await this.shell('cat', '/sdcard/handygadgets-ui.xml');
       const nodes = nodesFromXml(xml);
       if (nodes.some((n) => ACCOUNT.test(n.text || ''))) {
