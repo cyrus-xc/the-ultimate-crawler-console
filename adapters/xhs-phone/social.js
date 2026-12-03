@@ -224,6 +224,15 @@ function topicRows(nodes){
 const editorFields=nodes=>{const edits=nodes.filter(n=>/EditText$/.test(n.class||'')).sort((a,b)=>rect(a)[1]-rect(b)[1]);return {title:edits[0]||null,content:edits[1]||null};};
 const editorText=(node,hint)=>{const v=String(node?.text||'');return (Array.isArray(hint)?hint:[hint]).includes(v)?'':v;};
 const normalizeText=s=>String(s||'').replace(/\r/g,'').replace(/[ \t]+\n/g,'\n').trim();
+// Where pasted text first differs from what the field shows, for the result
+// detail (12-03: P73 failed PUBLISH_CONTENT_MISMATCH with no clue). Control,
+// joiner/space, variation-selector and non-BMP characters are written as hex
+// code points so newlines and emoji sequences can be compared.
+const textDiff=(want,got)=>{
+ const a=[...want],b=[...got];let i=0;while(i<a.length&&a[i]===b[i])i++;
+ const show=c=>c.slice(Math.max(0,i-6),i+10).map(ch=>{const n=ch.codePointAt(0);return n<0x20||(n>=0x2000&&n<=0x206f)||(n>=0xfe00&&n<=0xfe0f)||n>0xffff?'<'+n.toString(16)+'>':ch;}).join('');
+ return `at ${i}/${a.length} (field ${b.length}): want "${show(a)}" got "${show(b)}"`;
+};
 
 // ---- validation -------------------------------------------------------------
 const CONTACT=/微信|weixin|wechat|v信|vx|威信|加v|手机号|电话|qq|http|www\.|\.com|\.cn|@/i;
@@ -618,7 +627,8 @@ class XhsSocial {
   this.trace.push('title');
   await this.pause(1500,5000);
   nodes=await this.paste(content,n=>editorFields(n).content);
-  if(!normalizeText(editorText(editorFields(nodes).content,CONTENT_HINTS)).startsWith(normalizeText(content)))fail('PUBLISH_CONTENT_MISMATCH');
+  const want=normalizeText(content),got=normalizeText(editorText(editorFields(nodes).content,CONTENT_HINTS));
+  if(!got.startsWith(want))fail('PUBLISH_CONTENT_MISMATCH','item',textDiff(want,got));
   for(const [i,tag] of tags.entries()){
    await this.pause(1200,3500);
    // Tags go on a new line below the text; a picked topic ends with a space.
@@ -773,4 +783,4 @@ async function runPhoneActivity({store,gateway,deviceId,transportFactory,searchI
  }
 }
 module.exports={XhsSocial,runPhoneActivity,validate,normalize,ROUTES,OWNER,
- parsers:{topicRows,topicViews,onProfile,userRows,profileControls,followState,noteCards,inboxThreads,chatMessages,sendButton,pickerTiles,editorFields,parseXhsTime,isProfile,isNote,isInbox,isChat,isEditor,isPicker,isHome}};
+ parsers:{textDiff,topicRows,topicViews,onProfile,userRows,profileControls,followState,noteCards,inboxThreads,chatMessages,sendButton,pickerTiles,editorFields,parseXhsTime,isProfile,isNote,isInbox,isChat,isEditor,isPicker,isHome}};

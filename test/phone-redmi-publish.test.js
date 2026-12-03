@@ -68,3 +68,10 @@ test('returning Home from an undumpable video presses Back once, then reads Home
  assert.equal(p.isHome(nodes),true);
  assert.deepEqual(keys,['4']);
 });
+
+test('a content mismatch says where the field differs, emoji joiners and newlines as code points',()=>{
+ const want='发了个表情包。\u{1f62e}‍\u{1f4a8}\n\n第二天';
+ assert.equal(p.textDiff(want,'发了个表情包。\u{1f62e}\u{1f4a8}\n第二天'),
+  'at 8/15 (field 13): want "个表情包。<1f62e><200d><1f4a8><a><a>第二天" got "个表情包。<1f62e><1f4a8><a>第二天"');
+ assert.match(p.textDiff('abc','abX'),/^at 2\/3 \(field 3\): want "abc" got "abX"$/);
+});
