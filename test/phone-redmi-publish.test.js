@@ -75,3 +75,10 @@ test('a content mismatch says where the field differs, emoji joiners and newline
   'at 8/15 (field 13): want "个表情包。<1f62e><200d><1f4a8><a><a>第二天" got "个表情包。<1f62e><1f4a8><a>第二天"');
  assert.match(p.textDiff('abc','abX'),/^at 2\/3 \(field 3\): want "abc" got "abX"$/);
 });
+
+test('the note editor shows paragraph breaks as one newline: pasted text still matches (P73, 12-03)',()=>{
+ const pasted='大家都怕先开口显得矫情。\n\n周三晚上开完最后一个会。\n\n第二天有人回了个“在”。';
+ const shown='大家都怕先开口显得矫情。\n周三晚上开完最后一个会。\n第二天有人回了个“在”。';
+ assert.ok(p.noteText(shown).startsWith(p.noteText(pasted)));
+ assert.ok(!p.noteText('大家都怕先开口。\n周三').startsWith(p.noteText('大家都怕先开口显得矫情。\n\n周三')),'a real difference still fails');
+});

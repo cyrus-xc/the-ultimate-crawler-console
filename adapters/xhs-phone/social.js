@@ -224,6 +224,10 @@ function topicRows(nodes){
 const editorFields=nodes=>{const edits=nodes.filter(n=>/EditText$/.test(n.class||'')).sort((a,b)=>rect(a)[1]-rect(b)[1]);return {title:edits[0]||null,content:edits[1]||null};};
 const editorText=(node,hint)=>{const v=String(node?.text||'');return (Array.isArray(hint)?hint:[hint]).includes(v)?'':v;};
 const normalizeText=s=>String(s||'').replace(/\r/g,'').replace(/[ \t]+\n/g,'\n').trim();
+// The note editor keeps no blank lines: a pasted "\n\n" between paragraphs
+// shows as one "\n" (Redmi dry run 12-03 16:27 hpc: P73's 261 characters
+// showed as 258, one per paragraph break). Post text is compared that way.
+const noteText=s=>normalizeText(s).replace(/\n{2,}/g,'\n');
 // Where pasted text first differs from what the field shows, for the result
 // detail (12-03: P73 failed PUBLISH_CONTENT_MISMATCH with no clue). Control,
 // joiner/space, variation-selector and non-BMP characters are written as hex
@@ -627,7 +631,7 @@ class XhsSocial {
   this.trace.push('title');
   await this.pause(1500,5000);
   nodes=await this.paste(content,n=>editorFields(n).content);
-  const want=normalizeText(content),got=normalizeText(editorText(editorFields(nodes).content,CONTENT_HINTS));
+  const want=noteText(content),got=noteText(editorText(editorFields(nodes).content,CONTENT_HINTS));
   if(!got.startsWith(want))fail('PUBLISH_CONTENT_MISMATCH','item',textDiff(want,got));
   for(const [i,tag] of tags.entries()){
    await this.pause(1200,3500);
@@ -783,4 +787,4 @@ async function runPhoneActivity({store,gateway,deviceId,transportFactory,searchI
  }
 }
 module.exports={XhsSocial,runPhoneActivity,validate,normalize,ROUTES,OWNER,
- parsers:{textDiff,topicRows,topicViews,onProfile,userRows,profileControls,followState,noteCards,inboxThreads,chatMessages,sendButton,pickerTiles,editorFields,parseXhsTime,isProfile,isNote,isInbox,isChat,isEditor,isPicker,isHome}};
+ parsers:{textDiff,noteText,topicRows,topicViews,onProfile,userRows,profileControls,followState,noteCards,inboxThreads,chatMessages,sendButton,pickerTiles,editorFields,parseXhsTime,isProfile,isNote,isInbox,isChat,isEditor,isPicker,isHome}};
