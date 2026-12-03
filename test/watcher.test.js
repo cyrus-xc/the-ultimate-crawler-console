@@ -182,3 +182,15 @@ test('an unreachable local model is reported once after 10 minutes, and once whe
  up=true;await w.modelHealth(f.now());await w.modelHealth(f.now());
  assert.equal(texts().filter(x=>/back online/.test(x)).length,1);
 });
+
+test('a phone adb cannot see for 30 minutes asks a person once; a short drop does not',async t=>{
+ const f=setup(t);
+ f.store.db.prepare("UPDATE devices SET health='disconnected' WHERE id='android:p'").run();
+ const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,until:f.now()+3600e3,now:f.now,fetchImpl:f.fetchImpl});
+ const sent=()=>f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content).text);
+ await w.cycle();f.at(f.now()+10*60e3);await w.cycle();
+ assert.deepEqual(sent().filter(m=>/PHONE_DISCONNECTED/.test(m)),[],'a 10-minute drop is not alerted');
+ f.at(f.now()+25*60e3);await w.cycle();f.at(f.now()+5*60e3);await w.cycle();
+ const alerts=sent().filter(m=>/PHONE_DISCONNECTED/.test(m));
+ assert.equal(alerts.length,1);assert.match(alerts[0],/<at user_id="all">.*File transfer/s);
+});

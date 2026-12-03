@@ -30,7 +30,8 @@ function explainAlert(code){
   FAILED_IN_ROW_3:`stopped: 3 failures in a row (${detail}); not fixed automatically.`,
   PHONE_NEEDS_REPAIR:`stopped (${detail||'unknown'}); this error is not on the automatic-fix list.`,
   PACING_STOPPED:`resting for the rest of the day after a platform signal (${detail}).`,
-  WARMUP_FAILED:`warm-up failed (${detail}).`}[kind])||code;
+  WARMUP_FAILED:`warm-up failed (${detail}).`,
+  PHONE_DISCONNECTED:'not connected for 30+ minutes: the PC cannot see it over USB. Check the cable and power, and that USB is set to "File transfer" with USB debugging on (not MIDI / charging only).'}[kind])||code;
 }
 const SELF_FIX=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBSERVED','UI_BLOCKED_BY_OVERLAY',
  'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','QUICK_FILTER_RESET_UNAVAILABLE',
@@ -206,6 +207,12 @@ class Watcher {
     if(plan.alert)codes.push(plan.alert);
     else if(plan.fix&&!await this.selfFix(d,plan.fix))codes.push('SELF_FIX_FAILED:'+plan.fix.code);
    }
+   // Not seen by adb at all (unplugged, off, or USB switched away from file
+   // transfer: the OPPO came back as a MIDI device 12-02 23:28 and sat silent
+   // for 10 hours). No code fix exists, so after 30 min a person is asked.
+   const gone=(this.state.disconnected??={});
+   if(d.health==='disconnected'){gone[d.id]??=now;if(now-gone[d.id]>=30*60e3)codes.push('PHONE_DISCONNECTED');}
+   else delete gone[d.id];
    const p=this.has('device_pacing')?this.db.prepare('SELECT stopped_day,reason FROM device_pacing WHERE device_id=?').get(d.id):null;
    if(p&&p.stopped_day===day)codes.push('PACING_STOPPED:'+(p.reason||'UNKNOWN'));
    const w=this.has('phone_warmup')?this.db.prepare("SELECT state,error FROM phone_warmup WHERE device_id=? AND day=?").get(d.id,day):null;
