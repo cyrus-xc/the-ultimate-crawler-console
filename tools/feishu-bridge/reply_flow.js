@@ -13,8 +13,10 @@ const fs=require('node:fs'),path=require('node:path');
 const {execFile}=require('node:child_process');
 
 const FOLLOW_UP='那怎么联系你比较方便呀？';
-// The local model reasons first (~150-250 tokens); 200 left the answer empty
-// in 1 of 3 live calls (12-02 smoke), so leave room.
+// A reasoning model can spend the whole budget thinking: 200 left the answer
+// empty in 1 of 3 live calls (12-02 smoke), and the qwen3.8 served on 12-04
+// thinks 400+ tokens even at 'low'. Reasoning follows sources.json ('none' by
+// default) and the budget leaves room anyway.
 const MAX_TOKENS=800;
 const CLASSES=['interested','question','declined','gave_contact','other'];
 const SEND_FOR=new Set(['interested','question']);
@@ -97,7 +99,7 @@ function localAsk({analysisRoot,fetchImpl=fetch,timeoutMs=120000,perHour=30,now=
   if(calls.length>=perHour)return null;calls.push(t);
   try{
    const res=await fetchImpl(source.base_url.replace(/\/$/,'')+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({model:source.model,temperature:0,max_tokens:MAX_TOKENS,reasoning_effort:'low',messages:[{role:'system',content:system},{role:'user',content:user}]}),
+    body:JSON.stringify({model:source.model,temperature:0,max_tokens:MAX_TOKENS,reasoning_effort:source.reasoning_effort||'none',messages:[{role:'system',content:system},{role:'user',content:user}]}),
     signal:AbortSignal.timeout(timeoutMs)});
    if(!res.ok)return null;
    const body=await res.json();

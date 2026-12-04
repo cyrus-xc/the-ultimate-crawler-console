@@ -125,7 +125,9 @@ class Watcher {
   this.state.llm.push(now);
   try{
    const res=await this.fetchImpl(source.base_url.replace(/\/$/,'')+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({model:source.model,temperature:0.2,max_tokens:maxTokens,reasoning_effort:'low',messages:[{role:'system',content:system},{role:'user',content:user}]}),
+    // Reasoning per sources.json ('none' by default): the qwen3.8 served on 12-04
+    // spent 400+ tokens thinking even at 'low', leaving these short budgets empty.
+    body:JSON.stringify({model:source.model,temperature:0.2,max_tokens:maxTokens,reasoning_effort:source.reasoning_effort||'none',messages:[{role:'system',content:system},{role:'user',content:user}]}),
     signal:AbortSignal.timeout(300000)});
    if(!res.ok)return null;const body=await res.json();
    return String(body.choices?.[0]?.message?.content||'').trim()||null;
@@ -259,7 +261,7 @@ class Watcher {
     `- 직전 30분: 작업 ${seq.items.length}건, 작업 간격(초) ${JSON.stringify(seq.gaps_s.slice(-10))}, 입력 ${JSON.stringify(seq.input_counts)}\n`+
     (incident.overlay?`- 오버레이: ${incident.overlay}\n`:'')+(screen?`- 화면: ${screen}\n`:'')+`\n${answer||'(로컬 모델 응답 없음: 증거만 기록)'}`);
    await this.feishu(`Crawler interruption: ${nameOf(incident.device)} ${incident.code} at ${stamp(incident.at).slice(11)}`+(screen?`\nScreen: ${screen}`:'')+
-    (answer?`\nDeepSeek analysis only (nothing was changed automatically):\n${answer}`:'\n(local model unavailable; evidence saved)'));
+    (answer?`\nLocal model analysis only (nothing was changed automatically):\n${answer}`:'\n(local model unavailable; evidence saved)'));
   }
  }
  newEvents(){

@@ -29,7 +29,9 @@ def llm_config(sources=SOURCES, source_id=SOURCE_ID):
     except (OSError, ValueError, KeyError):
         src = {'base_url': 'http://127.0.0.1:18199', 'model': 'local'}
     url = os.environ.get(src.get('url_env') or '', '') or src['base_url']
-    return {'base_url': url.rstrip('/'), 'model': src['model']}
+    # Reasoning per sources.json, 'none' by default: the qwen3.8 served on 12-04
+    # thinks ~1200 tokens unasked, so a 1200-token draft came back empty.
+    return {'base_url': url.rstrip('/'), 'model': src['model'], 'reasoning_effort': src.get('reasoning_effort') or 'none'}
 
 
 def chat(messages, cfg=None, timeout=180):
@@ -39,7 +41,7 @@ def chat(messages, cfg=None, timeout=180):
     cfg = cfg or llm_config()
     base = cfg['base_url'] if cfg['base_url'].endswith('/v1') else cfg['base_url'] + '/v1'
     body = json.dumps({'model': cfg['model'], 'messages': messages, 'temperature': 0.9,
-                       'max_tokens': 1200}).encode()
+                       'max_tokens': 1200, 'reasoning_effort': cfg.get('reasoning_effort') or 'none'}).encode()
     req = urllib.request.Request(base + '/chat/completions', body, {'Content-Type': 'application/json'})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:

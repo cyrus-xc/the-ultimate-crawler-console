@@ -262,6 +262,10 @@ class TextTest(unittest.TestCase):
             out = text.chat([{'role': 'user', 'content': 'x'}], {'base_url': srv.url, 'model': 'm'})
             self.assertEqual(text.parse_json(out), {'a': 1})
             self.assertEqual(json.loads(srv.seen[0][3])['model'], 'm')
+            # A thinking model (qwen3.8, 12-04) used the whole 1200 tokens reasoning: none by default.
+            self.assertEqual(json.loads(srv.seen[0][3])['reasoning_effort'], 'none')
+            text.chat([{'role': 'user', 'content': 'x'}], {'base_url': srv.url, 'model': 'm', 'reasoning_effort': 'low'})
+            self.assertEqual(json.loads(srv.seen[1][3])['reasoning_effort'], 'low')
         finally:
             srv.close()
             if old is not None:

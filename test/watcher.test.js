@@ -170,6 +170,14 @@ test('the shared local model is asked at most six times an hour',async t=>{
  assert.equal(f.calls.filter(c=>c.url.includes('chat/completions')).length,7);
 });
 
+test('the watcher asks without reasoning unless sources.json sets it (a thinking model empties short budgets)',async t=>{
+ const f=setup(t);const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,now:f.now,fetchImpl:f.fetchImpl});
+ await w.ask('s','u');
+ fs.writeFileSync(path.join(f.analysis,'core','llm','sources.json'),JSON.stringify({x:{provider:'local',model:'M',base_url:'http://127.0.0.1:18199',reasoning_effort:'low'}}));
+ await w.ask('s','u');
+ assert.deepEqual(f.calls.filter(c=>c.url.includes('chat/completions')).map(c=>c.body.reasoning_effort),['none','low']);
+});
+
 test('an unreachable local model is reported once after 10 minutes, and once when it is back',async t=>{
  const f=setup(t);let up=false;
  const fetchImpl=async(url,options={})=>{if(url.endsWith('/v1/models')){if(!up)throw new Error('ECONNREFUSED');return {ok:true,json:async()=>({})};}return f.fetchImpl(url,options);};

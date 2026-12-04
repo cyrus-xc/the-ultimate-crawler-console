@@ -74,6 +74,10 @@ test('localAsk only talks to a local provider; a metered source is never called'
  await ask('s','u');assert.equal(await ask('s','u'),null,'hourly cap');
  assert.deepEqual(calls,['http://127.0.0.1:18199/v1/chat/completions','http://127.0.0.1:18199/v1/chat/completions']);
  assert.ok(bodies[0].max_tokens>=600,'room for the model to reason before answering');
+ assert.equal(bodies[0].reasoning_effort,'none','no reasoning unless sources.json sets it');
+ write('local',{local:{provider:'local',base_url:'http://127.0.0.1:18199',model:'q',reasoning_effort:'low'}});
+ await flow.localAsk({analysisRoot:root,fetchImpl})('s','u');
+ assert.equal(bodies.at(-1).reasoning_effort,'low');
 });
 
 test('the fixed follow-up passes every DM gate (phone, bridge relay)',()=>{
