@@ -39,10 +39,10 @@ const NO_RESPONSE_MS=3*DAY;
 
 class WebActivity {
  constructor(store,adapters,{pacer=null,random=Math.random,onError=()=>{},browseMinutesPerDay=90,followsPerDay=5,
-  followGapMs=30*MIN,postsPerWeek=2,followNoticeMs=2*HOUR,plan=loadPlan(),phoneActivity=false}={}){
+  followGapMs=30*MIN,postsPerWeek=2,followNoticeMs=2*HOUR,plan=loadPlan(),phoneActivity=false,stallMs={browse:7*MIN,other:20*MIN}}={}){
   // Phones follow/DM/post only when phoneActivity is on (PHONE_ACTIVITY=1),
   // whatever adapter a phone happens to have.
-  Object.assign(this,{store,adapters,pacer,random,onError,browseMinutesPerDay,followsPerDay,followGapMs,postsPerWeek,followNoticeMs,plan,phoneActivity});
+  Object.assign(this,{store,adapters,pacer,random,onError,browseMinutesPerDay,followsPerDay,followGapMs,postsPerWeek,followNoticeMs,plan,phoneActivity,stallMs});
   this.running=new Map();this.closing=false;this.idleAt=new Map();this.freeSince=new Map();this.wantCache=new Map();
   store.db.exec(`CREATE TABLE IF NOT EXISTS activities (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, device_id TEXT NOT NULL, payload TEXT NOT NULL,
@@ -335,21 +335,34 @@ class WebActivity {
   // Keep the lease alive through a multi-minute browse; a lost lease stops it.
   const heartbeat=setInterval(()=>{try{this.store.heartbeat(lease);}catch{controller.abort();}},Math.max(10,Math.floor(this.store.leaseMs/3)));
   heartbeat.unref();
+  // A hung session must not hold the device: on 12-04 a 4-minute /browse never
+  // returned and kept web:xhs:default from all collection for 25+ minutes
+  // (the heartbeat kept its lease alive). Past the limit the call is abandoned,
+  // the web session restarted and the lease released.
+  let stallTimer;
+  const stalled=new Promise((_,reject)=>{stallTimer=setTimeout(()=>{
+   const e=Object.assign(Error('ACTIVITY_STALLED'),{code:'ACTIVITY_STALLED',scope:'device'});
+   controller.abort(e);
+   if(device.kind==='web')Promise.resolve().then(()=>adapter.close?.()).catch(err=>this.onError(err));
+   reject(e);
+  },job.kind==='browse'?this.stallMs.browse:this.stallMs.other);});
+  stalled.catch(()=>{});
+  const call=(route,body)=>Promise.race([adapter.activity(route,body,{signal:controller.signal,lease}),stalled]);
   const task=(async()=>{
    try{
     if(job.kind==='browse'){
      const seconds=Math.max(30,Math.min(240,Math.floor((Math.min(windowMs,job.leftMs)-20000)/1000)));
-     const data=await adapter.activity('/browse',{seconds,opens:1+Math.floor(this.random()*3)},{signal:controller.signal,lease});
+     const data=await call('/browse',{seconds,opens:1+Math.floor(this.random()*3)});
      this.store.db.prepare(`INSERT INTO web_browse(device_id,day,ms) VALUES (?,?,?) ON CONFLICT(device_id,day) DO UPDATE SET ms=ms+excluded.ms`)
       .run(device.id,localDay(started),this.now()-started);
      this.store.event(null,'activity.browsed',{device_id:device.id,...data,ms:this.now()-started});
     }else if(job.kind==='inbox'){
-     const {threads=[]}=await adapter.activity('/inbox',{},{signal:controller.signal,lease})||{};
+     const {threads=[]}=await call('/inbox',{})||{};
      const known=new Map(this.store.db.prepare('SELECT user_id,nickname FROM dm_threads WHERE device_id=?').all(device.id).map(t=>[t.nickname,t.user_id]));
      for(const t of threads){
       const uid=t.user_id||known.get(t.nickname);
       if(!uid||!t.unread)continue;
-      const {messages}=await adapter.activity('/thread',{user_id:uid,nickname:t.nickname},{signal:controller.signal,lease});
+      const {messages}=await call('/thread',{user_id:uid,nickname:t.nickname});
       this.saveThread(device.id,{user_id:uid,nickname:t.nickname,messages});
      }
      this.store.db.prepare('UPDATE dm_threads SET checked_at=? WHERE device_id=?').run(this.now(),device.id);
@@ -367,7 +380,7 @@ class WebActivity {
        // A dry run must reach the phone: dropped, it published for real (12-03, #74 caught before 21:00).
        ...(p.dry_run===true?{dry_run:true}:{})};
      if(p.dry_run===true&&!(a.kind==='post'&&device.kind==='android'))throw Object.assign(Error('ACTIVITY_DRY_RUN_UNSUPPORTED'),{code:'ACTIVITY_DRY_RUN_UNSUPPORTED',scope:'item'});
-     const data=await adapter.activity(a.kind==='post'?'/publish':'/'+a.kind,body,{signal:controller.signal,lease});
+     const data=await call(a.kind==='post'?'/publish':'/'+a.kind,body);
      if(a.kind==='dm'){
       const t=this.store.db.prepare('SELECT messages FROM dm_threads WHERE device_id=? AND user_id=?').get(device.id,p.user_id);
       const messages=[...JSON.parse(t?.messages||'[]'),{dir:'out',text:p.message,at:this.now()}];
@@ -392,7 +405,7 @@ class WebActivity {
      }
     }
    }finally{
-    clearInterval(heartbeat);
+    clearInterval(heartbeat);clearTimeout(stallTimer);
     try{this.store.releaseExternal(lease);}catch(e){this.onError(e);}
     this.running.delete(device.id);
    }

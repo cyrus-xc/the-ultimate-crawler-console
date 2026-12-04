@@ -215,3 +215,24 @@ test('a dry-run post reaches the phone as a dry run, goes without the days betwe
  now+=8*24*HOUR;
  assert.equal(activity.due(phone,now,{phone:true})?.activity?.id,Number(real));
 });
+
+test('a browse that never returns is abandoned: the session restarts and the device is free again',async t=>{
+ let now=Date.parse('2026-11-20T06:00:00Z');
+ const store=new Store(':memory:',{now:()=>now});
+ store.register({id:web,kind:'web',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
+ store.modes=new DeviceModes(store);
+ const pacer=new Pacer(store,loadProfile('human_v1'),{now:()=>now,random:()=>.5});
+ let closed=0;
+ const adapter={activity:()=>new Promise(()=>{}),close:async()=>{closed++;}};
+ const activity=new WebActivity(store,new Map([[web,adapter]]),{pacer,random:()=>.5,plan:{devices:{}},stallMs:{browse:30,other:30}});
+ t.after(async()=>{await activity.close();store.close();});
+ store.db.prepare('INSERT OR REPLACE INTO device_pacing(device_id,day,count,burst_left,next_at,break_until) VALUES (?,?,?,?,?,?)').run(web,0,0,20,0,now+5*MIN);
+ activity.tick();
+ assert.equal(store.devices()[0].owner,'local:web-activity','browsing holds the device');
+ await settle(activity);
+ assert.equal(store.devices()[0].owner,null,'lease released after the stall limit');
+ assert.equal(closed,1,'the hung web session is restarted');
+ const ev=store.db.prepare("SELECT payload FROM events WHERE type='activity.failed'").get();
+ assert.equal(JSON.parse(ev.payload).code,'ACTIVITY_STALLED');
+ assert.equal(store.db.prepare('SELECT brake_until FROM device_pacing WHERE device_id=?').get(web).brake_until,0,'a stall is not a platform signal');
+});
