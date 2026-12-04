@@ -239,6 +239,26 @@ test('a web post can rehearse; a session that does not answer "dry run, not publ
  assert.equal(activity.get(second).result.code,'PUBLISH_DRY_RUN_IGNORED');
 });
 
+test('a phone follow carries the follower count; the DM after it carries the 小红书号 the follow saw',async t=>{
+ let now=Date.parse('2026-11-20T13:01:00Z');
+ const store=new Store(':memory:',{now:()=>now,leaseMs:30000});
+ const phone='android:fake';
+ store.register({id:phone,kind:'android',serial:'fake',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
+ store.modes=new DeviceModes(store);
+ const pacer=new Pacer(store,loadProfile('human_v1'),{now:()=>now,random:()=>.5});
+ const calls=[];
+ const adapter={activity:async(route,body)=>{calls.push([route,body]);return route==='/follow'?{state:'followed',notes_read:0,red_id:'5567975693'}:{state:'sent'};}};
+ const activity=new WebActivity(store,new Map([[phone,adapter]]),{pacer,random:()=>.5,plan:{devices:{}},phoneActivity:true});
+ t.after(async()=>{await activity.close();store.close();});
+ const uid='b'.repeat(24);
+ const f=store.db.prepare("INSERT INTO activities(kind,device_id,payload,state,created) VALUES('follow',?,?,'approved',?)").run(phone,JSON.stringify({user_id:uid,nickname:'n',followers:409769}),now).lastInsertRowid;
+ activity.run(store.devices()[0],{kind:'follow',activity:activity.get(f)},15*MIN);await settle(activity);
+ assert.deepEqual(calls[0],['/follow',{user_id:uid,nickname:'n',read_notes:3,followers:409769}]);
+ const d=store.db.prepare("INSERT INTO activities(kind,device_id,payload,state,created) VALUES('dm',?,?,'approved',?)").run(phone,JSON.stringify({user_id:uid,nickname:'n',message:'你好'}),now).lastInsertRowid;
+ activity.run(store.devices()[0],{kind:'dm',activity:activity.get(d)},15*MIN);await settle(activity);
+ assert.deepEqual(calls[1],['/dm',{user_id:uid,nickname:'n',message:'你好',red_id:'5567975693'}]);
+});
+
 test('a browse that never returns is abandoned: the session restarts and the device is free again',async t=>{
  let now=Date.parse('2026-11-20T06:00:00Z');
  const store=new Store(':memory:',{now:()=>now});

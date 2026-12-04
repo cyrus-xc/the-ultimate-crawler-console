@@ -371,8 +371,15 @@ class WebActivity {
      const a=job.activity,p=a.payload;
      // The web session decodes strictly (user_id, xsec_token only): anything
      // more is refused before XHS is reached (INVALID_USER_ID, 12-01 12:29).
-     const body=a.kind==='follow'?{user_id:p.user_id,...(device.kind==='android'?{nickname:p.nickname,read_notes:3}:{}),...(p.xsec_token?{xsec_token:p.xsec_token}:{})}:
-      a.kind==='dm'?{user_id:p.user_id,nickname:p.nickname,message:p.message}:
+     // A phone finds the creator by nickname search; namesakes are told apart by
+     // the 小红书号 its own follow saw, or else by the follower count we know.
+     const followRed=()=>{
+      const f=this.store.db.prepare(`SELECT json_extract(result,'$.red_id') red FROM activities WHERE kind='follow' AND device_id=? AND state='done'
+       AND json_extract(payload,'$.user_id')=? AND json_extract(result,'$.red_id') IS NOT NULL ORDER BY id DESC LIMIT 1`).get(device.id,p.user_id);
+      return typeof f?.red==='string'?{red_id:f.red}:{};
+     };
+     const body=a.kind==='follow'?{user_id:p.user_id,...(device.kind==='android'?{nickname:p.nickname,read_notes:3,...(Number.isFinite(p.followers)?{followers:p.followers}:{})}:{}),...(p.xsec_token?{xsec_token:p.xsec_token}:{})}:
+      a.kind==='dm'?{user_id:p.user_id,nickname:p.nickname,message:p.message,...(device.kind==='android'?followRed():{})}:
       a.kind==='topics'?{seeds:p.seeds,image:p.image}:
       {title:p.title,content:p.content,tags:p.tags||[],images:p.images,visibility:p.visibility||'',
        // Only an approved post reaches here; the phone refuses to publish without this.

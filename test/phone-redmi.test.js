@@ -48,7 +48,7 @@ function englishPhone({profile=redmi('profile')}={}){
 test('follow on the English Redmi taps only the row with its rednote ID, then Follow once',async()=>{
  const {s,social}=englishPhone();
  const r=await social.run('/follow',{nickname:NICK,user_id:'5be78c86d7af4c00018b6b3d',read_notes:0});
- assert.deepEqual(r,{state:'followed',notes_read:0});
+ assert.deepEqual(r,{state:'followed',notes_read:0,red_id:'L11241218'});
  const taps=s.log.filter(e=>e[0]==='tap');
  assert.deepEqual(taps.map(e=>e[1]),['search_all','search_users','profile']);
  assert.equal(s.log.some(e=>e[1]==='input keyevent 4'),false,'search link: no way back home needed');
@@ -131,7 +131,7 @@ test('a follow confirmed late is still a follow',async()=>{
  const {s,social}=englishPhone();
  let looks=0;const ui=social.nav.ui.bind(social.nav);
  social.nav.ui=async()=>{const n=await ui();if(s.at==='followed'&&++looks<5)return redmi('note_video');return n;};
- assert.deepEqual(await social.run('/follow',{nickname:NICK,user_id:'5be78c86d7af4c00018b6b3d',read_notes:0}),{state:'followed',notes_read:0});
+ assert.deepEqual(await social.run('/follow',{nickname:NICK,user_id:'5be78c86d7af4c00018b6b3d',read_notes:0}),{state:'followed',notes_read:0,red_id:'L11241218'});
 });
 test("the real followed screens read as followed: profile row and Users tab",()=>{
  const p=redmi("profile_followed");

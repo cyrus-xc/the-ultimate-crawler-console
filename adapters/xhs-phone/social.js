@@ -249,9 +249,11 @@ function validate(route,body){
   if(!Array.isArray(body.seeds)||!body.seeds.length||body.seeds.length>12||body.seeds.some(t=>typeof t!=='string'||!/^[^#\s]{1,20}$/.test(t)))fail('INVALID_TOPIC_SEEDS');
   if(typeof body.image!=='string'||!body.image)fail('INVALID_ACTIVITY');
  }
- if(route==='/follow'){nick();if(body.read_notes!==undefined&&(!Number.isInteger(body.read_notes)||body.read_notes<0||body.read_notes>6))fail('INVALID_READ_NOTES');}
+ if(route==='/follow'){nick();if(body.read_notes!==undefined&&(!Number.isInteger(body.read_notes)||body.read_notes<0||body.read_notes>6))fail('INVALID_READ_NOTES');
+  if(body.followers!==undefined&&body.followers!==null&&!(Number.isFinite(body.followers)&&body.followers>=0))fail('INVALID_ACTIVITY');}
  if(route==='/dm'){
   nick();
+  if(body.red_id!==undefined&&!(typeof body.red_id==='string'&&/^[^\s]{1,40}$/.test(body.red_id)))fail('INVALID_ACTIVITY');
   if(typeof body.message!=='string'||!body.message.trim()||body.message.length>500)fail('INVALID_MESSAGE');
   // Our accounts never ask for or give contact details or links.
   if(CONTACT.test(body.message))fail('DM_CONTACT_FORBIDDEN');
@@ -372,7 +374,9 @@ class XhsSocial {
  // The user is told apart from namesakes by the 用户 tab: exactly one row
  // with this nickname, or, when this user_id's 小红书号 is known, the one row
  // showing it, which the profile must show again before anything is tapped there.
- async openProfile(nickname,{redId=null}={}){
+ // Without a 小红书号, namesakes are told apart by the follower count we know:
+ // the one row within 15% of it (12-04: 憨堡爱好者, 40.9万 fans, had namesakes).
+ async openProfile(nickname,{redId=null,followers=null}={}){
   // A phone that searches through XHS's own search link gets there from any
   // screen; only the typed search starts from home.
   if(this.searchInput==='clipboard')await this.returnHome();
@@ -384,7 +388,11 @@ class XhsSocial {
   if(users.selected!=='true')await this.tap(enclosing(nodes,users)||users,800,1800);
   nodes=await this.waitFor(n=>searchTabs(n).users?.selected==='true'&&(searchUserRows(n,nickname).length>0||n.some(x=>/无更多用户|没有找到|暂无|No more users|No results/i.test(label(x)))),'USER_RESULTS_UNOBSERVED',{tries:5});
   const named=searchUserRows(nodes,nickname);
-  const rows=redId?named.filter(r=>r.redId===redId):named;
+  let rows=redId?named.filter(r=>r.redId===redId):named;
+  if(!redId&&rows.length>1&&followers>0){
+   const close=rows.filter(r=>r.fans!=null&&Math.abs(r.fans-followers)<=followers*.15);
+   if(close.length===1)rows=close;
+  }
   if(!rows.length)fail(redId&&named.length?'USER_IDENTITY_UNMATCHED':'USER_NOT_FOUND','item',nickname);
   if(rows.length>1)fail('USER_AMBIGUOUS','item',nickname);
   this.trace.push('user_result');
@@ -445,9 +453,9 @@ class XhsSocial {
  }
 
  // ---- routes -----------------------------------------------------------------
- async follow({nickname,user_id,read_notes=3}){
+ async follow({nickname,user_id,read_notes=3,followers=null}){
   const identity=user_id?this.identify(user_id):null;
-  let nodes=await this.openProfile(nickname,{redId:identity?.redId||null});
+  let nodes=await this.openProfile(nickname,{redId:identity?.redId||null,followers});
   let state=followState(nodes);
   if(state?.state==='followed')return {state:'already',notes_read:0};
   await this.pause(1500,5000);
@@ -469,13 +477,15 @@ class XhsSocial {
   // Look a while longer, never tap again, and keep what was on screen.
   for(let attempt=0;attempt<6;attempt++){
    nodes=await this.ui();this.actionRisk(nodes);
-   if(isProfile(nodes)&&followState(nodes)?.state==='followed'){await this.pause(1500,4500);return {state:'followed',notes_read:read};}
+   // The 小红书号 seen here is kept with the follow: the DM to this creator
+   // finds the same account among namesakes by it.
+   if(isProfile(nodes)&&followState(nodes)?.state==='followed'){await this.pause(1500,4500);const red=profileRedId(nodes);return {state:'followed',notes_read:read,...(red?{red_id:red}:{})};}
    await this.pause(...(attempt<3?[600,1400]:[2500,4500]));
   }
   fail('FOLLOW_UNCONFIRMED','item',nodes.map(label).filter(Boolean).slice(0,20).join('|'));
  }
- async openChat(nickname){
-  let nodes=await this.openProfile(nickname);
+ async openChat(nickname,{redId=null}={}){
+  let nodes=await this.openProfile(nickname,{redId});
   await this.pause(2000,7000);
   if(this.random()<.5){await this.scroll(nodes,1);await this.pause(1500,5000);nodes=await this.profileTop(nickname);}
   const {message}=profileControls(nodes);
@@ -485,9 +495,12 @@ class XhsSocial {
   this.trace.push('chat');
   return nodes;
  }
- async dm({nickname,message,dry_run=false}){
+ async dm({nickname,message,dry_run=false,user_id,red_id}){
   if(!this.textInput)fail('PHONE_TEXT_INPUT_UNSUPPORTED');
-  let nodes=await this.openChat(nickname);
+  // The same namesake check as a follow (12-04: DM #38 failed USER_AMBIGUOUS
+  // although this user_id's 小红书号 was known): the follow's own reading first.
+  const redId=red_id||(user_id?this.identify(user_id)?.redId:null)||null;
+  let nodes=await this.openChat(nickname,{redId});
   const wanted=normalizeText(message);
   // A retry after an uncertain send must not send twice.
   if(chatMessages(nodes,this.now()).some(m=>m.dir==='out'&&normalizeText(m.text)===wanted))return {state:'already'};

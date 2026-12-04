@@ -24,15 +24,22 @@ const RED_ID=/^(?:小红书号|rednote ID|RED ID)[：:]\s*(\S+)$/i;
 const USERS_TAB=/^(?:用户|Users)$/i,SEARCH_TABS=/^(?:全部|用户|商品|图片|视频|All|Users|Products|Images|Videos|Locations)$/i;
 // Rows of the search 用户 tab: an exact nickname with the 小红书号 printed
 // under it in the same row. The query box (top of the screen) never counts.
+// "粉丝 1.1万" / "粉丝 368" under the name of a 用户-tab row.
+const FANS=/^粉丝[\s·・]*([\d.]+)\s*([万wW千kK])?$/;
+const fansCount=s=>{const m=String(s).match(FANS);if(!m)return null;const v=parseFloat(m[1]);return Math.round(v*({万:1e4,w:1e4,W:1e4,千:1e3,k:1e3,K:1e3}[m[2]]||1));};
 function searchUserRows(nodes,nickname){
  const ids=nodes.filter(n=>n.center&&RED_ID.test(label(n)));
+ const fans=nodes.filter(n=>n.center&&FANS.test(label(n)));
  // Results start under the tab row; the query box above repeats the nickname.
  const tabs=nodes.filter(n=>n.center&&SEARCH_TABS.test(label(n)));
  const below=tabs.length?Math.max(...tabs.map(n=>top(n)+n.height)):480;
- return nodes.filter(n=>n.center&&label(n)===nickname&&!/EditText$/.test(n.class||'')&&top(n)>=below).map(name=>{
-  const id=ids.find(i=>top(i)>top(name)&&top(i)-top(name)<=320&&Math.abs(left(i)-left(name))<=60);
-  return {node:name,redId:id?label(id).match(RED_ID)[1]:null};
+ const under=(list,name)=>list.find(i=>top(i)>top(name)&&top(i)-top(name)<=320&&Math.abs(left(i)-left(name))<=60);
+ const rows=nodes.filter(n=>n.center&&label(n)===nickname&&!/EditText$/.test(n.class||'')&&top(n)>=below).map(name=>{
+  const id=under(ids,name),f=under(fans,name);
+  return {node:name,redId:id?label(id).match(RED_ID)[1]:null,fans:f?fansCount(label(f)):null};
  });
+ // A 小红书号 is one account: two name nodes over the same number are one row.
+ return rows.filter((r,i)=>!r.redId||rows.findIndex(o=>o.redId===r.redId)===i);
 }
 // Image-note cards of a profile grid (videos are left alone: a playing video
 // keeps the UI from settling). Only cards whose upper cover, where the tap
@@ -427,4 +434,4 @@ class XhsNavigation {
     return {nodes};
   }
 }
-module.exports={XhsNavigation,SORT_LABELS,label,choose,discoveryTitle,searchUserRows,gridNotes,isNoteUi,RED_ID};
+module.exports={XhsNavigation,SORT_LABELS,label,choose,discoveryTitle,searchUserRows,gridNotes,isNoteUi,RED_ID,fansCount};

@@ -160,7 +160,7 @@ test('follow searches, reads notes 15-60 s each, then follows from the profile',
  const phone=profileWorld();
  const {s,slept}=social(phone);
  const result=await s.run('/follow',{nickname:NICK,read_notes:3});
- assert.deepEqual(result,{state:'followed',notes_read:3});
+ assert.deepEqual(result,{state:'followed',notes_read:3,red_id:'5567975693'});
  assert.equal(phone.state.followTaps,1);
  assert.equal(new Set(phone.state.opened).size,3,'three different notes');
  assert.equal(phone.count('clipboard',NICK),1,'nickname typed through the clipboard');
@@ -215,9 +215,39 @@ test('a missing or ambiguous user is an item failure before any follow',async()=
  const phone=profileWorld();
  const {s}=social(phone);
  await assert.rejects(s.run('/follow',{nickname:'不存在的人'}),{code:'USER_NOT_FOUND',scope:'item'});
- const twin=profileWorld({screens:{search_users:()=>{const nodes=clone(load('search_users'));const row=nodes.filter(n=>box(n)[1]>=497&&box(n)[3]<=844);return [...nodes,...row.map(n=>move(n,400))];}}});
+ const twin=twinWorld();
  await assert.rejects(social(twin).s.run('/follow',{nickname:NICK}),{code:'USER_AMBIGUOUS',scope:'item'});
  assert.equal(twin.state.followTaps,undefined);
+});
+
+// A namesake one row lower: its own 小红书号 and follower count.
+function twinWorld({sameAccount=false}={}){
+ return profileWorld({screens:{search_users:()=>{const nodes=clone(load('search_users'));const row=nodes.filter(n=>box(n)[1]>=497&&box(n)[3]<=844);
+  return [...nodes,...row.map(n=>{const m=move(n,400);if(sameAccount)return m;
+   return /^小红书号/.test(m.text||'')?{...m,text:'小红书号：9999999999'}:/^粉丝/.test(m.text||'')?{...m,text:'粉丝 2万'}:m;})];}}});
+}
+
+test('namesakes: the known 小红书号 picks the account, for a follow and a DM (DM #38, 12-04)',async()=>{
+ const id={redId:'5567975693'};
+ const DM_TEXT='你好呀～很喜欢你的探店笔记，我们最近在做一些餐厅的免费品鉴，想问问你有没有兴趣来试试？';
+ const f=twinWorld();
+ assert.equal((await social(f,{identify:()=>id}).s.run('/follow',{nickname:NICK,user_id:'a'.repeat(24),read_notes:0})).state,'followed');
+ const d=twinWorld();
+ assert.deepEqual(await social(d,{identify:()=>id}).s.run('/dm',{nickname:NICK,user_id:'a'.repeat(24),message:DM_TEXT}),{state:'sent'});
+ // The follow's own reading of the 小红书号 serves the DM when nothing else knows it.
+ const r=twinWorld();
+ assert.deepEqual(await social(r).s.run('/dm',{nickname:NICK,user_id:'a'.repeat(24),red_id:'5567975693',message:DM_TEXT}),{state:'sent'});
+ await assert.rejects(social(twinWorld()).s.run('/dm',{nickname:NICK,message:DM_TEXT}),{code:'USER_AMBIGUOUS'});
+});
+
+test('namesakes without a 小红书号 are told apart by the follower count we know, else refused',async()=>{
+ assert.equal((await social(twinWorld()).s.run('/follow',{nickname:NICK,followers:11500,read_notes:0})).state,'followed');
+ await assert.rejects(social(twinWorld()).s.run('/follow',{nickname:NICK,followers:500000,read_notes:0}),{code:'USER_AMBIGUOUS'});
+ assert.throws(()=>validate('/follow',{nickname:NICK,followers:'many'}),{code:'INVALID_ACTIVITY'});
+});
+
+test('two name nodes over one 小红书号 are one account, not namesakes',async()=>{
+ assert.equal((await social(twinWorld({sameAccount:true})).s.run('/follow',{nickname:NICK,read_notes:0})).state,'followed');
 });
 
 test('a restriction toast after the follow tap brakes the account (platform scope)',async()=>{
