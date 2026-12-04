@@ -14,9 +14,12 @@ const SCHEMA_VERSION=5;
 // relaunches the App). Login, verification and version faults are never here.
 const REPAIRABLE_UI_CODES=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBSERVED','UI_BLOCKED_BY_OVERLAY',
   'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','QUICK_FILTER_RESET_UNAVAILABLE',
+  'FILTER_RESET_UNAVAILABLE','SORT_CONTROL_UNAVAILABLE','SORT_OPTION_UNAVAILABLE',
   'APP_WARNING_CANCEL_UNAVAILABLE','APP_WARNING_DISMISS_FAILED',
   // A command the gateway refused is the adapter's bug, not the phone's state.
   'ADB_COMMAND_UNSUPPORTED']);
+// A search results page whose filter or sort controls are missing.
+const SEARCH_FILTER_MISSES=new Set(['QUICK_FILTER_RESET_UNAVAILABLE','FILTER_RESET_UNAVAILABLE','SORT_CONTROL_UNAVAILABLE','SORT_OPTION_UNAVAILABLE']);
 function repairableUiMiss(error,platform,kind){
   return REPAIRABLE_UI_CODES.has(error?.code) && error.scope==='device' && platform==='xiaohongshu' && kind==='android';
 }
@@ -306,14 +309,13 @@ class Store {
       this.active(claim);
       if(error.scope==='device'){
         const device=this.db.prepare('SELECT kind,quarantined FROM devices WHERE id=?').get(claim.device_id);
-        // A search page that lacks its filter bar for one keyword fails every
-        // sort order of that keyword: after the first miss it is that item's
-        // problem, not the phone's (上海精酿 took both phones down overnight).
+        // A search page whose filter or sort controls are missing fails that
+        // keyword, not the phone (上海精酿 took both phones down overnight; a
+        // missing 重置 kept the only search phone out for 3 hours 12-04).
+        // Only two different keywords missing in a row point at the phone.
         const target=this.db.prepare('SELECT target FROM units WHERE id=?').get(claim.unit_id)?.target;
         const keyword=parse(target)?.keyword;
-        const repeat=error.code==='QUICK_FILTER_RESET_UNAVAILABLE'&&keyword&&this.db.prepare(`SELECT 1 FROM attempts a JOIN units u ON u.id=a.unit_id
-          WHERE a.state='failed' AND json_extract(a.error,'$.code')=? AND json_extract(u.target,'$.keyword')=? AND a.id<>?`).get(error.code,keyword,claim.attempt_id);
-        if(repeat)error={...error,scope:'item'};
+        if(SEARCH_FILTER_MISSES.has(error.code)&&keyword&&!this.searchFilterPhoneFault(claim,keyword))error={...error,scope:'item'};
         else if(!device.quarantined&&profilePageMiss(error,claim.payload.platform,claim.payload.operation,device.kind)){
           this.db.prepare('INSERT OR IGNORE INTO unit_device_exclusions VALUES (?,?)').run(claim.unit_id,claim.device_id);
           error={...error,scope:'operation'};
@@ -326,6 +328,14 @@ class Store {
       this.db.prepare('UPDATE units SET state=?,error=? WHERE id=?').run(error.scope==='item'?'failed':'queued',canonical(error),claim.unit_id);
       this.finish(claim,'failed',error);this.event(claim.request_id,'unit.failed',{unit_id:claim.unit_id,device_id:claim.device_id,code:error.code,...(error.diagnostics?{diagnostics:error.diagnostics}:{})});this.settle(claim.request_id);
     });
+  }
+  // The phone's previous finished search also lost its filter controls, on
+  // another keyword: two misses in a row are the phone's, not the keywords'.
+  searchFilterPhoneFault(claim,keyword){
+    const prev=this.db.prepare(`SELECT a.state,json_extract(a.error,'$.code') code,json_extract(u.target,'$.keyword') keyword
+      FROM attempts a JOIN units u ON u.id=a.unit_id WHERE a.device_id=? AND a.id<>? AND a.finished IS NOT NULL
+      AND json_extract(u.target,'$.keyword') IS NOT NULL ORDER BY a.rowid DESC LIMIT 1`).get(claim.device_id,claim.attempt_id);
+    return !!prev&&prev.state==='failed'&&SEARCH_FILTER_MISSES.has(prev.code)&&prev.keyword!==keyword;
   }
   transition(id,action) {
     return this.tx(()=>{
@@ -458,4 +468,4 @@ class Store {
   results(id,after=0,limit=100){this.request(id);return this.db.prepare('SELECT seq,item_key,payload,attempt_id,unit_id FROM results WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit).map(r=>({...r,payload:parse(r.payload)}));}
   events(id,after=0,limit=100){return this.db.prepare('SELECT seq,type,payload,created FROM events WHERE request_id IS ? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit).map(e=>({...e,payload:parse(e.payload)}));}
 }
-module.exports={Store,TERMINAL};
+module.exports={Store,TERMINAL,REPAIRABLE_UI_CODES};

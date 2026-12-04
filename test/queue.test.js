@@ -152,19 +152,21 @@ test('v3 pending decisions survive schema upgrade with page semantics',t=>{
  assert.equal(restored.decision(d.id).phase,'page');assert.equal(restored.decision(d.id).capture_share,null);
  assert.equal(restored.request(r.id).units[0].state,'waiting_decision');assert.equal(restored.decision(d.id).checkpoint_hash,d.checkpoint_hash);
 });
-test('a keyword whose search page has no filter bar fails as an item after its first miss, not the phone',t=>{
+test('a search page missing its filter controls fails that keyword; two keywords in a row take the phone out',t=>{
   const s=setup(t);
   s.register({id:'phone1',serial:'s1',kind:'android',capabilities:[{platform:'xiaohongshu',operation:'search.posts',sorts:['general','time_descending']}]});
-  const one=s.submit(input({idempotency_key:'a',operation:'search.posts',targets:[{keyword:'上海精酿'}],params:{sort:'general'}}));
-  const two=s.submit(input({idempotency_key:'b',operation:'search.posts',targets:[{keyword:'上海精酿'}],params:{sort:'time_descending'}}));
-  s.fail(s.claim(),{code:'QUICK_FILTER_RESET_UNAVAILABLE',scope:'device'});
-  assert.equal(s.devices()[0].health,'unavailable','the first miss may be the phone: repair it');
-  s.db.prepare("UPDATE devices SET health='ready'").run();
-  const c=s.claim();assert.ok(c);
-  s.fail(c,{code:'QUICK_FILTER_RESET_UNAVAILABLE',scope:'device'});
-  assert.equal(s.devices()[0].health,'ready','the same keyword again: the phone stays in service');
-  assert.equal(s.db.prepare('SELECT state FROM units WHERE id=?').get(c.unit_id).state,'failed');
-  assert.ok([one.id,two.id].includes(c.request_id));
+  const search=(key,keyword,sort='general')=>s.submit(input({idempotency_key:key,operation:'search.posts',targets:[{keyword}],params:{sort}}));
+  const health=()=>s.devices()[0].health,unit=c=>s.db.prepare('SELECT state FROM units WHERE id=?').get(c.unit_id).state;
+  search('a','上海精酿');search('b','上海精酿','time_descending');search('c','上海美食');search('d','上海咖啡');search('e','上海面包');
+  let c=s.claim();s.fail(c,{code:'QUICK_FILTER_RESET_UNAVAILABLE',scope:'device'});
+  assert.equal(health(),'ready','one miss is the keyword: the phone stays in service');assert.equal(unit(c),'failed');
+  c=s.claim();s.fail(c,{code:'FILTER_RESET_UNAVAILABLE',scope:'device'});
+  assert.equal(health(),'ready','the same keyword again is still the keyword');assert.equal(unit(c),'failed');
+  c=s.claim();s.commit(c,{done:true});
+  c=s.claim();s.fail(c,{code:'FILTER_RESET_UNAVAILABLE',scope:'device'});
+  assert.equal(health(),'ready','a search that worked in between breaks the run');assert.equal(unit(c),'failed');
+  c=s.claim();s.fail(c,{code:'SORT_OPTION_UNAVAILABLE',scope:'device'});
+  assert.equal(health(),'unavailable','two different keywords missing in a row: the phone');assert.equal(unit(c),'queued');
 });
 
 test('cancelling a paused request cancels its waiting units too',t=>{

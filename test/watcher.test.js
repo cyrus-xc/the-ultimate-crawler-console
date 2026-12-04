@@ -194,3 +194,8 @@ test('a phone adb cannot see for 30 minutes asks a person once; a short drop doe
  const alerts=sent().filter(m=>/PHONE_DISCONNECTED/.test(m));
  assert.equal(alerts.length,1);assert.match(alerts[0],/<at user_id="all">.*File transfer/s);
 });
+
+test('the watcher self-fixes exactly the phone failures the service can repair',()=>{
+ const {SELF_FIX}=require('../tools/watcher/watcher.js'),{REPAIRABLE_UI_CODES}=require('../service/store.js');
+ assert.deepEqual([...SELF_FIX].sort(),[...REPAIRABLE_UI_CODES].sort());
+});

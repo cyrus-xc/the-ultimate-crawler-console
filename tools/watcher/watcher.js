@@ -1,6 +1,6 @@
 'use strict';
-// Crawler watcher: one of the agent-work watchers that share the local DeepSeek
-// model. Code rules run every cycle; the model is asked only to explain a
+// Crawler watcher: one of the agent-work watchers that share the local model
+// (whatever hpc serves, through the proxy). Code rules run every cycle; the model is asked only to explain a
 // detection and to write summaries (never a paid API, at most LLM_PER_HOUR).
 // It never changes settings, pacing or requests. Its one write is a whitelisted
 // self-fix: after a transient phone failure (UI observation miss, App crash,
@@ -35,6 +35,7 @@ function explainAlert(code){
 }
 const SELF_FIX=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBSERVED','UI_BLOCKED_BY_OVERLAY',
  'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','QUICK_FILTER_RESET_UNAVAILABLE',
+ 'FILTER_RESET_UNAVAILABLE','SORT_CONTROL_UNAVAILABLE','SORT_OPTION_UNAVAILABLE',
  'APP_WARNING_CANCEL_UNAVAILABLE','APP_WARNING_DISMISS_FAILED','ADB_COMMAND_UNSUPPORTED']);
 const DETECTION=new Set(['VERIFICATION_REQUIRED','CRAWLER_VERIFICATION_REQUIRED','LOGIN_OR_VERIFICATION_REQUIRED','LOGIN_REQUIRED',
  'XHS_ACCESS_RESTRICTED','CRAWLER_ACCESS_RESTRICTED','ACCESS_RESTRICTED','UI_BLOCKED_BY_OVERLAY','PHONE_CAPTCHA']);
