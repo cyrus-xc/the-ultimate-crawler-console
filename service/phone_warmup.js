@@ -10,7 +10,10 @@ const accountFaults=new Set(['ACCOUNT_REQUIRED','LOGIN_REQUIRED','VERIFICATION_R
 // by an operator resume, never by starting warm-up.
 const heldFaults=new Set(['XHS_ACCOUNT_RESTRICTED']);
 const readyStates=new Set(['queued','running','paused']);
-const transientUi=new Set(['WARMUP_HOME_UNCONFIRMED','WARMUP_FEED_CARDS_UNAVAILABLE','WARMUP_VIEWPORT_UNAVAILABLE','APP_NOT_READY']),UI_RETRIES=3;
+// A post page it could not place (12-03 Redmi, 12-04 OPPO each lost the day's
+// browsing to one) and a screen unreadable while a video plays are screen misses too.
+const transientUi=new Set(['WARMUP_HOME_UNCONFIRMED','WARMUP_FEED_CARDS_UNAVAILABLE','WARMUP_VIEWPORT_UNAVAILABLE','APP_NOT_READY',
+ 'WARMUP_POST_UNCONFIRMED','UI_DUMP_UNAVAILABLE']),UI_RETRIES=3;
 const warmupFault=code=>problem(code,409);
 
 class PhoneWarmup {

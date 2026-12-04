@@ -94,7 +94,7 @@ function browser(views,randomValues){
  const actions=[],stopped=Error('end of fixture');
  const adb={
   ui:async()=>{if(!views.length)throw stopped;return views.shift();},
-  wait:async()=>{},tap:async node=>actions.push(['tap',node.text]),
+  wait:async()=>{},tap:async node=>actions.push(['tap',node.text]),logIncident:event=>actions.push(['incident',event]),
   shell:async(...args)=>actions.push(args),
  };
  const browse=()=>browseFeed(adb,{guard:()=>{},random:()=>randomValues.shift()??.5,dwell:async ms=>actions.push(['dwell',ms])});
@@ -134,6 +134,29 @@ test('an unfamiliar video page returns to the feed and opens another post',async
  assert.ok(f.actions.some(a=>a[0]==='input'&&a[1]==='keyevent'&&a[2]==='4'));
  assert.ok(f.actions.some(a=>a[0]==='tap'&&a[1].startsWith('图文')));
  assert.deepEqual(f.actions.filter(a=>a[0]==='dwell'),[['dwell',9000],['dwell',4000]]);
+});
+
+test('an XHS 9.56 video page with hidden resource names is browsed as a video',async()=>{
+ const obfuscated={'resource-id':XHS+':id/0_resource_name_obfuscated'};
+ const video=[n('',{...obfuscated,class:'com.xingin.redview.widgets.VideoSeekBar'}),n('',{...obfuscated,'content-desc':'已播放到0分9秒，共3分56秒'})];
+ const f=browser([home('图文'),home('图文'),video,video],[0,.5,.01]);
+ await assert.rejects(f.browse(),error=>error===f.stopped);
+ assert.ok(f.actions.some(a=>a[0]==='dwell'&&a[1]===9000),'watched as a video');
+ assert.ok(f.actions.some(a=>a[1]==='swipe'&&a[3]>a[5]),'advanced upward');
+});
+
+test('a post still opening after the tap is read again before browsing gives up',async()=>{
+ const f=browser([home('图文'),home('图文'),home('图文'),post()],[0,.5]);
+ await assert.rejects(f.browse(),error=>error===f.stopped);
+ assert.ok(f.actions.some(a=>a[0]==='dwell'&&a[1]===4000),'the photo was viewed');
+});
+
+test('a page that never shows a post fails as a screen miss and keeps what it showed',async()=>{
+ const odd=()=>[n('Unknown sheet')];
+ const f=browser([home('图文'),home('图文'),odd(),odd(),odd()],[0]);
+ await assert.rejects(f.browse(),error=>error.code==='WARMUP_POST_UNCONFIRMED');
+ const incident=f.actions.find(a=>a[0]==='incident')?.[1];
+ assert.equal(incident.kind,'warmup_post_unconfirmed');assert.deepEqual(incident.labels,['Unknown sheet']);
 });
 
 test('a platform restriction stops browsing before any tap or swipe',async()=>{
@@ -237,6 +260,14 @@ test('a screen the browser cannot place is retried a few minutes later, three ti
  assert.equal(runs,4);
  assert.equal(warmup.latest(phone).state,'failed');
  assert.equal(warmup.latest(phone).error,'WARMUP_HOME_UNCONFIRMED');
+});
+
+test('an unplaced post page or an unreadable video screen is retried, not the end of the day',async t=>{
+ for(const code of ['WARMUP_POST_UNCONFIRMED','UI_DUMP_UNAVAILABLE']){
+  const {warmup}=fixture(t,{browse:async()=>{throw Object.assign(Error(code),{code});}});
+  warmup.change(phone,true);warmup.tick();await warmup.active.get(phone)?.done;
+  assert.equal(warmup.latest(phone).state,'paused',code);
+ }
 });
 
 test('approved phone work takes the phone from browsing and browsing resumes after it',async t=>{

@@ -12,6 +12,9 @@ const commentEntry=/^(?:共\s*)?\d+\s*条评论$|^查看全部\s*\d*\s*条?评�
 const commentPanel=/^(全部评论|评论区|共\s*[\d.,万亿]+\s*条评论|All comments|[\d.,]+\s*comments?(?:\(s\))?)$/i;
 const liked=/^(?:已点赞|取消点赞|Liked|Unlike)(?:\s|$)/i;
 const videoControl=/^(?:播放|暂停|播放进度|Play|Pause)$/i;
+// XHS 9.56 hides most resource names on its video page (0_resource_name_obfuscated,
+// OPPO 12-04): the seek bar's class and its playback description still mark it.
+const videoProgress=/^已播放到.+共.+/;
 const fail=code=>{throw problem(code,409);};
 
 const own=nodes=>nodes.filter(n=>n.package===XHS);
@@ -29,7 +32,8 @@ function image(nodes){
  return nodes.filter(n=>n.center&&(/ImageView$/.test(n.class||'')||/^第\s*\d+\s*张图片/.test(label(n)))&&
   n.width>=width*.65&&n.height>=height*.2&&n.center[1]<height*.68).sort((a,b)=>b.width*b.height-a.width*a.height)[0];
 }
-const video=nodes=>nodes.some(n=>videoControl.test(label(n))||/:id\/(?:videoPlayerView|videoSeekBar)$/.test(n['resource-id']||''))||
+const video=nodes=>nodes.some(n=>videoControl.test(label(n))||videoProgress.test(label(n))||/(?:^|\.)VideoSeekBar$/.test(n.class||'')||
+  /:id\/(?:videoPlayerView|videoSeekBar)$/.test(n['resource-id']||''))||
  ['matrixAvatarView','matrixNickNameView','noteContentText'].every(id=>nodes.some(n=>n['resource-id']===XHS+':id/'+id));
 function feedCards(nodes){
  const targets=new Map();
@@ -134,6 +138,11 @@ async function browseFeed(adb,{guard,dwell,random,motion=Math.random,likeOk=()=>
   const card=cards[Math.floor(random()*cards.length)];
   await tap(card.target);
   nodes=await ui();
+  // The first read after a tap can still show the feed or a bare cover while
+  // the post opens: look again before calling the post unconfirmed.
+  for(let look=0;look<2&&!video(nodes)&&card.kind!=='视频'&&(feed(nodes)||!detail(nodes));look++){
+   await adb.wait(600+Math.round(motion()*600));nodes=await ui();
+  }
   if(video(nodes)||card.kind==='视频'){
    const onVideo=()=>!feed(nodes)&&(video(nodes)||detail(nodes));
    while(onVideo()){
@@ -150,7 +159,12 @@ async function browseFeed(adb,{guard,dwell,random,motion=Math.random,likeOk=()=>
    await swipe(await returnToFeed(nodes));
    continue;
   }
-  if(feed(nodes)||!detail(nodes))fail('WARMUP_POST_UNCONFIRMED');
+  if(feed(nodes)||!detail(nodes)){
+   // Keep what the page showed, so the next layout change is fixed from evidence.
+   adb.logIncident?.({kind:'warmup_post_unconfirmed',card:card.kind,labels:nodes.map(label).filter(Boolean).slice(0,30),
+    classes:[...new Set(nodes.map(n=>String(n.class||'').split('.').pop()).filter(Boolean))].slice(0,20)});
+   fail('WARMUP_POST_UNCONFIRMED');
+  }
   const media=image(nodes);
   if(!media)fail('WARMUP_IMAGE_UNCONFIRMED');
   await swipe(nodes,{across:media});
