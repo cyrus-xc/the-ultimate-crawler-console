@@ -3,6 +3,7 @@ package xiaohongshu
 import (
 	"context"
 	"log/slog"
+	"math"
 	"math/rand"
 	"os"
 	"regexp"
@@ -133,6 +134,53 @@ func dismissPopCover(page *rod.Page) {
 	if err := elem.Remove(); err != nil {
 		logrus.Warnf("移除浮层失败: %v", err)
 	}
+}
+
+// featureGuideJS returns the "我知道了" button of a new-feature guide card on
+// the editor, or null. On 12-04 the card "图片可以编辑啦"
+// (div.feature-guide__image) lay over the title and the 原创声明 switch: #76
+// timed out clicking the title under it, the dry run #86 the switch.
+// Read-only; the click itself is a go-rod click.
+const featureGuideJS = `() => {
+ const shown = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+ for (const part of document.querySelectorAll('[class*="feature-guide"]')) {
+  if (!shown(part)) continue;
+  let card = part;
+  for (let i = 0; card && card !== document.body && i < 12; i++, card = card.parentElement) {
+   if ((card.innerText || '').includes('我知道了')) break;
+  }
+  if (!card || card === document.body) continue;
+  let best = null;
+  for (const e of card.querySelectorAll('*')) {
+   if ((e.innerText || '').trim() === '我知道了' && shown(e) && (!best || best.contains(e))) best = e;
+  }
+  if (best) return best.closest('button,[role=button]') || best;
+ }
+ return null;
+}`
+
+// dismissFeatureGuide closes the editor's new-feature guide cards the way a
+// person does: reads the card a moment, then clicks "我知道了". Pages may queue
+// more than one card, so it goes until none is left (at most 3). Returns how
+// many it closed.
+func dismissFeatureGuide(ctx context.Context, page *rod.Page) int {
+	p := page.Sleeper(rod.NotFoundSleeper)
+	closed := 0
+	for closed < 3 {
+		btn, err := p.ElementByJS(rod.Eval(featureGuideJS))
+		if err != nil {
+			return closed
+		}
+		humanize.Delay(ctx, humanize.Reading)
+		if err := humanize.ClickWithTimeout(btn); err != nil {
+			logrus.Warnf("[publish] 新功能引导卡片的「我知道了」点不到: %v; 该处: %s", err, coverOf(btn))
+			return closed
+		}
+		closed++
+		logrus.Infof("[publish] 已点「我知道了」关闭新功能引导卡片")
+		humanize.Delay(ctx, humanize.AfterClick)
+	}
+	return closed
 }
 
 func clickEmptyPosition(page *rod.Page) {
@@ -345,6 +393,7 @@ func waitForUploadComplete(page *rod.Page, expectedCount int) error {
 }
 
 func submitPublish(ctx context.Context, page *rod.Page, title, content string, tags []string, scheduleTime *time.Time, isOriginal bool, visibility string, products []string, dryRun bool) error {
+	dismissFeatureGuide(ctx, page)
 	titleElem, err := page.Element("div.d-input input")
 	if err != nil {
 		return errors.Wrap(err, "查找标题输入框失败")
@@ -368,6 +417,7 @@ func submitPublish(ctx context.Context, page *rod.Page, title, content string, t
 	if err := humanize.Type(ctx, contentElem, content); err != nil {
 		return errors.Wrap(err, "输入正文失败")
 	}
+	dismissFeatureGuide(ctx, page)
 	if err := waitAndClickTitleInput(titleElem); err != nil {
 		return err
 	}
@@ -389,12 +439,14 @@ func submitPublish(ctx context.Context, page *rod.Page, title, content string, t
 		slog.Info("定时发布设置完成", "schedule_time", scheduleTime.Format("2006-01-02 15:04"))
 	}
 
+	dismissFeatureGuide(ctx, page)
 	if err := setVisibility(page, visibility); err != nil {
 		return errors.Wrap(err, "设置可见范围失败")
 	}
 
 	// 处理原创声明：显式请求了原创但设置失败 → 报错中止，不静默发成非原创（避免"以为原创其实不是"）
 	if isOriginal {
+		dismissFeatureGuide(ctx, page)
 		if err := setOriginal(page); err != nil {
 			return errors.Wrap(err, "设置原创声明失败（已请求原创，中止发布）")
 		}
@@ -407,6 +459,7 @@ func submitPublish(ctx context.Context, page *rod.Page, title, content string, t
 
 	// What the page holds must be what was approved (the phone checks the same:
 	// PUBLISH_CONTENT_MISMATCH).
+	dismissFeatureGuide(ctx, page)
 	if err := checkFilled(titleElem, contentElem, title, content); err != nil {
 		return err
 	}
@@ -784,6 +837,20 @@ func inputTags(ctx context.Context, contentElem *rod.Element, tags []string) err
 	return nil
 }
 
+// topicItemJS returns the suggested topic whose name is exactly tag, or null;
+// with names set, the names of the suggestions instead (for the log).
+const topicItemJS = `(tag, names) => {
+ const box = document.querySelector('#creator-editor-topic-container');
+ const items = box ? [...box.querySelectorAll('.item')] : [];
+ const name = e => {
+  const n = e.querySelector('[class*="name"],[class*="title"]');
+  const t = n ? n.innerText || '' : (e.innerText || '').split('\n').find(s => s.trim()) || '';
+  return t.trim().replace(/^#\s*/, '').trim();
+ };
+ if (names) return items.slice(0, 8).map(name);
+ return items.find(e => name(e) === tag) || null;
+}`
+
 func inputTag(ctx context.Context, contentElem *rod.Element, tag string) error {
 	// 输入 # 触发话题联想
 	if err := humanize.Type(ctx, contentElem, "#"); err != nil {
@@ -804,13 +871,20 @@ func inputTag(ctx context.Context, contentElem *rod.Element, tag string) error {
 		return humanize.Type(ctx, contentElem, " ")
 	}
 
-	firstItem, err := topicContainer.Element(".item")
-	if err != nil || firstItem == nil {
-		slog.Warn("未找到标签联想选项，直接输入空格", "tag", tag)
+	// Only the topic named exactly as the tag: the first suggestion for
+	// "打工人" was "打工人AI自救指南" (dry run #87, 12-04). Without one the tag
+	// stays as typed text.
+	item, err := page.Sleeper(rod.NotFoundSleeper).ElementByJS(rod.Eval(topicItemJS, tag))
+	if err != nil || item == nil {
+		names := ""
+		if r, err := page.Eval(`() => JSON.stringify((` + topicItemJS + `)(null, true))`); err == nil {
+			names = r.Value.Str()
+		}
+		slog.Warn("标签联想里没有同名话题，按原文输入", "tag", tag, "candidates", names)
 		return humanize.Type(ctx, contentElem, " ")
 	}
 
-	if err := humanize.ClickWithTimeout(firstItem); err != nil {
+	if err := humanize.ClickWithTimeout(item); err != nil {
 		return errors.Wrap(err, "点击标签联想选项失败")
 	}
 	slog.Info("成功点击标签联想选项", "tag", tag)
@@ -1032,6 +1106,40 @@ func setDateTime(ctx context.Context, page *rod.Page, t time.Time) error {
 	return nil
 }
 
+// scrollToMiddle brings elem near the middle of the viewport before a click:
+// by the mouse wheel over the form, as a person does, and by scrollIntoView
+// only if the wheel moved nothing. The editor's bottom bar (xhs-publish-btn)
+// lies over what is under it, and WaitInteractable never scrolls a control
+// already inside the viewport: the 原创声明 switch sat at y=752 under the bar
+// and its click timed out (dry run #87, 12-04).
+func scrollToMiddle(page *rod.Page, elem *rod.Element) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	pos := func() (x, off, h float64, ok bool) {
+		r, err := elem.Context(ctx).Eval(`function(){const r=this.getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2-innerHeight/2,innerHeight]}`)
+		if err != nil {
+			return 0, 0, 0, false
+		}
+		a := r.Value.Arr()
+		if len(a) != 3 {
+			return 0, 0, 0, false
+		}
+		return a[0].Num(), a[1].Num(), a[2].Num(), true
+	}
+	x, off, h, ok := pos()
+	if !ok || math.Abs(off) < h*0.2 {
+		return
+	}
+	_ = humanize.MoveTo(ctx, page, proto.Point{X: x, Y: h * (0.35 + rand.Float64()*0.2)})
+	_ = page.Context(ctx).Mouse.Scroll(0, off+(rand.Float64()-0.5)*h*0.1, 3)
+	humanize.Delay(ctx, humanize.BetweenScroll)
+	if _, off2, h2, ok := pos(); ok && math.Abs(off2) >= h2*0.3 {
+		logrus.Infof("[publish] wheel left the control %.0f px off the middle; scrolling it into view", off2)
+		_, _ = elem.Context(ctx).Eval(`function(){this.scrollIntoView({block:'center'})}`)
+		humanize.Delay(ctx, humanize.BetweenScroll)
+	}
+}
+
 // setOriginal 设置原创声明
 func setOriginal(page *rod.Page) error {
 	// 根据小红书创作者页面的实际结构：
@@ -1076,7 +1184,9 @@ func setOriginal(page *rod.Page) error {
 		}
 
 		// 点击开关
+		scrollToMiddle(page, switchElem)
 		if err := humanize.ClickWithTimeout(switchElem); err != nil {
+			logrus.Warnf("[publish] 原创声明开关点不到: %v; 该处: %s", err, coverOf(switchElem))
 			return errors.Wrap(err, "点击原创声明开关失败")
 		}
 

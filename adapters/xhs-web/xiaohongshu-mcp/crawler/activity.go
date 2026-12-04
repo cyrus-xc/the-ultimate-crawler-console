@@ -90,7 +90,13 @@ func (e *Engine) Browse(ctx context.Context, r BrowseRequest) (map[string]any, e
 func (e *Engine) Follow(ctx context.Context, r FollowRequest) (string, error) {
 	page, done := e.activityTab(ctx, "user:"+r.UserID)
 	defer done()
-	return xiaohongshu.FollowUser(ctx, page, r.UserID, r.Token)
+	state, err := xiaohongshu.FollowUser(ctx, page, r.UserID, r.Token)
+	// No button, or no change after the click: keep what the profile showed
+	// (the 12-04 FOLLOW_BUTTON_NOT_FOUND left nothing to go on).
+	if code := xiaohongshu.ActivityError(err); code == "FOLLOW_BUTTON_NOT_FOUND" || code == "FOLLOW_NOT_CONFIRMED" {
+		activityShot(page, "follow-fail")
+	}
+	return state, err
 }
 
 func (e *Engine) Publish(ctx context.Context, r PublishRequest) error {
@@ -115,22 +121,25 @@ func (e *Engine) Publish(ctx context.Context, r PublishRequest) error {
 
 // publishShot saves the publish page next to XHS_CRAWLER_DEBUG_LOG (when set):
 // the #76 failure (12-04) left only "context deadline exceeded" to go on.
-func publishShot(page *rod.Page, kind string) {
+func publishShot(page *rod.Page, kind string) { activityShot(page, "publish-"+kind) }
+
+// activityShot saves the page as <name>-<time>.png next to XHS_CRAWLER_DEBUG_LOG.
+func activityShot(page *rod.Page, name string) {
 	logPath := strings.TrimSpace(os.Getenv("XHS_CRAWLER_DEBUG_LOG"))
 	if logPath == "" {
 		return
 	}
 	png, err := page.Context(context.Background()).Timeout(10*time.Second).Screenshot(false, nil)
 	if err != nil {
-		logrus.Warnf("[publish] screenshot failed: %v", err)
+		logrus.Warnf("[activity] screenshot failed: %v", err)
 		return
 	}
-	name := filepath.Join(filepath.Dir(logPath), fmt.Sprintf("publish-%s-%s.png", kind, time.Now().Format("20060102-150405")))
-	if err := os.WriteFile(name, png, 0o600); err != nil {
-		logrus.Warnf("[publish] screenshot not saved: %v", err)
+	file := filepath.Join(filepath.Dir(logPath), fmt.Sprintf("%s-%s.png", name, time.Now().Format("20060102-150405")))
+	if err := os.WriteFile(file, png, 0o600); err != nil {
+		logrus.Warnf("[activity] screenshot not saved: %v", err)
 		return
 	}
-	logrus.Infof("[publish] screenshot %s", name)
+	logrus.Infof("[activity] screenshot %s", file)
 }
 
 // leavePage discards a filled editor; the site may ask "leave this page?".

@@ -128,12 +128,35 @@ func readExploreNote(ctx context.Context, page *rod.Page, skip []string) (string
 }
 
 // The follow control on a profile page; its text tells the current state.
-const followButtonJS = `() => {
- const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&r.top>=0&&r.bottom<=innerHeight};
+// With inView it must lie wholly inside the viewport, ready to be clicked.
+const followButtonJS = `(inView) => {
+ const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&(!inView||(r.top>=0&&r.bottom<=innerHeight))};
  const roots=[...document.querySelectorAll('.user-info,.info-part,.info,.user')];
  const list=[...(roots.length?roots:[document]).flatMap(r=>[...r.querySelectorAll('button,.follow-button,.follow,.reds-button-new')])];
  return list.find(e=>visible(e)&&/^(关注|已关注|互相关注|回关|Follow|Following)$/.test((e.innerText||'').trim()))||null;
 }`
+
+// followButton finds the follow control in the viewport. One that lies outside
+// it is wheeled into view first, the way a person scrolls back to a button.
+func followButton(ctx context.Context, page *rod.Page) (*rod.Element, error) {
+	if b, err := page.Context(ctx).Timeout(3 * time.Second).ElementByJS(rod.Eval(followButtonJS, true)); err == nil {
+		return b, nil
+	}
+	b, err := page.Context(ctx).Sleeper(rod.NotFoundSleeper).ElementByJS(rod.Eval(followButtonJS, false))
+	if err != nil {
+		return nil, errors.New("FOLLOW_BUTTON_NOT_FOUND")
+	}
+	if r, err := b.Eval(`function(){return this.getBoundingClientRect().top-innerHeight*(0.25+Math.random()*0.15)}`); err == nil {
+		logrus.Infof("[activity] follow button outside the viewport; scrolling %.0f px to it", r.Value.Num())
+		_ = page.Context(ctx).Mouse.Scroll(0, r.Value.Num(), 2)
+		humanize.Delay(ctx, humanize.BetweenScroll)
+	}
+	b, err = page.Context(ctx).Timeout(3 * time.Second).ElementByJS(rod.Eval(followButtonJS, true))
+	if err != nil {
+		return nil, errors.New("FOLLOW_BUTTON_NOT_FOUND")
+	}
+	return b, nil
+}
 
 // FollowUser opens uid's profile and follows it. It reports "followed",
 // "already" when the account follows it already, or an error.
@@ -146,13 +169,18 @@ func FollowUser(ctx context.Context, page *rod.Page, uid, token string) (string,
 	}
 	// A person looks at the profile before deciding.
 	humanize.Delay(ctx, humanize.Reading)
-	_ = page.Context(ctx).Mouse.Scroll(0, 250+rand.Float64()*300, 1)
+	down := 250 + rand.Float64()*300
+	_ = page.Context(ctx).Mouse.Scroll(0, down, 1)
 	humanize.Delay(ctx, humanize.Reading)
-	_ = page.Context(ctx).Mouse.Scroll(0, -(250 + rand.Float64()*300), 1)
+	// Back up to the header, a little past where the page began (the top stops
+	// it). Going up by a fresh random amount left the page lower than it began
+	// half the time, the button above the viewport: FOLLOW_BUTTON_NOT_FOUND on
+	// 3 of 6 web follows (12-04).
+	_ = page.Context(ctx).Mouse.Scroll(0, -(down + 40 + rand.Float64()*160), 1)
 	humanize.Delay(ctx, humanize.BetweenScroll)
-	button, err := page.Context(ctx).Timeout(5 * time.Second).ElementByJS(rod.Eval(followButtonJS))
+	button, err := followButton(ctx, page)
 	if err != nil {
-		return "", errors.New("FOLLOW_BUTTON_NOT_FOUND")
+		return "", err
 	}
 	text := ""
 	if r, err := button.Eval(`function(){return (this.innerText||'').trim()}`); err == nil {
@@ -169,7 +197,7 @@ func FollowUser(ctx context.Context, page *rod.Page, uid, token string) (string,
 		return "", err
 	}
 	if err := waitScript(ctx, page, 8*time.Second, `() => {
-	 const e=(`+followButtonJS+`)();return !!e&&/^(已关注|互相关注|Following)$/.test((e.innerText||'').trim());}`); err != nil {
+	 const e=(`+followButtonJS+`)(false);return !!e&&/^(已关注|互相关注|Following)$/.test((e.innerText||'').trim());}`); err != nil {
 		return "", errors.New("FOLLOW_NOT_CONFIRMED")
 	}
 	humanize.Delay(ctx, humanize.AfterInteract)
