@@ -187,6 +187,10 @@ func ActivityError(err error) string {
 			return code
 		}
 	}
+	// Raised deep in the publish flow, so it arrives wrapped.
+	if strings.Contains(s, "PUBLISH_CONTENT_MISMATCH") {
+		return "PUBLISH_CONTENT_MISMATCH"
+	}
 	var access *AccessError
 	if errors.As(err, &access) && access != nil && access.Code != "" {
 		return access.Code

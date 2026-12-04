@@ -197,8 +197,8 @@ test('a dry-run post reaches the phone as a dry run, goes without the days betwe
  const activity=new WebActivity(store,new Map([[phone,adapter],[web,adapter]]),{pacer,random:()=>.5,plan:{devices:{}},phoneActivity:true});
  t.after(async()=>{await activity.close();store.close();});
  const post={title:'t',content:'c',tags:[],images:['/tmp/x.jpg']};
- // Refused where it could not be honoured: anything but a phone post.
- assert.throws(()=>activity.propose('post',web,{...post,dry_run:true}),{code:'ACTIVITY_DRY_RUN_UNSUPPORTED'});
+ // Refused where it could not be honoured: anything but a post.
+ assert.throws(()=>activity.propose('follow',phone,{user_id:'5'.repeat(24),dry_run:true}),{code:'ACTIVITY_DRY_RUN_UNSUPPORTED'});
  assert.throws(()=>activity.propose('post',phone,{...post,dry_run:'yes'}),{code:'ACTIVITY_PAYLOAD_INVALID'});
  // A real post was just published: the next real one waits days, a dry run does not.
  store.db.prepare("INSERT INTO activities(kind,device_id,payload,state,created,done_at) VALUES('post',?,?,'done',?,?)").run(phone,JSON.stringify(post),now,now-HOUR);
@@ -214,6 +214,29 @@ test('a dry-run post reaches the phone as a dry run, goes without the days betwe
  assert.equal(activity.due(phone,now+MIN,{phone:true})?.activity?.id===Number(real),false);
  now+=8*24*HOUR;
  assert.equal(activity.due(phone,now,{phone:true})?.activity?.id,Number(real));
+});
+
+test('a web post can rehearse; a session that does not answer "dry run, not published" fails it loudly',async t=>{
+ let now=Date.parse('2026-11-20T13:01:00Z');
+ const store=new Store(':memory:',{now:()=>now,leaseMs:30000});
+ store.register({id:web,kind:'web',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
+ store.modes=new DeviceModes(store);
+ const pacer=new Pacer(store,loadProfile('human_v1'),{now:()=>now,random:()=>.5});
+ const calls=[];let answer={published:false,dry_run:true};
+ const adapter={activity:async(route,body)=>{calls.push([route,body]);return answer;}};
+ const activity=new WebActivity(store,new Map([[web,adapter]]),{pacer,random:()=>.5,plan:{devices:{}}});
+ t.after(async()=>{await activity.close();store.close();});
+ const post={title:'t',content:'c',tags:[],images:['/tmp/x.jpg'],dry_run:true};
+ const first=activity.propose('post',web,post).id;activity.decide(first,true,'test');
+ activity.run(store.devices()[0],{kind:'post',activity:activity.get(first)},15*MIN);await settle(activity);
+ assert.deepEqual(calls[0],['/publish',{title:'t',content:'c',tags:[],images:['/tmp/x.jpg'],visibility:'',dry_run:true}],'the web session gets the dry run and no phone-only confirmation');
+ assert.equal(activity.get(first).state,'done');
+ // An answer that does not say "rehearsed" may have been a real post.
+ answer={published:true};
+ const second=activity.propose('post',web,{...post,title:'t2'}).id;activity.decide(second,true,'test');
+ activity.run(store.devices()[0],{kind:'post',activity:activity.get(second)},15*MIN);await settle(activity);
+ assert.equal(activity.get(second).state,'failed');
+ assert.equal(activity.get(second).result.code,'PUBLISH_DRY_RUN_IGNORED');
 });
 
 test('a browse that never returns is abandoned: the session restarts and the device is free again',async t=>{

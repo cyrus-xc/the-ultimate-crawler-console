@@ -7,6 +7,7 @@ import (
 	"github.com/xpzouying/xiaohongshu-mcp/crawler"
 	"github.com/xpzouying/xiaohongshu-mcp/humanize"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 )
@@ -32,6 +33,8 @@ func run() int {
 				level = logrus.DebugLevel
 			}
 			logrus.SetLevel(level)
+			// The publish steps log through slog; to stderr they were lost (#76, 12-04).
+			slog.SetDefault(slog.New(slog.NewTextHandler(f, nil)))
 			logrus.Infof("[debug-log] opened %s level=%s pid=%d", p, level, os.Getpid())
 		}
 	}

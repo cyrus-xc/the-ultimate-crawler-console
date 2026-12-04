@@ -27,6 +27,9 @@ type PublishImageContent struct {
 	IsOriginal   bool       // 是否声明原创
 	Visibility   string     // 可见范围: "公开可见"(默认), "仅自己可见", "仅互关好友可见"
 	Products     []string   // 商品关键词列表，用于绑定带货商品
+	// DryRun fills and checks everything and finds the publish button ready,
+	// then stops: nothing is published.
+	DryRun bool
 }
 
 type PublishAction struct {
@@ -90,7 +93,7 @@ func (p *PublishAction) Publish(ctx context.Context, content PublishImageContent
 
 	logrus.Infof("发布内容: title=%s, images=%v, tags=%v, schedule=%v, original=%v, visibility=%s, products=%v", content.Title, len(content.ImagePaths), tags, content.ScheduleTime, content.IsOriginal, content.Visibility, content.Products)
 
-	if err := submitPublish(ctx, page, content.Title, content.Content, tags, content.ScheduleTime, content.IsOriginal, content.Visibility, content.Products); err != nil {
+	if err := submitPublish(ctx, page, content.Title, content.Content, tags, content.ScheduleTime, content.IsOriginal, content.Visibility, content.Products, content.DryRun); err != nil {
 		return errors.Wrap(err, "小红书发布失败")
 	}
 
@@ -341,7 +344,7 @@ func waitForUploadComplete(page *rod.Page, expectedCount int) error {
 	return errors.Errorf("第%d张图片上传超时(60s)，请检查网络连接和图片大小", expectedCount)
 }
 
-func submitPublish(ctx context.Context, page *rod.Page, title, content string, tags []string, scheduleTime *time.Time, isOriginal bool, visibility string, products []string) error {
+func submitPublish(ctx context.Context, page *rod.Page, title, content string, tags []string, scheduleTime *time.Time, isOriginal bool, visibility string, products []string, dryRun bool) error {
 	titleElem, err := page.Element("div.d-input input")
 	if err != nil {
 		return errors.Wrap(err, "查找标题输入框失败")
@@ -400,6 +403,21 @@ func submitPublish(ctx context.Context, page *rod.Page, title, content string, t
 
 	if err := bindProducts(ctx, page, products); err != nil {
 		return errors.Wrap(err, "绑定商品失败")
+	}
+
+	// What the page holds must be what was approved (the phone checks the same:
+	// PUBLISH_CONTENT_MISMATCH).
+	if err := checkFilled(titleElem, contentElem, title, content); err != nil {
+		return err
+	}
+
+	if dryRun {
+		// A rehearsal: everything filled and checked, the button ready, nothing published.
+		if _, err := waitForPublishButtonClickable(page, 15*time.Second); err != nil {
+			return err
+		}
+		logrus.Infof("[publish] dry run: editor filled and checked, publish button ready, not published")
+		return nil
 	}
 
 	if err := clickPublishButton(page); err != nil {
@@ -585,13 +603,58 @@ func clickPublishWidget(page *rod.Page, widget *rod.Element) error {
 }
 
 // waitAndClickTitleInput 在填写正文后等待 1 秒并回点标题输入框，增强后续交互稳定性
+//
+// It only moves focus out of the body editor. The title is typed through
+// Focus, never clicked, so this is its first click; on 12-04 (#76) the click
+// waited 5 s for the title to become "interactable" and the whole publish
+// failed. When the click cannot land, what covers the title is logged and focus
+// moves by Focus instead; only a title that cannot even take focus fails.
 func waitAndClickTitleInput(titleElem *rod.Element) error {
 	slog.Info("正文填写完成，准备等待后回点标题输入框")
 	time.Sleep(1 * time.Second)
 	if err := humanize.ClickWithTimeout(titleElem); err != nil {
-		return errors.Wrap(err, "回点标题输入框失败")
+		logrus.Warnf("[publish] 回点标题输入框未落点，改用 Focus: %v; 标题处: %s", err, coverOf(titleElem))
+		if ferr := titleElem.Timeout(5 * time.Second).Focus(); ferr != nil {
+			return errors.Wrap(ferr, "回点标题输入框失败")
+		}
+		return nil
 	}
 	slog.Info("已回点标题输入框，继续后续发布流程")
+	return nil
+}
+
+// coverOf describes the element on top at the centre of elem (evidence for a
+// click that could not land).
+func coverOf(elem *rod.Element) string {
+	res, err := elem.Timeout(3 * time.Second).Eval(`function(){
+	 const r=this.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2,t=document.elementFromPoint(x,y);
+	 const d=e=>!e?'none':e.tagName.toLowerCase()+(e.id?'#'+e.id:'')+(typeof e.className==='string'&&e.className.trim()?'.'+e.className.trim().split(/\s+/).slice(0,3).join('.'):'');
+	 return JSON.stringify({rect:[r.left,r.top,r.width,r.height].map(Math.round),viewport:[innerWidth,innerHeight],at:d(t),parent:d(t&&t.parentElement),
+	  related:!!t&&(this.contains(t)||t.contains(this)),text:t?(t.innerText||'').trim().slice(0,40):'',focused:d(document.activeElement)});}`)
+	if err != nil {
+		return "unknown: " + err.Error()
+	}
+	return res.Value.Str()
+}
+
+// checkFilled reads the title and body back. Tags typed after the body add
+// "#tag" text, so the body must contain the approved text, not equal it.
+func checkFilled(titleElem, contentElem *rod.Element, title, content string) error {
+	squash := func(s string) string { return strings.Join(strings.Fields(s), "") }
+	got := ""
+	if v, err := titleElem.Timeout(5 * time.Second).Property("value"); err == nil {
+		got = v.Str()
+	}
+	if got != title {
+		logrus.Warnf("[publish] title read back %q, want %q", got, title)
+		return errors.New("PUBLISH_CONTENT_MISMATCH: title")
+	}
+	body, err := contentElem.Timeout(5 * time.Second).Text()
+	if err != nil || !strings.Contains(squash(body), squash(content)) {
+		logrus.Warnf("[publish] body read back %q (err=%v)", body, err)
+		return errors.New("PUBLISH_CONTENT_MISMATCH: body")
+	}
+	logrus.Infof("[publish] title and body read back as approved")
 	return nil
 }
 

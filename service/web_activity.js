@@ -99,11 +99,11 @@ class WebActivity {
   }
   if(kind==='post'&&!(typeof payload?.title==='string'&&typeof payload?.content==='string'&&Array.isArray(payload?.images)&&payload.images.length))
    throw problem('ACTIVITY_PAYLOAD_INVALID',400);
-  // Only a phone post can rehearse (fill the editor, publish nothing); any
-  // other dry run would act for real, so it is refused here.
+  // Only a post can rehearse (fill the editor, publish nothing), on a phone or
+  // on web (since 12-05); any other dry run would act for real, so it is refused here.
   if(payload?.dry_run!==undefined){
    if(typeof payload.dry_run!=='boolean')throw problem('ACTIVITY_PAYLOAD_INVALID',400);
-   if(payload.dry_run&&!(kind==='post'&&d.kind==='android'))throw problem('ACTIVITY_DRY_RUN_UNSUPPORTED',400);
+   if(payload.dry_run&&!(kind==='post'&&['android','web'].includes(d.kind)))throw problem('ACTIVITY_DRY_RUN_UNSUPPORTED',400);
   }
   const now=this.now();
   const id=this.store.db.prepare(`INSERT INTO activities(kind,device_id,payload,state,note,created,auto_at) VALUES (?,?,?,?,?,?,?)`)
@@ -379,8 +379,12 @@ class WebActivity {
        ...(device.kind==='android'?{confirm_publish:true}:{}),
        // A dry run must reach the phone: dropped, it published for real (12-03, #74 caught before 21:00).
        ...(p.dry_run===true?{dry_run:true}:{})};
-     if(p.dry_run===true&&!(a.kind==='post'&&device.kind==='android'))throw Object.assign(Error('ACTIVITY_DRY_RUN_UNSUPPORTED'),{code:'ACTIVITY_DRY_RUN_UNSUPPORTED',scope:'item'});
+     if(p.dry_run===true&&!(a.kind==='post'&&['android','web'].includes(device.kind)))throw Object.assign(Error('ACTIVITY_DRY_RUN_UNSUPPORTED'),{code:'ACTIVITY_DRY_RUN_UNSUPPORTED',scope:'item'});
      const data=await call(a.kind==='post'?'/publish':'/'+a.kind,body);
+     // The web session must say it rehearsed (an older build refuses the
+     // unknown field instead). Anything else may have been a real post.
+     if(p.dry_run===true&&device.kind==='web'&&!(data?.dry_run===true&&data?.published===false))
+      throw Object.assign(Error('PUBLISH_DRY_RUN_IGNORED'),{code:'PUBLISH_DRY_RUN_IGNORED',scope:'item',detail:JSON.stringify(data||null).slice(0,200)});
      if(a.kind==='dm'){
       const t=this.store.db.prepare('SELECT messages FROM dm_threads WHERE device_id=? AND user_id=?').get(device.id,p.user_id);
       const messages=[...JSON.parse(t?.messages||'[]'),{dir:'out',text:p.message,at:this.now()}];

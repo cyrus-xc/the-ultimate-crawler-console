@@ -3,6 +3,7 @@ package crawler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/proto"
+	"github.com/sirupsen/logrus"
 	"github.com/xpzouying/xiaohongshu-mcp/xiaohongshu"
 )
 
@@ -32,6 +35,8 @@ type PublishRequest struct {
 	Tags       []string `json:"tags,omitempty"`
 	Images     []string `json:"images"`
 	Visibility string   `json:"visibility,omitempty"`
+	// DryRun fills and checks the editor and stops before the publish button.
+	DryRun bool `json:"dry_run,omitempty"`
 }
 
 var visibilities = map[string]bool{"": true, "公开可见": true, "仅自己可见": true, "仅互关好友可见": true}
@@ -95,5 +100,50 @@ func (e *Engine) Publish(ctx context.Context, r PublishRequest) error {
 	if err != nil {
 		return err
 	}
-	return action.Publish(ctx, xiaohongshu.PublishImageContent{Title: r.Title, Content: r.Content, Tags: r.Tags, ImagePaths: r.Images, Visibility: r.Visibility, IsOriginal: true})
+	err = action.Publish(ctx, xiaohongshu.PublishImageContent{Title: r.Title, Content: r.Content, Tags: r.Tags, ImagePaths: r.Images, Visibility: r.Visibility, IsOriginal: true, DryRun: r.DryRun})
+	// A failed or rehearsed publish leaves a filled editor: keep a picture of it,
+	// then leave the page so nothing half-made stays open.
+	if err != nil {
+		publishShot(page, "fail")
+		leavePage(page)
+	} else if r.DryRun {
+		publishShot(page, "dry")
+		leavePage(page)
+	}
+	return err
+}
+
+// publishShot saves the publish page next to XHS_CRAWLER_DEBUG_LOG (when set):
+// the #76 failure (12-04) left only "context deadline exceeded" to go on.
+func publishShot(page *rod.Page, kind string) {
+	logPath := strings.TrimSpace(os.Getenv("XHS_CRAWLER_DEBUG_LOG"))
+	if logPath == "" {
+		return
+	}
+	png, err := page.Context(context.Background()).Timeout(10*time.Second).Screenshot(false, nil)
+	if err != nil {
+		logrus.Warnf("[publish] screenshot failed: %v", err)
+		return
+	}
+	name := filepath.Join(filepath.Dir(logPath), fmt.Sprintf("publish-%s-%s.png", kind, time.Now().Format("20060102-150405")))
+	if err := os.WriteFile(name, png, 0o600); err != nil {
+		logrus.Warnf("[publish] screenshot not saved: %v", err)
+		return
+	}
+	logrus.Infof("[publish] screenshot %s", name)
+}
+
+// leavePage discards a filled editor; the site may ask "leave this page?".
+func leavePage(page *rod.Page) {
+	p := page.Context(context.Background()).Timeout(15 * time.Second)
+	wait, handle := p.HandleDialog()
+	go func() {
+		defer func() { _ = recover() }()
+		if e := wait(); e != nil && e.Type != "" {
+			_ = handle(&proto.PageHandleJavaScriptDialog{Accept: true})
+		}
+	}()
+	if err := p.Navigate("about:blank"); err != nil {
+		logrus.Warnf("[publish] leaving the editor: %v", err)
+	}
 }

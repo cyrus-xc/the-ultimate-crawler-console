@@ -243,7 +243,8 @@ func serveSession() int {
 		if err := req.Validate(os.Getenv("XHS_PUBLISH_ROOT")); err != nil {
 			return nil, err
 		}
-		return map[string]any{"published": true}, engine.Publish(c, req)
+		// The answer says what happened: a dry run publishes nothing.
+		return map[string]any{"published": !req.DryRun, "dry_run": req.DryRun}, engine.Publish(c, req)
 	})
 	mux.HandleFunc("/read", func(w http.ResponseWriter, r *http.Request) {
 		if !authorized(w, r) {
