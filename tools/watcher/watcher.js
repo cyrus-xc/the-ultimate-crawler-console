@@ -300,18 +300,27 @@ class Watcher {
  async modelHealth(now){
   const source=this.llmSource();
   if(!source)return;
-  let up=false;
-  try{const res=await this.fetchImpl(source.base_url.replace(/\/$/,"")+"/v1/models",{method:"GET",signal:AbortSignal.timeout(8000)});up=!!res.ok;}catch{}
+  let up=false,served=null;
+  try{
+   const res=await this.fetchImpl(source.base_url.replace(/\/$/,"")+"/v1/models",{method:"GET",signal:AbortSignal.timeout(8000)});up=!!res.ok;
+   // The local proxy names the model it serves now; deploys change it (DeepSeek-V4.1 -> hy4 on 12-04).
+   if(up)try{const d=await res.json();served=d.served_model||d.data?.find(x=>x.id===source.model)?.served_model||null;}catch{}
+  }catch{}
   const m=this.state.model=this.state.model||{};
   if(up){
-   if(m.alerted)await this.feishu("Local model "+source.model+" is back online ("+stamp(now).slice(11)+"). Analysis and drafting resume.");
-   this.state.model={up:true,checked:now};return;
+   const name=served||m.served||source.model;
+   if(m.alerted)await this.feishu("Local model "+name+" is back online ("+stamp(now).slice(11)+"). Analysis and drafting resume.");
+   else if(m.served&&served&&m.served!==served){
+    this.journal("모델 교체",m.served+" → "+served);
+    await this.feishu("Local model switched: "+m.served+" → "+served+" ("+stamp(now).slice(11)+"). Analysis, DM and post drafting now use "+served+".");
+   }
+   this.state.model={up:true,checked:now,served:served||m.served||null};return;
   }
   m.downSince=m.downSince||now;m.up=false;m.checked=now;
   if(!m.alerted&&now-m.downSince>=10*MIN){
    m.alerted=true;
-   this.journal("모델 꺼짐",source.model+" 응답 없음, "+stamp(m.downSince)+"부터");
-   await this.feishu("Local model "+source.model+" has been offline since "+stamp(m.downSince).slice(11)+". Crawling continues; incident analysis, DM and post drafting are paused until it is back.");
+   this.journal("모델 꺼짐",(m.served||source.model)+" 응답 없음, "+stamp(m.downSince)+"부터");
+   await this.feishu("Local model "+(m.served||source.model)+" has been offline since "+stamp(m.downSince).slice(11)+". Crawling continues; incident analysis, DM and post drafting are paused until it is back.");
   }
  }
  async cycle(){
@@ -328,7 +337,7 @@ class Watcher {
   const day=localDay(now);
   const status={agent:AGENT,at:now,until:Number.isFinite(this.until)?this.until:null,open_alerts:this.state.alerts,
    self_fixes_today:Object.fromEntries(Object.entries(this.state.fixes).filter(([,f])=>f.day===day).map(([id,f])=>[id,f.n])),
-   llm_calls_last_hour:this.state.llm.filter(t=>t>now-HOUR).length,model:{name:this.llmSource()?.model||null,up:this.state.model?.up??null,down_since:this.state.model?.downSince||null},
+   llm_calls_last_hour:this.state.llm.filter(t=>t>now-HOUR).length,model:{name:this.state.model?.served||this.llmSource()?.model||null,up:this.state.model?.up??null,down_since:this.state.model?.downSince||null},
    ...(this.guard?{guard:this.guard.view(now)}:{}),rss_mb:Math.round(process.memoryUsage().rss/1048576)};
   fs.writeFileSync(path.join(this.dir,'status.json.tmp'),JSON.stringify(status));fs.renameSync(path.join(this.dir,'status.json.tmp'),path.join(this.dir,'status.json'));
  }

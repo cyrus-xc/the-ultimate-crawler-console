@@ -68,11 +68,11 @@ test('localAsk only talks to a local provider; a metered source is never called'
  write('local',{local:{provider:'local',base_url:'https://api.example.com',model:'x'}});
  assert.equal(await flow.localAsk({analysisRoot:root,fetchImpl})('s','u'),null,'a "local" label on a remote URL is refused');
  assert.equal(calls.length,0);
- write('local',{local:{provider:'local',base_url:'http://127.0.0.1:18190',model:'DeepSeek'}});
+ write('local',{local:{provider:'local',base_url:'http://127.0.0.1:18199',model:'DeepSeek'}});
  const ask=flow.localAsk({analysisRoot:root,fetchImpl,perHour:2});
  assert.equal(await ask('s','u'),'{"class":"interested"}');
  await ask('s','u');assert.equal(await ask('s','u'),null,'hourly cap');
- assert.deepEqual(calls,['http://127.0.0.1:18190/v1/chat/completions','http://127.0.0.1:18190/v1/chat/completions']);
+ assert.deepEqual(calls,['http://127.0.0.1:18199/v1/chat/completions','http://127.0.0.1:18199/v1/chat/completions']);
  assert.ok(bodies[0].max_tokens>=600,'room for the model to reason before answering');
 });
 

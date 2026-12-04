@@ -1,4 +1,4 @@
-"""Draft text: DeepSeek (local, OpenAI-compatible) first, persona fallback bank when it is down.
+"""Draft text: the local model (OpenAI-compatible proxy) first, persona fallback bank when it is down.
 
 generate() returns (draft, source) or (None, reason). A model draft that fails
 validation is retried once with the problems fed back; a second failure skips
@@ -16,7 +16,7 @@ from . import validate
 from .themes import context
 
 SOURCES = Path.home() / 'Development/xhs-analysis/core/llm/sources.json'
-SOURCE_ID = 'xtier-deepseek'
+SOURCE_ID = 'local-auto'  # the local model proxy: whatever model hpc serves (xhs-analysis core/llm/local_proxy.py)
 
 
 class LLMUnavailable(Exception):
@@ -27,7 +27,7 @@ def llm_config(sources=SOURCES, source_id=SOURCE_ID):
     try:
         src = json.loads(Path(sources).read_text(encoding='utf-8'))[source_id]
     except (OSError, ValueError, KeyError):
-        src = {'base_url': 'http://127.0.0.1:18190', 'model': 'DeepSeek-V4.1-Flash-1017'}
+        src = {'base_url': 'http://127.0.0.1:18199', 'model': 'local'}
     url = os.environ.get(src.get('url_env') or '', '') or src['base_url']
     return {'base_url': url.rstrip('/'), 'model': src['model']}
 

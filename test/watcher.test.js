@@ -11,7 +11,7 @@ function setup(t,{local=true}={}){
  const runtime=path.join(dir,'runtime'),analysis=path.join(dir,'analysis');
  fs.mkdirSync(runtime,{recursive:true});fs.mkdirSync(path.join(analysis,'runtime'),{recursive:true});fs.mkdirSync(path.join(analysis,'core','llm'),{recursive:true});
  fs.writeFileSync(path.join(analysis,'runtime','llm-settings.json'),JSON.stringify({pipeline:'x',agent:'x'}));
- fs.writeFileSync(path.join(analysis,'core','llm','sources.json'),JSON.stringify({x:{provider:local?'local':'deepseek',model:'M',base_url:'http://127.0.0.1:18190'}}));
+ fs.writeFileSync(path.join(analysis,'core','llm','sources.json'),JSON.stringify({x:{provider:local?'local':'deepseek',model:'M',base_url:'http://127.0.0.1:18199'}}));
  fs.writeFileSync(path.join(analysis,'.env'),'FEISHU_APP_ID=app\nPIPELINE_AGENT_APP_SECRET=secret\nFEISHU_CHAT_ID=chat\n');
  let now=Date.UTC(2026,10,27,8);
  const store=new Store(path.join(runtime,'queue.db'),{now:()=>now});
@@ -35,7 +35,7 @@ test('a detection is journaled with its preceding sequence and analysed only by 
  assert.equal(incident.code,'XHS_ACCESS_RESTRICTED');assert.equal(incident.sequence.items.length,1);
  assert.equal(incident.sequence.input_counts.swipe,1);assert.match(incident.analysis,/트리거/);
  const llm=f.calls.find(c=>c.url.includes('chat/completions'));
- assert.equal(llm.url,'http://127.0.0.1:18190/v1/chat/completions');assert.equal(llm.body.model,'M');
+ assert.equal(llm.url,'http://127.0.0.1:18199/v1/chat/completions');assert.equal(llm.body.model,'M');
  assert.match(fs.readFileSync(path.join(f.runtime,'watcher','journal.md'),'utf8'),/XHS_ACCESS_RESTRICTED/);
  await w.cycle();
  assert.equal(fs.readFileSync(path.join(f.runtime,'watcher','incidents.jsonl'),'utf8').trim().split('\n').length,1,'cursor prevents repeats');
