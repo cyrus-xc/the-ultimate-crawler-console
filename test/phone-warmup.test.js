@@ -151,12 +151,21 @@ test('a post still opening after the tap is read again before browsing gives up'
  assert.ok(f.actions.some(a=>a[0]==='dwell'&&a[1]===4000),'the photo was viewed');
 });
 
-test('a page that never shows a post fails as a screen miss and keeps what it showed',async()=>{
- const odd=()=>[n('Unknown sheet')];
- const f=browser([home('图文'),home('图文'),odd(),odd(),odd()],[0]);
- await assert.rejects(f.browse(),error=>error.code==='WARMUP_POST_UNCONFIRMED');
+test('an odd page after a tap is recorded, left for the feed, and another post is opened',async()=>{
+ const odd=()=>[n('精选视频·收录内容')];
+ const f=browser([home('图文'),home('图文'),odd(),odd(),odd(),home('图文'),home('图文'),post()],[0,0,.5,.5]);
+ await assert.rejects(f.browse(),error=>error===f.stopped);
  const incident=f.actions.find(a=>a[0]==='incident')?.[1];
- assert.equal(incident.kind,'warmup_post_unconfirmed');assert.deepEqual(incident.labels,['Unknown sheet']);
+ assert.equal(incident.kind,'warmup_post_unconfirmed');assert.deepEqual(incident.labels,['精选视频·收录内容']);
+ assert.ok(f.actions.some(a=>a[0]==='input'&&a[1]==='keyevent'&&a[2]==='4'),'backed out');
+ assert.ok(f.actions.some(a=>a[0]==='dwell'&&a[1]===4000),'the next post was viewed');
+});
+
+test('three odd pages in a row fail the session as a screen miss',async()=>{
+ const odd=()=>[n('Unknown sheet')],round=()=>[home('图文'),odd(),odd(),odd(),home('图文')];
+ const f=browser([home('图文'),...round(),...round(),home('图文'),odd(),odd(),odd()],[0,0,0]);
+ await assert.rejects(f.browse(),error=>error.code==='WARMUP_POST_UNCONFIRMED');
+ assert.equal(f.actions.filter(a=>a[0]==='incident').length,3);
 });
 
 test('a platform restriction stops browsing before any tap or swipe',async()=>{

@@ -123,7 +123,7 @@ async function browseFeed(adb,{guard,dwell,random,motion=Math.random,likeOk=()=>
  await nav.shell('monkey','-p',XHS,'-c','android.intent.category.LAUNCHER','1');
  await adb.wait(500);
  await returnToFeed(await ui());
- let empty=0;
+ let empty=0,unplaced=0;
  for(;;){
   let nodes=await ui();
   // A swipe can land on a tab switch, an animation or a sheet: go back to
@@ -144,6 +144,7 @@ async function browseFeed(adb,{guard,dwell,random,motion=Math.random,likeOk=()=>
    await adb.wait(600+Math.round(motion()*600));nodes=await ui();
   }
   if(video(nodes)||card.kind==='视频'){
+   unplaced=0;
    const onVideo=()=>!feed(nodes)&&(video(nodes)||detail(nodes));
    while(onVideo()){
     await dwell(duration(3,15));
@@ -163,8 +164,12 @@ async function browseFeed(adb,{guard,dwell,random,motion=Math.random,likeOk=()=>
    // Keep what the page showed, so the next layout change is fixed from evidence.
    adb.logIncident?.({kind:'warmup_post_unconfirmed',card:card.kind,labels:nodes.map(label).filter(Boolean).slice(0,30),
     classes:[...new Set(nodes.map(n=>String(n.class||'').split('.').pop()).filter(Boolean))].slice(0,20)});
-   fail('WARMUP_POST_UNCONFIRMED');
+   // One odd page (the RED curated-video sheet, OPPO 12-04 15:43) is left the
+   // way a person would: back to the feed, another post. Three in a row fail.
+   if(++unplaced>=3)fail('WARMUP_POST_UNCONFIRMED');
+   await swipe(await returnToFeed(nodes));continue;
   }
+  unplaced=0;
   const media=image(nodes);
   if(!media)fail('WARMUP_IMAGE_UNCONFIRMED');
   await swipe(nodes,{across:media});
