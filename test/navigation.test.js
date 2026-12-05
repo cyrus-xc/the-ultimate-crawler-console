@@ -4,7 +4,7 @@ const {XhsNavigation}=require('../adapters/xhs-phone/navigation');
 const node=(text,kind='android.widget.TextView')=>({text,class:kind,center:[20,30]});
 const quickGeneral=()=>({...node('综合'),center:[20,5],selected:'true'});
 test('obfuscated resource IDs do not prevent label-driven search input',async()=>{
- const views=[[node('搜索')],[node('','android.widget.EditText')],[node('旧词','android.widget.EditText')],[node('咖啡','android.widget.EditText')]];const commands=[];let guards=0,clipboard;
+ const submit=()=>node('搜索','android.widget.Button');const views=[[node('搜索')],[node('','android.widget.EditText'),submit()],[node('旧词','android.widget.EditText'),submit()],[node('咖啡','android.widget.EditText'),submit()]];const commands=[];let guards=0,clipboard;
  const adb={ui:async()=>views.shift(),shell:async(...a)=>commands.push(a),tap:async n=>commands.push(['tap',n.text]),wait:async()=>{}};
  const nav=new XhsNavigation(adb,{guard:()=>{guards++;},writeClipboard:async(a,value)=>{clipboard=value;}});await nav.search('咖啡');
  assert.equal(clipboard,'咖啡');assert.deepEqual(commands.at(-1),['input','keyevent','66']);assert.ok(guards>5);
@@ -39,12 +39,12 @@ test('latest shortcut is bypassed in favor of chronological menu sort',async()=>
 test('query control is re-resolved if first tap only dismisses a filter sheet',async()=>{
  const control=(text,x)=>({...node(text),center:[x,30],height:20,clickable:'true'});
  const query=control('旧词',50);const tree=[control('返回',10),query,control('全部删除',80),control('搜索',100)];
- const views=[tree,tree,[node('','android.widget.EditText')],[node('','android.widget.EditText')],[node('咖啡','android.widget.EditText')]];
+ const views=[tree,tree,[node('','android.widget.EditText'),node('搜索','android.widget.Button')],[node('','android.widget.EditText'),node('搜索','android.widget.Button')],[node('咖啡','android.widget.EditText'),node('搜索','android.widget.Button')]];
  const taps=[];const nav=new XhsNavigation({ui:async()=>views.shift(),shell:async()=>{},tap:async n=>taps.push(n),wait:async()=>{}},{guard:()=>{},writeClipboard:async()=>{}});
  await nav.search('咖啡');assert.equal(taps[0],query);assert.equal(taps[1],query);
 });
 test('search returns from a previous detail by normal Back navigation',async()=>{
- const views=[[node('A previous post')],[node('搜索')],[node('','android.widget.EditText')],[node('','android.widget.EditText')],[node('咖啡','android.widget.EditText')]],commands=[];
+ const views=[[node('A previous post')],[node('搜索')],[node('','android.widget.EditText'),node('搜索','android.widget.Button')],[node('','android.widget.EditText'),node('搜索','android.widget.Button')],[node('咖啡','android.widget.EditText'),node('搜索','android.widget.Button')]],commands=[];
  const nav=new XhsNavigation({ui:async()=>views.shift(),shell:async(...a)=>commands.push(a),tap:async()=>{},wait:async()=>{}},{guard:()=>{},writeClipboard:async()=>{}});
  await nav.search('咖啡');assert.ok(commands.some(a=>a.join(' ')==='input keyevent 4'));
 });
@@ -206,5 +206,34 @@ test('a missing search filter control is recorded with what the screen showed',a
   assert.ok(log.indexOf('input keyevent 4')<log.indexOf('tap 搜索'),'Back off the note first');
   assert.ok(log.indexOf('tap 搜索')<log.indexOf('clipboard'),'the query is written only once the search box shows');
   assert.equal(log.at(-1),'input keyevent 66');
+ });
+}
+
+// OPPO 12-06 06:39: on a playing video note (real dump) XHS held a hidden
+// EditText in the top bar (the phone tapped it at 510,240; its label was 71
+// characters); the query was pasted there and no search box was left.
+{
+ const fs=require('node:fs'),path=require('node:path');
+ const {nodesFromXml}=require('../android/android_adb');
+ const real=name=>nodesFromXml(fs.readFileSync(path.join(__dirname,'fixtures','xhs-phone-social',name+'.xml'),'utf8'));
+ const hidden={class:'android.widget.EditText',text:'说点什么，让大家都听到你的声音～发条友善的评论吧，你的每一句话都很重要哦，期待你的精彩发言啦啦啦啦啦啦啦啦啦啦啦啦啦啦',bounds:'[0,190][1020,290]',center:[510,240],width:1020,height:100,enabled:'true'};
+ test('a video note with a hidden top EditText is not the search page: its 搜索 icon is tapped first',async()=>{
+  const typed=()=>real('search_input').map(n=>/EditText$/.test(n.class)?{...n,text:'搜索, 咖啡'}:n);
+  const views=[[...real('note_video_detail'),hidden],real('search_input'),real('search_input'),typed()];
+  const log=[];let clipboard=null;
+  const adb={serial:'c7dee0b3',ui:async()=>views.shift(),shell:async(...a)=>log.push(a.join(' ')),tap:async n=>log.push('tap '+(n.text||n['content-desc'])),wait:async()=>{}};
+  const nav=new XhsNavigation(adb,{guard:()=>{},writeClipboard:async(a,value)=>{clipboard=value;log.push('clipboard');}});
+  await nav.search('咖啡');
+  assert.equal(clipboard,'咖啡');
+  assert.ok(log.indexOf('tap 搜索')>=0&&log.indexOf('tap 搜索')<log.indexOf('clipboard'));
+  assert.equal(log.some(e=>e.startsWith('tap 说点什么')),false,'the hidden box is never typed into');
+ });
+ test('a search box gone after relaunch stops with what the screen showed',async()=>{
+  const views=[real('search_input'),[...real('note_video_detail'),hidden]];const incidents=[];
+  const adb={serial:'c7dee0b3',ui:async()=>views.shift(),shell:async()=>{},tap:async()=>{},wait:async()=>{},logIncident:e=>incidents.push(e)};
+  const nav=new XhsNavigation(adb,{guard:()=>{},writeClipboard:async()=>{}});
+  await assert.rejects(nav.search('咖啡'),{code:'SEARCH_INPUT_UNAVAILABLE'});
+  assert.equal(incidents[0].kind,'control_miss');assert.equal(incidents[0].role,'search.input');
+  assert.ok(incidents[0].nodes.some(n=>n.c==='EditText'&&n.y===240));
  });
 }
