@@ -8,6 +8,12 @@ const path=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
 const {problem}=require('./contract');
 const VERSION='3.3.3',SHA256='7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0';
+// The console watches phones through ROCK-HOUSE, whose outbound link carries
+// about 3.3 Mbps (measured 12-05). At 4 Mbps / 30 fps one phone alone outran it,
+// the viewer backlog passed 2 MB and the stream was cut within a minute; two
+// phones at these settings stay under 2 Mbps. Resolution stays native: group
+// control taps in screen pixels taken from the video size.
+const VIDEO_BIT_RATE=1000000,MAX_FPS=20;
 // One owned encoder and forward per device. Closing the video socket ends the
 // server; the PID fallback is guarded by this invocation's unique classpath.
 const quote=text=>"'"+String(text).replace(/'/g,"'\\''")+"'";
@@ -32,7 +38,7 @@ async function startVideo(serial,{adbPath='adb',serverPath=process.env.CRAWLER_S
   signal?.throwIfAborted();await adb(['push',serverPath,remote]);signal?.throwIfAborted();
   port=(await adb(['forward','tcp:0','localabstract:scrcpy_'+scid])).stdout.trim();
   if(!/^\d+$/.test(port))throw Error('invalid forward');
-  const server=`echo CONSOLE_PID=$$; CLASSPATH=${remote} exec app_process / com.genymobile.scrcpy.Server ${VERSION} scid=${scid} tunnel_forward=true audio=false control=${control} cleanup=false power_on=false clipboard_autosync=false send_device_meta=false send_dummy_byte=${control} video_codec=h264 max_fps=30 video_bit_rate=4000000 video_codec_options=i-frame-interval=1`;
+  const server=`echo CONSOLE_PID=$$; CLASSPATH=${remote} exec app_process / com.genymobile.scrcpy.Server ${VERSION} scid=${scid} tunnel_forward=true audio=false control=${control} cleanup=false power_on=false clipboard_autosync=false send_device_meta=false send_dummy_byte=${control} video_codec=h264 max_fps=${MAX_FPS} video_bit_rate=${VIDEO_BIT_RATE} video_codec_options=i-frame-interval=1`;
   child=spawn(adbPath,['-s',serial,'shell',root?'su -c '+quote(server):server],{stdio:['ignore','pipe','pipe']});
   let exited=false,output='';child.on('error',()=>{exited=true;});child.on('exit',()=>{exited=true;socket?.destroy();});
   child.stdout.on('data',chunk=>{output=(output+chunk.toString()).slice(-4096);const m=output.match(/CONSOLE_PID=(\d+)/);if(m)pid=m[1];});child.stderr.resume();
@@ -73,4 +79,4 @@ function touchMessage(action,x,y,width,height){
  b.writeUInt16BE(action==='up'?0:0xffff,22);b.writeUInt32BE(0,24);b.writeUInt32BE(0,28);
  return b;
 }
-module.exports={startVideo,touchMessage,VERSION,SHA256};
+module.exports={startVideo,touchMessage,VERSION,SHA256,VIDEO_BIT_RATE,MAX_FPS};

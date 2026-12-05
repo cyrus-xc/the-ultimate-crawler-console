@@ -59,3 +59,10 @@ test('a phone without a control socket still streams video',async t=>{
  assert.equal(r.data.length,1);
  assert.throws(()=>display.touch('android:a',[{a:'down',x:.5,y:.5,t:0}]),{code:'TOUCH_UNAVAILABLE'});
 });
+// 12-05: ROCK-HOUSE carries ~3.3 Mbps out; two phones at 4 Mbps were cut within a minute.
+test('two console streams fit the ROCK-HOUSE link and sessions report the encoder fps',t=>{
+ const {VIDEO_BIT_RATE,MAX_FPS}=require('../service/scrcpy_video');
+ assert.ok(2*VIDEO_BIT_RATE<=2500000,'two phones must stay well under 3.3 Mbps');
+ const display=new DisplaySessions(store,{start:async()=>{throw Error('unused');}});t.after(()=>display.close());
+ assert.equal(display.open('android:a','a').max_fps,MAX_FPS);
+});

@@ -1,7 +1,7 @@
 'use strict';
 const {randomUUID}=require('node:crypto');
 const {problem}=require('./contract');
-const {startVideo,touchMessage}=require('./scrcpy_video');
+const {startVideo,touchMessage,MAX_FPS}=require('./scrcpy_video');
 const {execFile}=require('node:child_process');
 const MAX_PACKET=12*1024*1024;
 class DisplaySessions {
@@ -17,7 +17,7 @@ class DisplaySessions {
   const device=this.store.devices().find(d=>d.id===deviceId&&d.kind==='android');
   if(!device||!/^[-\w.:]+$/.test(device.serial||''))throw problem('ANDROID_DEVICE_REQUIRED',409);
   if(this.sessions.size>=32)throw problem('DISPLAY_CAPACITY',429);
-  const id=randomUUID();this.sessions.set(id,{device,scope,expires:this.now()+this.ttlMs});return {id,expires_in_ms:this.ttlMs,format:'scrcpy-h264',max_fps:30};
+  const id=randomUUID();this.sessions.set(id,{device,scope,expires:this.now()+this.ttlMs});return {id,expires_in_ms:this.ttlMs,format:'scrcpy-h264',max_fps:MAX_FPS};
  }
  get(id,scope){const s=this.sessions.get(id);if(!s||s.scope!==scope||s.expires<=this.now())throw problem('DISPLAY_EXPIRED',410);return s;}
  async stream(id,scope,res){
