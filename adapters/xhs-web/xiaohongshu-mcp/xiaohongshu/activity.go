@@ -77,7 +77,7 @@ func BrowseExplore(ctx context.Context, page *rod.Page, seconds, opens int) (map
 			if up {
 				dy = -dy
 			}
-			if err := page.Mouse.Scroll(0, dy, 1); err != nil {
+			if err := Wheel(ctx, page, dy, 1); err != nil {
 				return nil, err
 			}
 			time.Sleep(time.Duration(60+rand.Intn(120)) * time.Millisecond)
@@ -115,7 +115,7 @@ func readExploreNote(ctx context.Context, page *rod.Page, skip []string) (string
 	// Read the note: a pause, a scroll through the text and some comments.
 	humanize.Delay(ctx, humanize.Reading)
 	for i, n := 0, 1+rand.Intn(4); i < n; i++ {
-		_ = page.Mouse.Scroll(0, 200+rand.Float64()*350, 1)
+		_ = Wheel(ctx, page, 200+rand.Float64()*350, 1)
 		humanize.Delay(ctx, humanize.BetweenScroll)
 		humanize.Delay(ctx, humanize.Reading)
 	}
@@ -148,7 +148,7 @@ func followButton(ctx context.Context, page *rod.Page) (*rod.Element, error) {
 	}
 	if r, err := b.Eval(`function(){return this.getBoundingClientRect().top-innerHeight*(0.25+Math.random()*0.15)}`); err == nil {
 		logrus.Infof("[activity] follow button outside the viewport; scrolling %.0f px to it", r.Value.Num())
-		_ = page.Context(ctx).Mouse.Scroll(0, r.Value.Num(), 2)
+		_ = Wheel(ctx, page, r.Value.Num(), 2)
 		humanize.Delay(ctx, humanize.BetweenScroll)
 	}
 	b, err = page.Context(ctx).Timeout(3 * time.Second).ElementByJS(rod.Eval(followButtonJS, true))
@@ -170,13 +170,13 @@ func FollowUser(ctx context.Context, page *rod.Page, uid, token string) (string,
 	// A person looks at the profile before deciding.
 	humanize.Delay(ctx, humanize.Reading)
 	down := 250 + rand.Float64()*300
-	_ = page.Context(ctx).Mouse.Scroll(0, down, 1)
+	_ = Wheel(ctx, page, down, 1)
 	humanize.Delay(ctx, humanize.Reading)
 	// Back up to the header, a little past where the page began (the top stops
 	// it). Going up by a fresh random amount left the page lower than it began
 	// half the time, the button above the viewport: FOLLOW_BUTTON_NOT_FOUND on
 	// 3 of 6 web follows (12-04).
-	_ = page.Context(ctx).Mouse.Scroll(0, -(down + 40 + rand.Float64()*160), 1)
+	_ = Wheel(ctx, page, -(down + 40 + rand.Float64()*160), 1)
 	humanize.Delay(ctx, humanize.BetweenScroll)
 	button, err := followButton(ctx, page)
 	if err != nil {

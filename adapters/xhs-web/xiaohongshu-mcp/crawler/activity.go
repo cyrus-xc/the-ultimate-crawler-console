@@ -67,12 +67,35 @@ func (r PublishRequest) Validate(root string) error {
 	return nil
 }
 
+// activityTab returns the activity's own tab, in front. Opening a tab gets the
+// same 25 s window as a read's (it had the whole 16 min of a browse), and a
+// reused tab is brought to the front: behind the tab of the read just before,
+// it answered no input and the browse hung until the service killed the
+// session (5 times, 12-04..12-06, always 1-3 reads after the last browse).
 func (e *Engine) activityTab(ctx context.Context, key string) (*rod.Page, func()) {
 	e.ensureBrowser()
 	e.mu.Lock()
-	page := e.page(ctx, key)
+	_, reused := e.tabs[key]
 	e.busy[key] = true
+	openCtx, openCancel := context.WithTimeout(ctx, BrowserResponseTimeout)
+	var page *rod.Page
+	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				delete(e.busy, key)
+				e.mu.Unlock()
+				openCancel()
+				panic(v)
+			}
+		}()
+		page = e.page(openCtx, key)
+	}()
+	openCancel()
 	e.mu.Unlock()
+	if err := xiaohongshu.BringToFront(ctx, page); err != nil {
+		logrus.Warnf("[activity] tab %s not brought to front: %v", key, err)
+	}
+	logrus.Infof("[activity] start key=%s reused=%v", key, reused)
 	return page, func() {
 		e.mu.Lock()
 		e.busy[key] = false
