@@ -97,10 +97,7 @@
         "android:c7dee0b3": {
           "daily_cap": 120,
           "hourly_cap": 40,
-          "exclude_ops": [
-            "search.posts"
-          ],
-          "why": "caps: VERIFICATION_REQUIRED 12-01 07:38; search: QUICK_FILTER_RESET_UNAVAILABLE 9 of 11 misses (12-01..12-05) until the GM1910 search page is fixed"
+          "why": "caps: VERIFICATION_REQUIRED 12-01 07:38; search back on 12-06 after the GM1910 search fixes (live OPPO search 07:40 passed)"
         }
       },
       "probation": {}

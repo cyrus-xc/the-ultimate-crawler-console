@@ -440,19 +440,21 @@ test('a list end that does not move is given time to load before the next scroll
  assert.equal(f.commands.filter(c=>c[1]==='swipe').length,3);
 });
 
-// 12-05: each account has its own caps, and OPPO takes no search until its
-// search page (QUICK_FILTER_RESET_UNAVAILABLE, 9 of 11 misses) is fixed.
+// 12-05: each account has its own caps. OPPO took no search until its search
+// page was fixed; a live OPPO search passed on 12-06 07:40 and it searches again.
 test('each phone has its own day/hour caps and excluded operations; probation lowers them further',t=>{
  const live=profile.android.devices;
  assert.equal(live[REDMI].daily_cap,200,'the live config caps the Redmi at 200 a day');
  assert.equal(live[ONEPLUS].daily_cap,120,'and OPPO at 120');
- assert.deepEqual(live[ONEPLUS].exclude_ops,['search.posts'],'OPPO takes no search');
+ assert.equal(live[ONEPLUS].exclude_ops,undefined,'OPPO searches again');
  const f=pacing(t,afternoon,{devices:live});
  assert.equal(f.pacer.settings(REDMI).daily_cap,200);assert.equal(f.pacer.settings(ONEPLUS).daily_cap,120);
  assert.equal(f.pacer.settings(ONEPLUS).hourly_cap,40);assert.equal(f.pacer.settings('web:xhs:default').daily_cap,100,'web keeps its own');
- assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true);assert.equal(f.pacer.excludes(ONEPLUS,'profile.posts'),false);
- assert.equal(f.pacer.excludes(REDMI,'search.posts'),false);
- assert.equal(f.pacer.excludes(ONEPLUS,'search.posts',undefined,{pinned:true}),false,'a request pinned to OPPO (a test of the fix) still runs');
+ assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),false);assert.equal(f.pacer.excludes(REDMI,'search.posts'),false);
+ // A device's excluded operation (how OPPO was held back) still works.
+ const held=pacing(t,afternoon,{devices:{...live,[ONEPLUS]:{...live[ONEPLUS],exclude_ops:['search.posts']}}});
+ assert.equal(held.pacer.excludes(ONEPLUS,'search.posts'),true);assert.equal(held.pacer.excludes(ONEPLUS,'profile.posts'),false);
+ assert.equal(held.pacer.excludes(ONEPLUS,'search.posts',undefined,{pinned:true}),false,'a request pinned to the device (a test of the fix) still runs');
  for(let i=0;i<200;i++)f.pacer.started(REDMI,'profile.posts');
  assert.equal(f.pacer.state(REDMI).state,'daily_cap','200 a day at most');
  const until=new Date(afternoon+DAY).toISOString();
