@@ -139,6 +139,12 @@
       },
       "sleep_jitter_min": 20,
       "sleep_shift_min": 80,
+      "rate": {
+        "why": "12-06: web read 12 profiles in 4-5 minutes, then waited out the hour; reads are now spread over the hour like the phones' (2-8 min apart at speed 1)",
+        "ops": ["profile.get", "profile.posts"],
+        "per_hour": 12,
+        "spread": [0.4, 1.6]
+      },
       "speed": {
         "why": "12-06: ceiling 1.5 (was 3); clean days stop raising the pace there, so volume never creeps toward a verification",
         "step": 0.05,

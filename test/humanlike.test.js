@@ -216,6 +216,27 @@ test('profile reads never exceed 60 x speed level in any rolling hour and are sp
  assert.ok(g.pacer.state(REDMI).until-g.now()<=30000);
 });
 
+test('web profile reads are spread over the hour, not read 12 at a time',t=>{
+ const f=pacing(t,afternoon,{speed:true}),WEB='web:xhs:default';f.at(afternoon+60000);
+ const live=profile.web.rate;
+ assert.deepEqual(live.ops,['profile.get','profile.posts']);assert.equal(live.per_hour,12);
+ const starts=[];
+ while(f.now()<afternoon+4*HOUR){
+  const st=f.pacer.state(WEB);
+  if(st.state!=='ready'){f.at(Math.max(st.until,f.now()+1000));continue;}
+  starts.push(f.now());f.pacer.started(WEB,'profile.posts');f.at(f.now()+10000);f.pacer.finished(WEB,null,f.now(),'profile.posts');
+ }
+ const pace=f.pacer.pace(WEB,f.now()),least=HOUR/12*0.4/pace;
+ for(let i=1;i<starts.length;i++)assert.ok(starts[i]-starts[i-1]>=least-1,'reads '+((starts[i]-starts[i-1])/1000).toFixed(0)+'s apart at '+i);
+ for(const s of starts)assert.ok(starts.filter(x=>x>=s&&x<s+HOUR).length<=12,'rolling hour within the web cap');
+ for(const s of starts)assert.ok(starts.filter(x=>x>=s&&x<s+10*MIN).length<=Math.ceil(10*MIN/least),'no 10-minute run');
+ const perHour=starts.length/4;
+ assert.ok(perHour>=8&&perHour<=12,'still reads at a useful pace: '+perHour.toFixed(1)+'/h');
+ // Searches keep their own spacing, not the profile rate.
+ const g=pacing(t,afternoon);g.at(afternoon+60000);g.pacer.started(WEB,'search.posts');g.pacer.finished(WEB,null,g.now(),'search.posts');
+ assert.ok(g.pacer.state(WEB).until-g.now()<=60000);
+});
+
 test('pacing state survives a restart of the service',t=>{
  const f=pacing(t,afternoon);f.at(afternoon+60000);
  f.pacer.started(REDMI);f.pacer.finished(REDMI,'VERIFICATION_REQUIRED');
