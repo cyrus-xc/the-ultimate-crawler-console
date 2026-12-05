@@ -360,6 +360,22 @@ test('a phone on probation has lower day/hour caps and takes no search until the
  assert.equal(f.pacer.settings(ONEPLUS).daily_cap,400);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),false,'back to normal after the probation');
 });
 
+// 12-05: web search back as a fallback, with its own small day/hour caps.
+test('web search stops at its own hourly and daily caps; other web reads go on',t=>{
+ const f=pacing(t,afternoon),WEB='web:xhs:default';
+ assert.deepEqual(f.pacer.opCap(WEB,'search.posts'),profile.web.op_caps['search.posts'],'the live config caps web search');
+ f.pacer.profile.web.op_caps={'search.posts':{daily:5,hourly:2}};
+ f.pacer.started(WEB,'search.posts');f.pacer.started(WEB,'profile.posts');
+ assert.equal(f.pacer.excludes(WEB,'search.posts'),false);
+ f.pacer.started(WEB,'search.posts');
+ assert.equal(f.pacer.excludes(WEB,'search.posts'),true,'2 an hour');
+ assert.equal(f.pacer.excludes(WEB,'profile.posts'),false);assert.equal(f.pacer.excludes(REDMI,'search.posts'),false,'phones are not capped');
+ for(const h of [1,2,3]){f.at(afternoon+h*HOUR+MIN);assert.equal(f.pacer.excludes(WEB,'search.posts'),false,`hour ${h}`);f.pacer.started(WEB,'search.posts');}
+ assert.equal(f.pacer.excludes(WEB,'search.posts'),true,'5 a day');
+ f.at(localDay(afternoon)+DAY+12*HOUR);
+ assert.equal(f.pacer.excludes(WEB,'search.posts'),false,'a new day');
+});
+
 test('the worker does not give a probation phone an excluded operation',()=>{
  const store=new Store(':memory:');
  store.register({id:ONEPLUS,kind:'android',serial:'c7dee0b3',capabilities:[{platform:'xiaohongshu',operation:'post.detail'}]});

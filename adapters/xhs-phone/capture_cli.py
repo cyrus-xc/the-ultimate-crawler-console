@@ -4,6 +4,7 @@ import json
 import re
 import sys
 import threading
+import time
 from pathlib import Path
 from ui_capture import UiResponseCapture, CaptureError
 from note_links import valid_note_url
@@ -24,6 +25,41 @@ def load_contract(path, frida_version):
         raise RuntimeError('FRIDA_VERSION_MISMATCH')
     return contract
 
+class AttachError(RuntimeError):
+    """An attachment failure that names its cause in the diagnostics."""
+    def __init__(self, code, cause):
+        super().__init__(code)
+        self.diagnostics = {'exception_type': cause}
+
+PACKAGE_PROBE = "Java.perform(function(){ const app=Java.use('android.app.ActivityThread').currentApplication(); send({package:app ? String(app.getPackageName()) : null}); });"
+
+def app_package(session, timeout=5):
+    """The attached App's package from read-only ActivityThread metadata; None when it has no Application yet."""
+    checked=threading.Event();packages=[]
+    script=session.create_script(PACKAGE_PROBE)
+    def identify(message, data):
+        if message.get('type')=='send':packages.append((message.get('payload') or {}).get('package'))
+        checked.set()
+    script.on('message',identify)
+    try:
+        script.load()
+        return packages[0] if checked.wait(timeout) and packages else None
+    finally:
+        try:script.unload()
+        except Exception:pass
+
+def verify_package(read, expected, first=None, *, tries=4, pause=1.5, sleep=time.sleep):
+    """A just-launched App has no Application object for a moment and reads None:
+    ask again before calling it a mismatch (12-05: the first read after a rest,
+    on both phones, failed APP_MAIN_PROCESS_MISMATCH at attachment)."""
+    package=first if first is not None else read()
+    for attempt in range(tries+1):
+        if package==expected:return
+        if package is not None:raise AttachError('APP_MAIN_PROCESS_MISMATCH','OtherPackage')
+        if attempt==tries:break
+        sleep(pause);package=read()
+    raise AttachError('APP_NOT_READY','ApplicationNotCreated')
+
 def attach(frida, endpoint, pid):
     if not re.fullmatch(r'127\.0\.0\.1:[0-9]{1,5}',endpoint) or pid<=0:
         raise RuntimeError('INVALID_CAPTURE_TARGET')
@@ -35,7 +71,7 @@ def attach(frida, endpoint, pid):
     try:
         return remote.attach(pid)
     except frida.ProcessNotFoundError:
-        raise RuntimeError('APP_MAIN_PROCESS_MISMATCH')
+        raise AttachError('APP_MAIN_PROCESS_MISMATCH','ProcessNotFound')
 
 def run_capture(session, contract, operation_name, values, *, timeout, private_media, read_line):
     """One UI-triggered capture over an attached session (fresh or persistent)."""
@@ -77,18 +113,7 @@ def main():
         session=attach(frida,args.endpoint,args.pid)
         # Frida process display names need not be Android package identifiers.
         # Verify the attached process from read-only Android application metadata.
-        checked=threading.Event();packages=[]
-        identity=session.create_script("Java.perform(function(){ const app=Java.use('android.app.ActivityThread').currentApplication(); send({package:app ? String(app.getPackageName()) : null}); });")
-        def identify(message, data):
-            if message.get('type')=='send':packages.append((message.get('payload') or {}).get('package'))
-            checked.set()
-        identity.on('message',identify)
-        try:
-            identity.load()
-            if not checked.wait(5) or packages!=[contract['package']]:
-                raise RuntimeError('APP_MAIN_PROCESS_MISMATCH')
-        finally:
-            identity.unload()
+        verify_package(lambda:app_package(session),contract['package'])
         stage='capture'
         result=run_capture(session,contract,args.operation,values,timeout=args.timeout,private_media=args.private_media,read_line=sys.stdin.readline)
         emit({'event':'result','result':result})

@@ -17,7 +17,7 @@ import os
 import sys
 import threading
 from pathlib import Path
-from capture_cli import emit, error_event, load_contract, attach, run_capture
+from capture_cli import emit, error_event, load_contract, attach, run_capture, app_package, verify_package
 
 SCRIPT_PATH = Path(__file__).with_name('observe-note-http.js')
 
@@ -85,8 +85,7 @@ def start(frida, contract, endpoint, pid, *, ready_timeout=15):
         raise RuntimeError(first['error'])
     # Frida process names need not be Android package identifiers; the loaded
     # observer read the attached App's package from ActivityThread.
-    if first.get('package') != contract['package']:
-        raise RuntimeError('APP_MAIN_PROCESS_MISMATCH')
+    verify_package(lambda: app_package(session), contract['package'], first=first.get('package'))
     persistent.unload()
     return session, PersistentSession(persistent)
 

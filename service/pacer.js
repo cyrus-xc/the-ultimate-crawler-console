@@ -33,7 +33,7 @@ class Pacer {
     brake_until INTEGER NOT NULL DEFAULT 0, slow_until INTEGER NOT NULL DEFAULT 0,
     last_brake_at INTEGER, stopped_day INTEGER, reason TEXT)`);
   for(const [name,type] of [['run_op','TEXT'],['run_left','INTEGER'],['session_end','INTEGER'],['rest_until','INTEGER'],['hour_start','INTEGER'],['hour_count','INTEGER'],
-   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT']])
+   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT'],['op_times','TEXT']])
    if(!store.db.pragma('table_info(device_pacing)').some(c=>c.name===name))store.db.exec(`ALTER TABLE device_pacing ADD COLUMN ${name} ${type}`);
  }
  // Optional per-operation runs: e.g. at most 10-16 profile visits in a row,
@@ -70,7 +70,20 @@ class Pacer {
  }
  // An operation a device on probation may not take yet (search: both phone
  // verifications came during searches).
- excludes(id,op,now=this.now()){return !!this.probation(id,now)?.exclude_ops?.includes(op);
+ excludes(id,op,now=this.now()){
+  if(this.probation(id,now)?.exclude_ops?.includes(op))return true;
+  const cap=this.opCap(id,op);if(!cap)return false;
+  const times=this.opTimes(id,now)[op]||[];
+  return (cap.daily!=null&&times.filter(t=>t>=localDay(now)).length>=cap.daily)||(cap.hourly!=null&&times.filter(t=>t>now-HOUR).length>=cap.hourly);
+ }
+ // Per-operation day/hour caps (op_caps). Web search went back on 12-05 as a
+ // fallback for resting phones, kept small: 653 web searches on 11-19 drew
+ // 348 verification challenges.
+ opCap(id,op){return op?this.settings(id).op_caps?.[op]||null:null;}
+ opTimes(id,now){
+  let all={};try{all=JSON.parse(this.store.db.prepare('SELECT op_times FROM device_pacing WHERE device_id=?').get(id)?.op_times||'{}');}catch{}
+  const keep=Math.min(localDay(now),now-HOUR);
+  return Object.fromEntries(Object.entries(all).map(([op,times])=>[op,(Array.isArray(times)?times:[]).filter(t=>t>=keep)]));
  }
  row(id,now=this.now()){
   const settings=this.settings(id),day=localDay(now);
@@ -206,6 +219,7 @@ class Pacer {
   if(!row.hour_start||now>=row.hour_start+HOUR)this.store.db.prepare('UPDATE device_pacing SET hour_start=?,hour_count=1 WHERE device_id=?').run(now,id);
   else this.store.db.prepare('UPDATE device_pacing SET hour_count=hour_count+1 WHERE device_id=?').run(id);
   if(this.rateFor(id,op))this.store.db.prepare('UPDATE device_pacing SET rate_times=? WHERE device_id=?').run(JSON.stringify([...this.rateTimes(id,now),now]),id);
+  if(this.opCap(id,op)){const times=this.opTimes(id,now);times[op]=[...(times[op]||[]),now];this.store.db.prepare('UPDATE device_pacing SET op_times=? WHERE device_id=?').run(JSON.stringify(times),id);}
   // A usage session starts with the first item; an old one that ended while
   // the device was idle anyway is simply replaced.
   const {session_min:session,session_off_min:off=[0,0]}=this.settings(id);

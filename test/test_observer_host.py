@@ -4,6 +4,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'adapters/xhs-phone'))
 from observer_host import PersistentScript, PersistentSession, SCRIPT_PATH
 from ui_capture import UiResponseCapture
+from capture_cli import verify_package, AttachError, error_event
 
 N='b'*24
 CONTRACT={'http_method':'GET','path':'/api/sns/v1/note/imagefeed','allowed_hosts':['example.test'],
@@ -53,6 +54,31 @@ class PersistentObserverTests(unittest.TestCase):
     def test_a_different_observer_source_is_refused(self):
         with self.assertRaises(RuntimeError):
             self.session.create_script('Java.perform(function(){})')
+
+class PackageCheckTests(unittest.TestCase):
+    """12-05: a just-launched App read no package and failed APP_MAIN_PROCESS_MISMATCH."""
+    def check(self,reads,first=None):
+        reads=iter(reads);naps=[]
+        verify_package(lambda:next(reads),'com.xingin.xhs',first=first,tries=3,sleep=naps.append)
+        return naps
+
+    def test_an_app_still_starting_is_asked_again(self):
+        self.assertEqual(self.check(['com.xingin.xhs'],first=None),[])
+        self.assertEqual(len(self.check([None,'com.xingin.xhs'],first=None)),1)
+        self.assertEqual(len(self.check([None,'com.xingin.xhs'],first=None)),1)
+        self.assertEqual(self.check([],first='com.xingin.xhs'),[])
+
+    def test_another_package_is_a_mismatch_and_says_so(self):
+        with self.assertRaises(AttachError) as caught:
+            self.check(['com.other'])
+        event=error_event(caught.exception,'attachment')
+        self.assertEqual((event['code'],event['diagnostics']['exception_type'],event['diagnostics']['stage']),
+                         ('APP_MAIN_PROCESS_MISMATCH','OtherPackage','attachment'))
+
+    def test_no_application_after_the_retries_is_not_ready(self):
+        with self.assertRaises(AttachError) as caught:
+            self.check([None,None,None,None])
+        self.assertEqual(error_event(caught.exception,'attachment')['code'],'APP_NOT_READY')
 
 if __name__=='__main__':
     unittest.main()

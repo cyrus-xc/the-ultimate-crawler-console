@@ -117,6 +117,7 @@
       ],
       "daily_cap": 100,
       "hourly_cap": 12,
+      "op_caps": {"search.posts": {"daily": 10, "hourly": 3}},
       "start_stagger_s": [
         5,
         30
