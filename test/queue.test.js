@@ -178,3 +178,19 @@ test('cancelling a paused request cancels its waiting units too',t=>{
  assert.equal(after.state,'cancelled');
  assert.deepEqual(after.units.map(u=>u.state),['cancelled','cancelled'],'no unit left queued under a cancelled request');
 });
+
+// 12-05: dispatch by ID order gave the Redmi every item and left OPPO idle for
+// days. Among free phones the one that worked least in the last 24 hours goes
+// first; phones still go before web.
+test('dispatch prefers the phone that worked least today, phones before web',()=>{
+ const {Store}=require('../service/store');
+ let now=Date.UTC(2026,11,5,6);const store=new Store(':memory:',{now:()=>now});
+ const caps=[{platform:'xiaohongshu',operation:'post.detail'}];
+ for(const [id,kind] of [['android:a','android'],['android:b','android'],['web:xhs:default','web']])store.register({id,kind,...(kind==='android'?{serial:id.slice(8)}:{}),capabilities:caps});
+ const submit=k=>store.submit({schema_version:'crawler.request.v1',idempotency_key:k,platform:'xiaohongshu',operation:'post.detail',effort:'full',targets:[{post_id:k}]});
+ const order=[];
+ for(const k of ['p1','p2','p3','p4']){submit(k);const c=store.claim();order.push(c.device_id);store.commit(c,{done:true});now+=60000;}
+ assert.deepEqual(order,['android:a','android:b','android:a','android:b'],'turns, not always the first ID');
+ now+=25*3600000;submit('p5');assert.equal(store.claim().device_id,'android:a','yesterday no longer counts');
+ store.close();
+});

@@ -13,7 +13,7 @@ const REDMI='android:7e9c701e',ONEPLUS='android:c7dee0b3';
 const profile=loadProfile('human_v1');
 // Usage blocks and speed levels are off unless a test asks for them, so the
 // other pacing rules can be checked at any hour.
-function pacing(t,start,{usage=false,speed=false,random,probation=null}={}){
+function pacing(t,start,{usage=false,speed=false,random,probation=null,devices=null}={}){
  let now=start;const store=new Store(':memory:',{now:()=>now});
  store.register({id:REDMI,kind:'android',serial:'7e9c701e'});store.register({id:ONEPLUS,kind:'android',serial:'c7dee0b3'});
  store.register({id:'web:xhs:default',kind:'web'});
@@ -22,6 +22,8 @@ function pacing(t,start,{usage=false,speed=false,random,probation=null}={}){
  for(const k of ["android","web"]){if(!usage)delete prof[k].usage;if(!speed)delete prof[k].speed;}
  // The live config may hold a dated probation; tests set their own.
  if(probation)prof.android.probation=probation;else delete prof.android.probation;
+ // So may per-device caps and exclusions; tests that check them ask for them.
+ for(const k of ['android','web']){if(devices)prof[k].devices=devices;else delete prof[k].devices;}
  const pacer=new Pacer(store,prof,{now:()=>now,...(random?{random}:{})});
  return {store,pacer,at:value=>{now=value;},now:()=>now};
 }
@@ -435,4 +437,24 @@ test('a list end that does not move is given time to load before the next scroll
  await assert.rejects(nav.nextPage(()=>false,{maxSwipes:12}),{code:'PHONE_PAGE_RESPONSE_UNOBSERVED'});
  assert.deepEqual(waits,[2200,2200,4250,2200],'a 4.25 s wait after the first unchanged screen, then it stops');
  assert.equal(f.commands.filter(c=>c[1]==='swipe').length,3);
+});
+
+// 12-05: each account has its own caps, and OPPO takes no search until its
+// search page (QUICK_FILTER_RESET_UNAVAILABLE, 9 of 11 misses) is fixed.
+test('each phone has its own day/hour caps and excluded operations; probation lowers them further',t=>{
+ const live=profile.android.devices;
+ assert.equal(live[REDMI].daily_cap,200,'the live config caps the Redmi at 200 a day');
+ assert.equal(live[ONEPLUS].daily_cap,120,'and OPPO at 120');
+ assert.deepEqual(live[ONEPLUS].exclude_ops,['search.posts'],'OPPO takes no search');
+ const f=pacing(t,afternoon,{devices:live});
+ assert.equal(f.pacer.settings(REDMI).daily_cap,200);assert.equal(f.pacer.settings(ONEPLUS).daily_cap,120);
+ assert.equal(f.pacer.settings(ONEPLUS).hourly_cap,40);assert.equal(f.pacer.settings('web:xhs:default').daily_cap,100,'web keeps its own');
+ assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true);assert.equal(f.pacer.excludes(ONEPLUS,'profile.posts'),false);
+ assert.equal(f.pacer.excludes(REDMI,'search.posts'),false);
+ for(let i=0;i<200;i++)f.pacer.started(REDMI,'profile.posts');
+ assert.equal(f.pacer.state(REDMI).state,'daily_cap','200 a day at most');
+ const until=new Date(afternoon+DAY).toISOString();
+ const g=pacing(t,afternoon,{devices:live,probation:{[REDMI]:{until,daily_cap:50}}});
+ assert.equal(g.pacer.settings(REDMI).daily_cap,50,'probation is lower still');
+ g.at(afternoon+DAY+MIN);assert.equal(g.pacer.settings(REDMI).daily_cap,200,'then the device cap again');
 });

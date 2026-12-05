@@ -9,6 +9,13 @@ function requireOnline(transport){
 
 const {verifyPhoneIdle}=require('./phone_idle');
 const {PhoneRecoveryLog}=require('./phone_recovery_log');
+// A phone a UI miss left unavailable (an App that ended at attachment, a
+// missing filter control) used to wait for an operator: OPPO sat out 12-05
+// from 18:06 on. It is now repaired on its own, with the same incident check
+// and idle proof as a manual repair, 10, 20, 40 and 80 minutes on; after four
+// tries for one incident it waits for an operator.
+const UI_REPAIR_DELAYS_MS=[10,20,40,80].map(m=>m*60000);
+const UI_REPAIR_CHECK_MS=30000;
 
 class ConnectionRecovery {
  constructor(store,gateway,inventory,{hasDisplay=()=>false,pollMs=1000,retryMs=60000,waitMs=800,attempts=24,sleep=delay,verifyIdle=serial=>verifyPhoneIdle(serial,{adbPath:gateway.adbPath})}={}){
@@ -16,23 +23,24 @@ class ConnectionRecovery {
   this.log=new PhoneRecoveryLog(store);
   this.pending=new Map();
   this.lastAttempt=new Map();
+  this.uiChecked=new Map();
   this.closed=false;
  }
  isRepairing(id){return this.pending.has(id);}
- repair(id,{manual=true}={}){
+ repair(id,{manual=true,uiMiss=null}={}){
   if(this.closed)return Promise.reject(problem('CONNECTION_REPAIR_UNAVAILABLE',503));
   const active=this.pending.get(id);
   if(active)return active;
-  const work=this.attempt(id,manual).finally(()=>this.pending.delete(id));
+  const work=this.attempt(id,manual,uiMiss).finally(()=>this.pending.delete(id));
   this.pending.set(id,work);
   return work;
  }
- async attempt(id,manual){
+ async attempt(id,manual,uiMiss=null){
   const device=this.store.devices().find(d=>d.id===id&&d.kind==='android');
   if(!device)throw problem('ANDROID_DEVICE_REQUIRED',404);
   const schedule=device.quarantined?this.log.schedule(id):null;
-  const entry=this.log.start(id,manual,schedule);
-  try{return await this.reconnect(device,manual,schedule);}
+  const entry=this.log.start(id,manual,schedule,uiMiss?{auto:'ui_miss',failure_seq:uiMiss}:{});
+  try{return await this.reconnect(device,manual,schedule,!!uiMiss);}
   catch(error){
    const code=/^[A-Z][A-Z0-9_]{0,70}$/.test(error.code)?error.code:'CONNECTION_REPAIR_FAILED';
    this.log.failed(entry,code,this.offlineRetry(device));
@@ -46,7 +54,7 @@ class ConnectionRecovery {
  describe(device){
   return this.log.view(device,this.isRepairing(device.id),this.offlineRetry(device));
  }
- async reconnect(device,manual,schedule){
+ async reconnect(device,manual,schedule,uiMiss=false){
   const id=device.id;
   if(this.hasDisplay(id))throw problem('DEVICE_BUSY',409);
   this.gateway.beforeCommand();
@@ -84,7 +92,7 @@ class ConnectionRecovery {
    // A phone left unavailable by a UI-observation failure (first page, next
    // page, blocking overlay) returns to service only after its recorded
    // incident is confirmed and the phone is proven idle.
-   if(manual&&!schedule&&device.health==='unavailable'){
+   if((manual||uiMiss)&&!schedule&&device.health==='unavailable'){
     const failure=this.store.profileFailureForRepair(id);
     if(failure){
      let idle=false;
@@ -131,11 +139,29 @@ class ConnectionRecovery {
     if(this.store.now()>=this.log.schedule(device.id).next)this.repair(device.id,{manual:false}).catch(()=>{});
     continue;
    }
-   if(device.owner||this.inventory.snapshot?.get(device.serial)?.state!=='offline')continue;
+   const state=this.inventory.snapshot?.get(device.serial)?.state;
+   if(device.health==='unavailable'&&!device.owner&&state==='device'){
+    const failure=this.uiMissDue(device);
+    if(failure)this.repair(device.id,{manual:false,uiMiss:failure.seq}).catch(()=>{});
+    continue;
+   }
+   if(device.owner||state!=='offline')continue;
    if(this.store.now()-(this.lastAttempt.get(device.id)??-Infinity)<this.retryMs)continue;
    this.lastAttempt.set(device.id,this.store.now());
    this.repair(device.id,{manual:false}).catch(()=>{});
   }
+ }
+ uiMissDue(device){
+  const now=this.store.now();
+  if(now-(this.uiChecked.get(device.id)??-Infinity)<UI_REPAIR_CHECK_MS)return null;
+  this.uiChecked.set(device.id,now);
+  const failure=this.store.profileFailureForRepair(device.id);
+  if(!failure)return null;
+  const tries=this.store.db.prepare(`SELECT count(*) n,max(created) last FROM events WHERE type='device.repair_started'
+   AND json_extract(payload,'$.device_id')=? AND json_extract(payload,'$.failure_seq')=?`).get(device.id,failure.seq);
+  if(tries.n>=UI_REPAIR_DELAYS_MS.length)return null;
+  const from=tries.n?tries.last:this.store.db.prepare('SELECT created FROM events WHERE seq=?').get(failure.seq)?.created??0;
+  return now>=from+UI_REPAIR_DELAYS_MS[tries.n]?failure:null;
  }
  start(){
   this.timer=setInterval(()=>this.tick(),this.pollMs);

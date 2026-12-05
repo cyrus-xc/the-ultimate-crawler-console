@@ -57,11 +57,18 @@ class Pacer {
  }
  settings(id){
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
-  const base=kind==='android'?this.profile.android:this.profile.web;
-  // Probation after a platform signal (e.g. OPPO's verification on 12-01):
-  // lower day/hour caps until a set time, then the normal settings again.
-  const p=this.probation(id);
-  return p?{...base,...(p.daily_cap?{daily_cap:p.daily_cap}:{}),...(p.hourly_cap?{hourly_cap:p.hourly_cap}:{})}:base;
+  const profile=kind==='android'?this.profile.android:this.profile.web;
+  // Each account's own day/hour caps (devices), then probation after a
+  // platform signal (e.g. OPPO's verification on 12-01): lower caps until a
+  // set time, then the device's own settings again.
+  const caps=o=>o?{...(o.daily_cap?{daily_cap:o.daily_cap}:{}),...(o.hourly_cap?{hourly_cap:o.hourly_cap}:{})}:{};
+  return {...profile,...caps(profile?.devices?.[id]),...caps(this.probation(id))};
+ }
+ // Operations a device does not take until its adapter is fixed there
+ // (devices.<id>.exclude_ops; OPPO's search misses its 重置 control, 12-05).
+ deviceExcludes(id,op){
+  const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
+  return !!(kind==='android'?this.profile.android:this.profile.web)?.devices?.[id]?.exclude_ops?.includes(op);
  }
  probation(id,now=this.now()){
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
@@ -71,7 +78,7 @@ class Pacer {
  // An operation a device on probation may not take yet (search: both phone
  // verifications came during searches).
  excludes(id,op,now=this.now()){
-  if(this.probation(id,now)?.exclude_ops?.includes(op))return true;
+  if(this.probation(id,now)?.exclude_ops?.includes(op)||this.deviceExcludes(id,op))return true;
   const cap=this.opCap(id,op);if(!cap)return false;
   if(now<(this.opNext(id)[op]||0))return true;
   const times=this.opTimes(id,now)[op]||[];

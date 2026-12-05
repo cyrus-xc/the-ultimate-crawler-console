@@ -58,6 +58,7 @@ class Store {
 
     `);
     this.db.exec("CREATE INDEX IF NOT EXISTS events_device_seq ON events(json_extract(payload,'$.device_id'),seq) WHERE json_extract(payload,'$.device_id') IS NOT NULL");
+    this.db.exec("CREATE INDEX IF NOT EXISTS attempts_started ON attempts(started)");
     this.tx(()=>{
       for(const [name,type] of [['phase',"TEXT NOT NULL DEFAULT 'page'"],['subject_id','TEXT'],['capture_share','INTEGER']]){
         if(!this.db.prepare('PRAGMA table_info(decisions)').all().some(c=>c.name===name))this.db.exec(`ALTER TABLE decisions ADD COLUMN ${name} ${type}`);
@@ -145,8 +146,14 @@ class Store {
       this.event(null,'device.presence',{device_id:deviceId,present});
     });
   }
-  // Dispatch policy v1: prefer available phones; retain stable ID order within each kind.
-  preferredDevices(devices) {return [...devices].sort((a,b)=>(a.kind==='android'?0:1)-(b.kind==='android'?0:1)||a.id.localeCompare(b.id));}
+  // Dispatch policy v2: phones first; within a kind the device that has worked
+  // least in the last 24 hours, then stable ID order. (v1 was ID order alone:
+  // Redmi took every item and OPPO sat idle for days, 12-01 to 12-05.)
+  preferredDevices(devices) {
+    if(devices.length<2)return [...devices];
+    const used=new Map(this.db.prepare('SELECT device_id,count(*) n FROM attempts WHERE started>=? GROUP BY device_id').all(this.now()-86400000).map(r=>[r.device_id,r.n]));
+    return [...devices].sort((a,b)=>(a.kind==='android'?0:1)-(b.kind==='android'?0:1)||(used.get(a.id)||0)-(used.get(b.id)||0)||a.id.localeCompare(b.id));
+  }
   compatible(d,p) {
     return (!p.params.native_request?.representation||d.kind===(p.params.native_request.representation==='ui_identity'?'android':'web')) && p.routing.kinds.includes(d.kind) && (!p.routing.device_ids.length||p.routing.device_ids.includes(d.id)) &&
       d.capabilities.some(c=>c.platform===p.platform&&c.operation===p.operation && (p.params.native_request?.kind!=='location_page'||(c.native_kinds||[]).includes('location_page')) && (p.params.native_request?.representation==='ui_identity'?(c.representations||[]).includes('ui_identity'):(!c.representations||c.representations.includes(p.params.native_request?.representation))) &&

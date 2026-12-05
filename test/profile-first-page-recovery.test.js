@@ -156,6 +156,50 @@ test('manual repair preserves missing proof, platform faults, and newer incident
  }
 });
 
+// 12-05 18:06: an App that ended at attachment left OPPO unavailable until an
+// operator repaired it; it sat out the evening. Such a phone is now repaired on
+// its own, with the same incident check and idle proof, at 10, 20, 40 and 80
+// minutes; after four tries it waits for an operator.
+test('a phone a UI miss left unavailable is repaired on its own on a backoff, then waits for an operator',async t=>{
+ const f=setup(t);savedFailure(f);
+ const failedAt=f.store.events(f.request.id).find(e=>e.type==='unit.failed').created;
+ let now=failedAt,idle=false,checks=0;f.store.now=()=>now;
+ const repair=repairService(t,f,async()=>{checks++;return idle;});
+ repair.inventory.snapshot=new Map([['one',{serial:'one',state:'device'}]]);
+ const tick=async at=>{now=at;repair.uiChecked.clear();repair.tick();await repair.pending.get(phone);};
+ const M=60000;
+ await tick(failedAt+9*M);assert.equal(checks,0,'not before 10 minutes');
+ await tick(failedAt+10*M);assert.equal(checks,1);assert.equal(f.device().health,'unavailable','no idle proof, still out');
+ assert.equal(f.device().owner,null);
+ await tick(failedAt+29*M);assert.equal(checks,1,'next after 20 more minutes');
+ await tick(failedAt+30*M);assert.equal(checks,2);
+ await tick(failedAt+70*M);assert.equal(checks,3);
+ await tick(failedAt+150*M);assert.equal(checks,4);
+ await tick(failedAt+600*M);assert.equal(checks,4,'four tries, then an operator');
+ const started=f.store.events(null).filter(e=>e.type==='device.repair_started');
+ assert.equal(started.length,4);assert.ok(started.every(e=>e.payload.auto==='ui_miss'&&e.payload.manual===false));
+});
+
+test('an automatic UI-miss repair restores a proven idle phone; other faults are left alone',async t=>{
+ const f=setup(t);savedFailure(f);
+ const failedAt=f.store.events(f.request.id).find(e=>e.type==='unit.failed').created;
+ let now=failedAt+10*60000;f.store.now=()=>now;
+ const repair=repairService(t,f,async()=>true);
+ repair.inventory.snapshot=new Map([['one',{serial:'one',state:'device'}]]);
+ repair.tick();await repair.pending.get(phone);
+ assert.equal(f.device().health,'ready');
+ assert.equal(f.store.events(null).filter(e=>e.type==='device.recovered').length,1);
+ const g=setup(t);savedFailure(g);
+ g.store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run('{"xiaohongshu":"LOGIN_REQUIRED"}',phone);
+ const gFailed=g.store.events(g.request.id).find(e=>e.type==='unit.failed').created;
+ g.store.now=()=>gFailed+60*60000;
+ let probed=0;const other=repairService(t,g,async()=>{probed++;return true;});
+ other.inventory.snapshot=new Map([['one',{serial:'one',state:'device'}]]);
+ other.tick();await other.pending.get(phone);
+ assert.equal(probed,0,'a login fault is never repaired automatically');
+ assert.equal(g.device().health,'unavailable');
+});
+
 test('a disappearing transport invalidates the idle probe before recovery',async t=>{
  const f=setup(t);savedFailure(f);
  const repair=repairService(t,f,async()=>{

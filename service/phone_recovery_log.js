@@ -31,10 +31,10 @@ class PhoneRecoveryLog {
     return {incident:incident.seq, reason:incident.reason || 'LEASE_EXPIRED', attempts:prior?.attempt || 0,
       next:prior?.next_retry_at ?? incident.created + FIRST_DELAY};
   }
-  start(id, manual, schedule) {
+  start(id, manual, schedule, extra = {}) {
     const attempt = schedule ? schedule.attempts + 1 : null;
     const delay = schedule ? Math.min(MAX_DELAY, FIRST_DELAY * 2 ** Math.min(attempt, 15)) : null;
-    const entry = {device_id:id, manual, attempt, quarantine_seq:schedule?.incident ?? null, delay_ms:delay,
+    const entry = {device_id:id, manual, ...extra, attempt, quarantine_seq:schedule?.incident ?? null, delay_ms:delay,
       next_retry_at:delay === null ? null : this.store.now() + delay};
     this.store.event(null,'device.repair_started',entry);
     return entry;
