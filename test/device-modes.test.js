@@ -100,3 +100,19 @@ test('fleetctl sets and shows modes through the authenticated API',async t=>{
  const raw=await fetch(svc.url+'/v1/devices/mode',{method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify({device_id:phone,mode:'off',extra:1})});
  assert.equal(raw.status,400);
 });
+
+// 12-06: OPPO keeps search off (exclude_ops) until its search page is fixed;
+// the operator's one test search, routed to OPPO alone, must still reach it.
+test('a request routed to one device skips the excluded operations of that device, others stay held',t=>{
+ const {store}=fixture(t);
+ const pending=[],hold={execute:()=>new Promise(resolve=>pending.push(resolve))};
+ const seen=[];const pacer={ready:()=>true,started(){},excludes:(id,op,now,{pinned}={})=>{seen.push([id,pinned]);return !pinned;}};
+ const worker=new LocalWorker(store,new Map([[phone,hold],[web,hold]]),{pacer});
+ t.after(async()=>{worker.closing=true;pending.forEach(resolve=>resolve({items:[]}));await Promise.allSettled([...worker.active.values()]);});
+ store.submit(request());
+ assert.equal(worker.dispatch(),0,'excluded everywhere');
+ store.submit({...request(),routing:{kinds:['android'],device_ids:[phone]}});
+ assert.equal(worker.dispatch(),1);
+ assert.deepEqual(store.db.prepare("SELECT device_id FROM attempts").all().map(r=>r.device_id),[phone]);
+ assert.ok(seen.some(([id,p])=>id===phone&&p===true));
+});

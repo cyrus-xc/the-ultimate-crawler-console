@@ -168,3 +168,14 @@ test('a phone without the clipboard helper searches through the XHS search link 
  views=[[{text:'别的词',class:'android.widget.EditText',center:[400,160]}]];
  await nav.search('上海探店',{submit:false});await assert.rejects(nav.submitSearch(),{code:'SEARCH_INPUT_MISMATCH'});
 });
+
+// 12-01: OPPO's Chinese search page missed 综合 9 times and left no trace of
+// what it showed instead.
+test('a missing search filter control is recorded with what the screen showed',async()=>{
+ const incidents=[];const tab=(text,x,y)=>({...node(text),center:[x,y],clickable:'true'});
+ const nav=new XhsNavigation({shell:async()=>{},ui:async()=>[tab('全部',100,300),tab('最新',300,300),tab('筛选',900,300)],tap:async()=>{},wait:async()=>{},logIncident:e=>incidents.push(e)},{guard:()=>{}});
+ await assert.rejects(nav.sort('general'),{code:'QUICK_FILTER_RESET_UNAVAILABLE'});
+ assert.equal(incidents.length,1);assert.equal(incidents[0].kind,'control_miss');assert.equal(incidents[0].role,'filter.quick_general');
+ assert.equal(incidents[0].reason,'UI_CONTROL_NOT_FOUND');
+ assert.deepEqual(incidents[0].nodes.map(n=>n.t),['全部','最新','筛选']);assert.deepEqual(incidents[0].nodes[2],{t:'筛选',c:'TextView',x:900,y:300,click:true});
+});

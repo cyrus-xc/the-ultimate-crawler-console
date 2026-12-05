@@ -356,6 +356,7 @@ test('a phone on probation has lower day/hour caps and takes no search until the
  const f=pacing(t,afternoon,{probation:{[ONEPLUS]:{until,daily_cap:120,hourly_cap:40,exclude_ops:['search.posts']}}});
  assert.equal(f.pacer.settings(ONEPLUS).daily_cap,120);assert.equal(f.pacer.settings(REDMI).daily_cap,400,'the other phone keeps its caps');
  assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true);assert.equal(f.pacer.excludes(ONEPLUS,'post.detail'),false);assert.equal(f.pacer.excludes(REDMI,'search.posts'),false);
+ assert.equal(f.pacer.excludes(ONEPLUS,'search.posts',undefined,{pinned:true}),true,'probation holds even a pinned request');
  for(let i=0;i<40;i++){f.pacer.started(ONEPLUS,'post.detail');}
  assert.equal(f.pacer.state(ONEPLUS).state,'hourly_cap','40 an hour at most');
  f.at(afternoon+2*DAY+MIN);
@@ -451,6 +452,7 @@ test('each phone has its own day/hour caps and excluded operations; probation lo
  assert.equal(f.pacer.settings(ONEPLUS).hourly_cap,40);assert.equal(f.pacer.settings('web:xhs:default').daily_cap,100,'web keeps its own');
  assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true);assert.equal(f.pacer.excludes(ONEPLUS,'profile.posts'),false);
  assert.equal(f.pacer.excludes(REDMI,'search.posts'),false);
+ assert.equal(f.pacer.excludes(ONEPLUS,'search.posts',undefined,{pinned:true}),false,'a request pinned to OPPO (a test of the fix) still runs');
  for(let i=0;i<200;i++)f.pacer.started(REDMI,'profile.posts');
  assert.equal(f.pacer.state(REDMI).state,'daily_cap','200 a day at most');
  const until=new Date(afternoon+DAY).toISOString();

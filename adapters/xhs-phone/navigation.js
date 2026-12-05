@@ -189,24 +189,32 @@ class XhsNavigation {
     const shown=nodes.filter(n=>n.center&&n.center[1]<400&&label(n).replace(/^(?:搜索|Search),\s*/i,'')===keyword);
     if(!shown.length)failed('SEARCH_INPUT_MISMATCH');
   }
+  // A search filter control was not found: keep what the screen showed
+  // (label, class, position), so the fix starts from the real layout. OPPO's
+  // Chinese build missed 综合 9 times on 12-01 and nothing recorded what it saw.
+  controlMiss(role,error,nodes){
+    const seen=nodes.filter(n=>n.center&&label(n)).sort((a,b)=>a.center[1]-b.center[1]||a.center[0]-b.center[0]).slice(0,60)
+     .map(n=>({t:label(n).slice(0,40),c:String(n.class||'').split('.').pop(),x:n.center[0],y:n.center[1],...(n.selected==='true'?{sel:true}:{}),...(n.clickable==='true'?{click:true}:{})}));
+    this.adb.logIncident?.({kind:'control_miss',role,reason:error?.code||null,nodes:seen});
+  }
   async sort(value){
     const wanted=SORT_LABELS[value];if(!wanted)failed('UNSUPPORTED_SORT');
     let nodes=await this.ui();
     if(nodes.some(n=>SORT_ANCHORS.includes(label(n)))){await this.shell('input','keyevent','4');await this.adb.wait(350);nodes=await this.ui();}
-    let quick;try{quick=this.locator.locate('filter.quick_general',nodes);}catch{failed('QUICK_FILTER_RESET_UNAVAILABLE');}
+    let quick;try{quick=this.locator.locate('filter.quick_general',nodes);}catch(e){this.controlMiss('filter.quick_general',e,nodes);failed('QUICK_FILTER_RESET_UNAVAILABLE');}
     if(quick.node.selected!=='true'){await this.tap(quick.node);await this.adb.wait(350);nodes=await this.ui();}
     const expanded=nodes.some(n=>SORT_ANCHORS.includes(label(n)));
     if(!expanded){
-      let opener;try{opener=this.locator.locate('sort.open',nodes);}catch{failed('SORT_CONTROL_UNAVAILABLE');}
+      let opener;try{opener=this.locator.locate('sort.open',nodes);}catch(e){this.controlMiss('sort.open',e,nodes);failed('SORT_CONTROL_UNAVAILABLE');}
       await this.tap(opener.node);await this.adb.wait(350);nodes=await this.ui();
     }
     // New tasks must not inherit filters selected by an earlier task/person.
-    let reset;try{reset=this.locator.locate('sort.reset',nodes);}catch{failed('FILTER_RESET_UNAVAILABLE');}
+    let reset;try{reset=this.locator.locate('sort.reset',nodes);}catch(e){this.controlMiss('sort.reset',e,nodes);failed('FILTER_RESET_UNAVAILABLE');}
     await this.tap(reset.node);await this.adb.wait(350);nodes=await this.ui();
     if(!nodes.some(n=>SORT_ANCHORS.includes(label(n)))){
       const opener=this.locator.locate('sort.open',nodes);await this.tap(opener.node);await this.adb.wait(350);nodes=await this.ui();
     }
-    let candidate;try{candidate=this.locator.locate('sort.'+value,nodes);}catch{failed('SORT_OPTION_UNAVAILABLE');}
+    let candidate;try{candidate=this.locator.locate('sort.'+value,nodes);}catch(e){this.controlMiss('sort.'+value,e,nodes);failed('SORT_OPTION_UNAVAILABLE');}
     await this.tap(candidate.node);this.pendingSort={value,candidate};
     await this.adb.wait(350);
     // Selection is not proof that the response honors sorting; capture matching

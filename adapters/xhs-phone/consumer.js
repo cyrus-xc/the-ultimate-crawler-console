@@ -52,7 +52,7 @@ function makeTransport({gateway,store,claim,context,cleanup=false,drainOnStop=fa
  adb.logIncident=event=>{
   gateway.inputLog?.(device.id,event);
   // Dismissed notices and platform signals are events too, for the watcher.
-  if(['dialog_dismissed','platform_signal'].includes(event.kind))try{store.event(null,'device.incident',{device_id:device.id,...event});}catch{}
+  if(['dialog_dismissed','platform_signal','control_miss'].includes(event.kind))try{store.event(null,'device.incident',{device_id:device.id,...event});}catch{}
  };
  // Discovery and forward listing are host reads, but still bound to this lease.
  adb.devices=async()=>{store.assertLease(claim.lease);return [{serial:device.serial,state:device.health==='disconnected'?'offline':'device'}];};

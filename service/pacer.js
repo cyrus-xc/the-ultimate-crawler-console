@@ -77,8 +77,10 @@ class Pacer {
  }
  // An operation a device on probation may not take yet (search: both phone
  // verifications came during searches).
- excludes(id,op,now=this.now()){
-  if(this.probation(id,now)?.exclude_ops?.includes(op)||this.deviceExcludes(id,op))return true;
+ // A request routed to this one device (an operator's test of the fix) is
+ // not held back by the device's exclude_ops; probation still applies.
+ excludes(id,op,now=this.now(),{pinned=false}={}){
+  if(this.probation(id,now)?.exclude_ops?.includes(op)||(!pinned&&this.deviceExcludes(id,op)))return true;
   const cap=this.opCap(id,op);if(!cap)return false;
   if(now<(this.opNext(id)[op]||0))return true;
   const times=this.opTimes(id,now)[op]||[];
