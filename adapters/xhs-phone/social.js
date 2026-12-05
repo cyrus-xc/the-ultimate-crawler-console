@@ -43,7 +43,8 @@ const DENIED=/访问已被限制|检测到异常访问|安全验证|验证码|�
 // Feedback right after our own follow/send/publish tap. Checked only on short
 // labels at that moment, so a note's body text cannot brake the account.
 const ACTION_RISK=/操作(?:过于|太)?频繁|频繁操作|账号(?:存在)?异常|功能(?:暂时)?(?:已)?(?:被)?限制|已被限制|禁言|违反社区|社区规范|暂时无法(?:关注|私信|发送|发布)|关注(?:已)?达(?:到)?上限|今日关注|发送过于频繁/;
-const DM_REFUSED=/发送失败|消息发送失败|对方(?:已)?(?:关闭|设置了)(?:私信|消息)|无法(?:给对方)?发送|你已被对方|已将你拉黑|对方暂不接收/;
+// The English wordings are guesses (no refused send seen on the Redmi yet).
+const DM_REFUSED=/发送失败|消息发送失败|对方(?:已)?(?:关闭|设置了)(?:私信|消息)|无法(?:给对方)?发送|你已被对方|已将你拉黑|对方暂不接收|被对方拒收|Failed to send|Message (?:failed|not sent)|Couldn't send|Unable to send|blocked you|not accepting messages/i;
 
 // ---- screens ----------------------------------------------------------------
 // Chinese labels from the GM1910 build; the English ones are the Redmi build's
@@ -56,7 +57,13 @@ const isProfile=nodes=>nodes.some(n=>RED_ID.test(label(n)))&&nodes.some(n=>/^(?:
 const profileRedId=nodes=>{for(const n of nodes){const m=label(n).match(RED_ID);if(m)return m[1];}return null;};
 const profileName=(nodes,nickname)=>{const {height}=viewport(nodes);return nodes.some(n=>sameName(label(n),nickname)&&rect(n)[1]<height*.25);};
 const isNote=nodes=>isNoteUi(nodes)||nodes.some(n=>n['content-desc']==='评论框');
-const isInbox=nodes=>['赞和收藏','新增关注','评论和@'].every(t=>nodes.some(n=>label(n)===t));
+// The inbox's three header buttons; the Redmi's English build names them in
+// English (dumped 12-05) and its tab reads "MessagesUnread" while one is unread.
+const INBOX_HEADERS=[['赞和收藏','新增关注','评论和@'],['Likes & Saves','New followers','Comments & @']];
+const INBOX_HEADER_DESC=/^(?:赞和收藏|新增关注|评论和@|Likes & Saves|New followers|Comments & @)\s*(?:按钮|Button)$/;
+const INBOX_END=['你可能感兴趣的人','Recommended for You'];
+const INBOX_TAB=/^(?:消息|Messages?)/i;
+const isInbox=nodes=>INBOX_HEADERS.some(set=>set.every(t=>nodes.some(n=>label(n)===t)));
 // The publish flow on both builds: GM1910 (Chinese) and the Redmi's English
 // build (dumped 12-02: release / Choose from album / Drafts / Photos / closure /
 // Next (1) / Filter / Next / Add a title / Add text / Post notes).
@@ -123,25 +130,33 @@ const onProfile=(nodes,nickname)=>isProfile(nodes)&&profileName(nodes,nickname)|
 const imageCount=nodes=>{for(const n of nodes){const m=label(n).match(/^图片,第\d+张,共(\d+)张/);if(m)return {count:+m[1],node:n};}return {count:1,node:null};};
 
 // ---- chats ------------------------------------------------------------------
-const TIME=/^(?:刚刚|\d+分钟前|\d+小时前|\d{1,2}:\d{2}|昨天(?:\s*\d{1,2}:\d{2})?|前天(?:\s*\d{1,2}:\d{2})?|星期[一二三四五六日天](?:\s*\d{1,2}:\d{2})?|\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?|\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?|\d{4}年\d{1,2}月\d{1,2}日(?:\s*\d{1,2}:\d{2})?)$/;
+const TIME_ZH=/^(?:刚刚|\d+分钟前|\d+小时前|\d{1,2}:\d{2}|昨天(?:\s*\d{1,2}:\d{2})?|前天(?:\s*\d{1,2}:\d{2})?|星期[一二三四五六日天](?:\s*\d{1,2}:\d{2})?|\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?|\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?|\d{4}年\d{1,2}月\d{1,2}日(?:\s*\d{1,2}:\d{2})?)$/;
+// The Redmi's English build: "1:18 PM" and "Tue" seen (12-05); "2d ago" on its
+// profile grid. Yesterday / Just now / N m|h ago are the same build's wording.
+const CLOCK_EN='\\d{1,2}:\\d{2}\\s?[AP]M';
+const WEEKDAYS_EN=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+const TIME_EN=new RegExp(`^(?:Just now|\\d+\\s?(?:m|mins?|minutes?|h|hrs?|hours?|d|days?)\\s+ago|${CLOCK_EN}|(?:Yesterday|${WEEKDAYS_EN.join('|')})(?:\\s+${CLOCK_EN})?|\\d{1,2}-\\d{1,2}\\s+${CLOCK_EN}|\\d{4}-\\d{1,2}-\\d{1,2}\\s+${CLOCK_EN})$`,'i');
+const TIME={test:s=>TIME_ZH.test(s)||TIME_EN.test(s)};
 const CHAT_NOTICE=/^对方关注或回复你之前|^以下为新消息|^你们已互相关注|^你已关注对方|^打个招呼|^消息已发出，但被对方拒收|^内容由AI生成/;
 const DAY=86400000,TZ=8*3600000;
 // XHS shows phone-local (Asia/Shanghai) times; returns epoch ms or null.
 function parseXhsTime(text,now=Date.now()){
  const t=String(text||'').trim();if(!t)return null;
  const local=now+TZ,today=Math.floor(local/DAY)*DAY-TZ;
- const hm=(s,base)=>{const m=s.match(/(\d{1,2}):(\d{2})/);return base+(m?(+m[1])*3600000+(+m[2])*60000:0);};
+ // "1:18 PM": 12 AM is midnight, 12 PM noon.
+ const hm=(s,base)=>{const m=s.match(/(\d{1,2}):(\d{2})(?:\s?([AP])M)?/i);if(!m)return base;
+  const h=m[3]?(+m[1])%12+(/p/i.test(m[3])?12:0):+m[1];return base+h*3600000+(+m[2])*60000;};
+ const weekday=want=>today-(((new Date(local).getUTCDay()-want)+7)%7||7)*DAY;
  let m;
- if(t==='刚刚')return now;
+ if(t==='刚刚'||/^just now$/i.test(t))return now;
  if((m=t.match(/^(\d+)分钟前$/)))return now-m[1]*60000;
  if((m=t.match(/^(\d+)小时前$/)))return now-m[1]*3600000;
- if(/^\d{1,2}:\d{2}$/.test(t))return hm(t,today);
- if(t.startsWith('昨天'))return hm(t,today-DAY);
+ if((m=t.match(/^(\d+)\s?(m|mins?|minutes?|h|hrs?|hours?|d|days?)\s+ago$/i)))return now-m[1]*({m:60000,h:3600000,d:DAY}[m[2][0].toLowerCase()]);
+ if(/^\d{1,2}:\d{2}(?:\s?[AP]M)?$/i.test(t))return hm(t,today);
+ if(t.startsWith('昨天')||/^yesterday\b/i.test(t))return hm(t,today-DAY);
  if(t.startsWith('前天'))return hm(t,today-2*DAY);
- if((m=t.match(/^星期([一二三四五六日天])/))){
-  const want='日一二三四五六'.indexOf(m[1]==='天'?'日':m[1]),dow=new Date(local).getUTCDay();
-  return hm(t,today-(((dow-want)+7)%7||7)*DAY);
- }
+ if((m=t.match(/^星期([一二三四五六日天])/)))return hm(t,weekday('日一二三四五六'.indexOf(m[1]==='天'?'日':m[1])));
+ if((m=t.match(new RegExp(`^(${WEEKDAYS_EN.join('|')})\\b`,'i'))))return hm(t,weekday(WEEKDAYS_EN.findIndex(d=>d.toLowerCase()===m[1].toLowerCase())));
  const date=(y,mo,d)=>Date.UTC(y,mo-1,d)-TZ;
  if((m=t.match(/^(\d{4})(?:-|年)(\d{1,2})(?:-|月)(\d{1,2})日?/)))return hm(t.slice(m[0].length),date(+m[1],+m[2],+m[3]));
  if((m=t.match(/^(\d{1,2})-(\d{1,2})/))){
@@ -152,16 +167,19 @@ function parseXhsTime(text,now=Date.now()){
  return null;
 }
 // Conversation rows between the inbox's three header buttons and the
-// "你可能感兴趣的人" recommendations (or the tab bar).
+// "你可能感兴趣的人" / "Recommended for You" recommendations (or the tab bar).
 function inboxThreads(nodes,now=Date.now()){
  const {width,height}=viewport(nodes);
- const header=Math.max(0,...nodes.filter(n=>/^(?:赞和收藏|新增关注|评论和@)按钮$/.test(n['content-desc']||'')).map(n=>rect(n)[3]));
- const stop=Math.min(height,...nodes.filter(n=>label(n)==='你可能感兴趣的人'||n['content-desc']==='首页').map(n=>rect(n)[1]));
+ const header=Math.max(0,...nodes.filter(n=>INBOX_HEADER_DESC.test(n['content-desc']||'')).map(n=>rect(n)[3]));
+ const stop=Math.min(height,...nodes.filter(n=>INBOX_END.includes(label(n))||['首页','Home'].includes(n['content-desc'])).map(n=>rect(n)[1]));
  const rows=nodes.filter(n=>clickable(n)&&rect(n)[1]>=header&&rect(n)[3]<=stop&&rect(n)[2]-rect(n)[0]>=width*.85&&rect(n)[3]-rect(n)[1]>=120&&rect(n)[3]-rect(n)[1]<=480);
  const seen=new Set(),threads=[];
  for(const row of rows.sort((a,b)=>area(rect(a))-area(rect(b)))){
   const r=rect(row),key=r.join(',');if([...seen].some(k=>inside(k.split(',').map(Number),r)||inside(r,k.split(',').map(Number))))continue;
-  const texts=textsIn(nodes,r).filter(t=>t!==row).sort((a,b)=>rect(a)[1]-rect(b)[1]||rect(a)[0]-rect(b)[0]);
+  // A row may be two views of one box; the English build labels it with a
+  // summary ("Event notifications，Unread，…，Tue") that is not a line of text.
+  const box=nodes.filter(n=>rect(n)?.join(',')===key);
+  const texts=textsIn(nodes,r).filter(t=>!box.includes(t)).sort((a,b)=>rect(a)[1]-rect(b)[1]||rect(a)[0]-rect(b)[0]);
   if(texts.some(t=>NOT_FOLLOWED.test(label(t))))continue;
   const time=texts.find(t=>TIME.test(label(t))&&rect(t)[0]>width*.6);
   const badge=texts.find(t=>/^\d{1,3}\+?$/.test(label(t))&&t!==time&&rect(t)[2]-rect(t)[0]<160&&rect(t)[0]>width*.75);
@@ -169,29 +187,46 @@ function inboxThreads(nodes,now=Date.now()){
   if(!rest.length)continue;
   const name=rest[0],lines=rest.slice(1).filter(t=>rect(t)[1]>=rect(name)[3]-10);
   seen.add(key);
-  threads.push({nickname:label(name),last_text:lines.map(label).join(' ').trim(),unread:badge?parseInt(label(badge),10):0,
+  // The English build shows a dot, not a count: its row reads "…，Unread，…".
+  const dot=box.some(n=>/(?:^|[，,])\s*(?:Unread|未读)\s*(?:[，,]|$)/i.test(n['content-desc']||''));
+  threads.push({nickname:label(name),last_text:lines.map(label).join(' ').trim(),unread:badge?parseInt(label(badge),10):dot?1:0,
    ...(time?{at_text:label(time),at:parseXhsTime(label(time),now)}:{}),_row:row});
  }
  return threads.sort((a,b)=>rect(a._row)[1]-rect(b._row)[1]);
 }
 const chatInput=nodes=>{const {height}=viewport(nodes);return nodes.filter(n=>/EditText$/.test(n.class||'')&&n.center&&n.center[1]>height*.4).sort((a,b)=>b.center[1]-a.center[1])[0]||null;};
 const isChat=(nodes,nickname)=>!!chatInput(nodes)&&!isEditor(nodes)&&nodes.some(n=>sameName(label(n),nickname)&&rect(n)[1]<400);
-// Bubbles: left-aligned = theirs, right-aligned = ours. Centered short texts
-// are time separators or notices.
-function chatMessages(nodes,now=Date.now()){
+// The chat's text views between the title bar and the input box.
+function chatTexts(nodes){
  const {width}=viewport(nodes),input=chatInput(nodes);
  const list=nodes.filter(n=>/RecyclerView$/.test(n.class||'')).sort((a,b)=>area(rect(b))-area(rect(a)))[0];
  const top=list?rect(list)[1]:400,bottom=Math.min(list?rect(list)[3]:Infinity,input?rect(input)[1]:Infinity);
  const texts=nodes.filter(n=>n.text&&/TextView$/.test(n.class||'')&&rect(n)[1]>=top&&rect(n)[3]<=bottom).sort((a,b)=>rect(a)[1]-rect(b)[1]);
+ return {width,top,bottom,texts};
+}
+// A bubble sits beside its sender's avatar: on the right = ours, on the left =
+// theirs. A long bubble fills the row and looks centered (Redmi 12-05: DM #36
+// went out but read as a notice, so the send stayed unconfirmed). Without an
+// avatar, left-aligned = theirs, right-aligned = ours, and centered texts are
+// time separators or notices.
+function chatMessages(nodes,now=Date.now()){
+ const {width,top,bottom,texts}=chatTexts(nodes);
+ const avatars=nodes.filter(n=>{const r=/ImageView$/.test(n.class||'')&&rect(n);if(!r)return false;const w=r[2]-r[0];
+  return r[1]>=top&&r[3]<=bottom&&Math.abs(w-(r[3]-r[1]))<=8&&w>=width*.06&&w<=width*.14;}).map(rect);
+ const side=r=>{const a=avatars.find(a=>Math.abs(a[1]-r[1])<=width*.06&&(a[0]>=r[2]||a[2]<=r[0]));return a?(a[0]>=r[2]?'out':'in'):null;};
  const messages=[];let at;
  for(const t of texts){
   const value=String(t.text).trim(),r=rect(t),left=r[0],right=width-r[2];
   if(!value||CHAT_NOTICE.test(value))continue;
-  if(Math.abs(left-right)<width*.08){if(TIME.test(value))at=parseXhsTime(value,now);continue;}
-  messages.push({dir:right<left?'out':'in',text:value,...(at!=null?{at}:{})});
+  const dir=side(r);
+  if(!dir&&Math.abs(left-right)<width*.08){if(TIME.test(value))at=parseXhsTime(value,now);continue;}
+  messages.push({dir:dir||(right<left?'out':'in'),text:value,...(at!=null?{at}:{})});
  }
  return messages;
 }
+// Our exact message anywhere in the chat means it went out, whichever side it
+// reads as: a retry must never send it twice.
+const inChat=(nodes,wanted)=>chatTexts(nodes).texts.some(t=>normalizeText(t.text)===wanted);
 function sendButton(nodes){
  const input=chatInput(nodes);if(!input)return null;
  const r=rect(input);
@@ -504,7 +539,7 @@ class XhsSocial {
   let nodes=await this.openChat(nickname,{redId});
   const wanted=normalizeText(message);
   // A retry after an uncertain send must not send twice.
-  if(chatMessages(nodes,this.now()).some(m=>m.dir==='out'&&normalizeText(m.text)===wanted))return {state:'already'};
+  if(inChat(nodes,wanted))return {state:'already'};
   await this.pause(1500,4500);
   nodes=await this.paste(message,chatInput);
   const typed=chatInput(nodes);
@@ -535,7 +570,7 @@ class XhsSocial {
    const refused=nodes.find(n=>DM_REFUSED.test(label(n)));
    if(refused)fail('DM_SEND_REFUSED','item',label(refused));
    const input=chatInput(nodes);
-   if(chatMessages(nodes,this.now()).some(m=>m.dir==='out'&&normalizeText(m.text)===wanted)&&normalizeText(input?.text)!==wanted){
+   if(inChat(nodes,wanted)&&normalizeText(input?.text)!==wanted){
     await this.pause(2000,6000);await this.back();
     return {state:'sent'};
    }
@@ -546,7 +581,9 @@ class XhsSocial {
  async openInbox(){
   const nodes=await this.returnHome();
   await this.pause(500,2000);
-  const tab=nodes.find(n=>n['content-desc']==='消息'&&clickable(n));
+  // The bottom bar's tab ("消息", "Messages", "MessagesUnread"), never a profile's Message button.
+  const {height}=viewport(nodes);
+  const tab=nodes.find(n=>INBOX_TAB.test(n['content-desc']||'')&&clickable(n)&&rect(n)[1]>=height*.85);
   if(!tab)fail('INBOX_TAB_UNAVAILABLE');
   await this.tap(tab,900,2000);
   return this.waitFor(isInbox,'INBOX_UNCONFIRMED',{tries:5});
@@ -557,7 +594,7 @@ class XhsSocial {
   const scrolls=max_scrolls??Math.floor(this.random()*2);
   for(let i=0;;i++){
    for(const t of inboxThreads(nodes,now)){const {_row,...v}=t;const key=v.nickname+'\0'+(v.at_text||'');if(!found.has(key))found.set(key,v);}
-   if(i>=scrolls||nodes.some(n=>label(n)==='你可能感兴趣的人'))break;
+   if(i>=scrolls||nodes.some(n=>INBOX_END.includes(label(n))))break;
    await this.scroll(nodes,1);await this.pause(900,2500);nodes=await this.ui();
   }
   await this.pause(1000,3000);
@@ -805,4 +842,4 @@ async function runPhoneActivity({store,gateway,deviceId,transportFactory,searchI
  }
 }
 module.exports={XhsSocial,runPhoneActivity,validate,normalize,ROUTES,OWNER,
- parsers:{textDiff,noteText,topicRows,topicViews,onProfile,userRows,profileControls,followState,noteCards,inboxThreads,chatMessages,sendButton,pickerTiles,editorFields,parseXhsTime,isProfile,isNote,isInbox,isChat,isEditor,isPicker,isHome}};
+ parsers:{textDiff,noteText,topicRows,topicViews,onProfile,userRows,profileControls,followState,noteCards,inboxThreads,chatMessages,inChat,sendButton,pickerTiles,editorFields,parseXhsTime,isProfile,isNote,isInbox,isChat,isEditor,isPicker,isHome}};

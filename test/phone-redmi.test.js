@@ -157,3 +157,60 @@ test('English chat: the Send button is found',()=>{
  assert.ok(xml.includes('text="发送"'));
  assert.equal(parsers.sendButton(nodesFromXml(xml.replace(/text="发送"/g,'text="Send"'))).bounds,'[1223,1809][1365,1929]');
 });
+
+// ---- English inbox and chat (real dumps, Redmi 12-05 19:25 hpc) ---------------
+// DM #36 reached 达哥在上海 at 1:18 PM but was recorded DM_SEND_UNCONFIRMED: its
+// long bubble fills the row and was read as a centered notice.
+const NOW_EN=Date.parse('2026-12-05T11:25:00Z'); // Sat 19:25 Shanghai
+const DM36='哈喽，偶然翻到你主页，感觉你分享的调性挺对味的，不浮夸也不做作。我们在上海有餐厅想请博主来免费尝菜，想请你也来一趟，有兴趣吗？';
+test('English inbox: header buttons, thread rows, the unread dot and English times',()=>{
+ const nodes=redmi('inbox');
+ assert.equal(parsers.isInbox(nodes),true);
+ const threads=parsers.inboxThreads(nodes,NOW_EN).map(({_row,...t})=>t);
+ assert.deepEqual(threads.map(t=>[t.nickname,t.unread,t.at_text,new Date(t.at).toISOString()]),[
+  ['达哥在上海',0,'1:18 PM','2026-12-05T05:18:00.000Z'],
+  ['Event notifications',1,'Tue','2026-11-30T16:00:00.000Z']]);
+ assert.ok(DM36.startsWith(threads[0].last_text.replace(/…$/,'')),'the last line is our message');
+ assert.equal(parsers.isInbox(redmi('home_unread')),false);
+});
+test('English chat: our long message beside our avatar reads as sent, theirs as received',()=>{
+ const nodes=redmi('chat_sent');
+ assert.equal(parsers.isChat(nodes,'达哥在上海'),true);
+ assert.deepEqual(parsers.chatMessages(nodes,NOW_EN),[{dir:'out',text:DM36,at:Date.parse('2026-12-05T05:18:00Z')}]);
+ assert.equal(parsers.inChat(nodes,DM36),true,'a retry sees it and does not send again');
+ assert.equal(parsers.inChat(nodes,'另一条消息'),false);
+ // The same bubble with the avatar moved to the left edge is theirs.
+ const theirs=nodes.map(n=>n.bounds==='[937,327][1036,426]'?{...n,bounds:'[44,327][143,426]',center:[93,376]}:n);
+ assert.deepEqual(parsers.chatMessages(theirs,NOW_EN).map(m=>m.dir),['in']);
+ // Without any avatar a centered text stays a notice, but a retry still sees it.
+ const bare=nodes.filter(n=>n.bounds!=='[937,327][1036,426]');
+ assert.deepEqual(parsers.chatMessages(bare,NOW_EN),[]);
+ assert.equal(parsers.inChat(bare,DM36),true);
+});
+test('English times resolve in Shanghai time',()=>{
+ const at=t=>new Date(parsers.parseXhsTime(t,NOW_EN)).toISOString();
+ assert.equal(at('1:18 PM'),'2026-12-05T05:18:00.000Z');
+ assert.equal(at('12:05 AM'),'2026-12-04T16:05:00.000Z','12 AM is midnight');
+ assert.equal(at('12:30 PM'),'2026-12-05T04:30:00.000Z','12 PM is noon');
+ assert.equal(at('Yesterday 9:10 PM'),'2026-12-04T13:10:00.000Z');
+ assert.equal(at('Yesterday'),'2026-12-03T16:00:00.000Z');
+ assert.equal(at('Sat'),'2026-11-27T16:00:00.000Z','the same weekday is a week ago');
+ assert.equal(at('Just now'),'2026-12-05T11:25:00.000Z');
+ assert.equal(at('5m ago'),'2026-12-05T11:20:00.000Z');
+ assert.equal(at('2h ago'),'2026-12-05T09:25:00.000Z');
+ assert.equal(at('2d ago'),'2026-12-03T11:25:00.000Z');
+ assert.equal(at('12-01 1:18 PM'),'2026-12-01T05:18:00.000Z');
+ assert.equal(at('14:03'),'2026-12-05T06:03:00.000Z','the 24-hour clock still reads');
+ assert.equal(parsers.parseXhsTime('Trending',NOW_EN),null);
+});
+test('/inbox on the English Redmi taps the "MessagesUnread" tab and reads the threads',async()=>{
+ const s={at:'home',log:[]};
+ const screens={home:redmi('home_unread'),inbox:redmi('inbox')};
+ const adb={serial:'7e9c701e',wait:async()=>{},ui:async()=>screens[s.at],
+  shell:async(...a)=>{s.log.push(['shell',a.join(' ')]);return '';},
+  tap:async n=>{s.log.push(['tap',s.at,label(n)||n.bounds]);if(s.at==='home'&&n['content-desc']==='MessagesUnread')s.at='inbox';}};
+ const social=new XhsSocial(adb,{guard:()=>{},random:()=>.5,sleep:async()=>{},now:()=>NOW_EN});
+ const r=await social.run('/inbox',{max_scrolls:0});
+ assert.deepEqual(r.threads.map(t=>[t.nickname,t.unread]),[['达哥在上海',0],['Event notifications',1]]);
+ assert.deepEqual(s.log.filter(e=>e[0]==='tap').map(e=>e[1]+':'+e[2]),['home:MessagesUnread']);
+});
