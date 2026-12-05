@@ -42,6 +42,8 @@
         }
       },
       "daily_cap": 400,
+      "op_caps": {"search.posts": {"daily": 12, "hourly": 4, "gap_min": [4, 10],
+        "rest_after": {"codes": ["SEARCH_NEXT_PAGE_UNAVAILABLE", "PHONE_PAGE_RESPONSE_UNOBSERVED"], "min": [20, 40]}}},
       "start_stagger_s": [
         5,
         45
@@ -117,7 +119,7 @@
       ],
       "daily_cap": 100,
       "hourly_cap": 12,
-      "op_caps": {"search.posts": {"daily": 10, "hourly": 3}},
+      "op_caps": {"search.posts": {"daily": 10, "hourly": 3, "gap_min": [6, 15]}},
       "start_stagger_s": [
         5,
         30

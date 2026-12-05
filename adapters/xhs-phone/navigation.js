@@ -404,20 +404,28 @@ class XhsNavigation {
   async nextPage(responseReady=()=>false,{maxSwipes=12,guard=()=>{}}={}){
     if(!Number.isInteger(maxSwipes)||maxSwipes<1||maxSwipes>120)failed('INVALID_PAGE_SWIPE_LIMIT');
     // Two swipes that leave the screen unchanged mean scrolling is not reaching
-    // the list (overlay, end of grid). Stop instead of swiping blind.
+    // the list (overlay, end of grid). Stop instead of swiping blind. After the
+    // first, wait for the list end to load the way a person waits for the
+    // spinner, instead of swiping again at once (12-05 18:37: three swipes in
+    // 11 s at a stalled search end).
     let last=null,unchanged=0;
     for(let attempt=0;attempt<maxSwipes;attempt++){
       guard();if(responseReady())return;
       const before=(await this.swipe(1,{guard}))?.nodes;
       if(!before)continue;
-      if(last!==null&&fingerprint(before)===last){if(++unchanged>=2)this.blocked(before);}else unchanged=0;
+      if(last!==null&&fingerprint(before)===last){
+        if(++unchanged>=2)this.blocked(before);
+        await this.adb.wait(Math.round(between(this.random,2500,6000)));guard();
+      }else unchanged=0;
       last=fingerprint(before);
     }
     if(!responseReady())failed('PHONE_PAGE_RESPONSE_UNOBSERVED');
   }
   // A thumb scroll: varied column, length, slight drift and speed, then a
   // variable look at the result (occasionally a longer read or a small
-  // correction back). Returns the screen observed before the swipe.
+  // correction back). Every 3-6 scrolls the look is a real read of the cards
+  // (5-14 s): 12-05's search paging was 16 even 4-7 s scrolls in a row.
+  // Returns the screen observed before the swipe.
   async swipe(direction=1,control={}){
     const nodes=await this.ui();const width=Math.max(...nodes.map(n=>n.center?n.center[0]+n.width/2:0));const height=Math.max(...nodes.map(n=>n.center?n.center[1]+n.height/2:0));
     if(width<200||height<400)failed('VIEWPORT_UNAVAILABLE');
@@ -431,7 +439,10 @@ class XhsNavigation {
       await this.adb.wait(Math.round(between(r,300,700)));
       await this.action(()=>{control.guard?.();return this.adb.shell('input','swipe',Math.round(x),Math.round(y),Math.round(x+between(r,-20,20)),Math.round(y+back),String(Math.round(between(r,250,420))));});
     }
-    await this.adb.wait(Math.round(r()<.08?between(r,4000,8000):between(r,900,3500)));
+    if(direction>0&&(this.untilRead??=3+Math.floor(r()*4))>0)this.untilRead--;
+    const read=direction>0&&this.untilRead===0;
+    if(read)this.untilRead=3+Math.floor(r()*4);
+    await this.adb.wait(Math.round(read?between(r,5000,14000):r()<.08?between(r,4000,8000):between(r,900,3500)));
     return {nodes};
   }
 }

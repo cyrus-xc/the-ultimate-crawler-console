@@ -369,7 +369,7 @@ test('web search stops at its own hourly and daily caps; other web reads go on',
  assert.equal(f.pacer.excludes(WEB,'search.posts'),false);
  f.pacer.started(WEB,'search.posts');
  assert.equal(f.pacer.excludes(WEB,'search.posts'),true,'2 an hour');
- assert.equal(f.pacer.excludes(WEB,'profile.posts'),false);assert.equal(f.pacer.excludes(REDMI,'search.posts'),false,'phones are not capped');
+ assert.equal(f.pacer.excludes(WEB,'profile.posts'),false);assert.equal(f.pacer.excludes(REDMI,'search.posts'),false,'a phone has its own caps');
  for(const h of [1,2,3]){f.at(afternoon+h*HOUR+MIN);assert.equal(f.pacer.excludes(WEB,'search.posts'),false,`hour ${h}`);f.pacer.started(WEB,'search.posts');}
  assert.equal(f.pacer.excludes(WEB,'search.posts'),true,'5 a day');
  f.at(localDay(afternoon)+DAY+12*HOUR);
@@ -383,4 +383,56 @@ test('the worker does not give a probation phone an excluded operation',()=>{
  assert.equal(store.claim({accepts:(id,p)=>p.operation!=='post.detail'}),null);
  assert.ok(store.claim({accepts:()=>true}),'claimable once accepted');
  store.close();
+});
+
+// 12-05 18:37 (and 12-02 09:47): after two or three deep searches in a row the
+// Redmi's next search found no page 2, and more searches went out 4-13 s apart.
+// A phone now spaces its searches, rests search after a stalled page, and reads
+// profiles meanwhile; the other phone is not held back.
+test('a phone spaces its searches and rests search after a stalled page; other work goes on',t=>{
+ const f=pacing(t,afternoon),cap=profile.android.op_caps['search.posts'];
+ assert.deepEqual(f.pacer.opCap(REDMI,'search.posts'),cap,'the live config spaces phone search');
+ assert.equal(f.pacer.excludes(REDMI,'search.posts'),false);
+ f.pacer.started(REDMI,'search.posts');f.at(afternoon+3*MIN);f.pacer.finished(REDMI,null,f.now(),'search.posts');
+ assert.equal(f.pacer.excludes(REDMI,'search.posts'),true,'no search right after a search');
+ assert.equal(f.pacer.excludes(REDMI,'profile.posts'),false,'profiles meanwhile');
+ assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),false,'the other phone may search');
+ f.at(afternoon+3*MIN+cap.gap_min[1]*MIN+1000);
+ assert.equal(f.pacer.excludes(REDMI,'search.posts'),false,'after the gap');
+ f.pacer.started(REDMI,'search.posts');f.pacer.finished(REDMI,'SEARCH_NEXT_PAGE_UNAVAILABLE',f.now(),'search.posts');
+ const stalled=f.now();
+ f.at(stalled+cap.rest_after.min[0]*MIN-1000);
+ assert.equal(f.pacer.excludes(REDMI,'search.posts'),true,'a stalled page rests search');
+ assert.equal(f.pacer.excludes(REDMI,'profile.posts'),false);
+ assert.ok(f.pacer.plan(REDMI).ops_resting['search.posts']>f.now(),'the plan shows the rest');
+ f.at(stalled+cap.rest_after.min[1]*MIN+1000);
+ assert.equal(f.pacer.excludes(REDMI,'search.posts'),false,'then it may search again');
+ assert.equal(f.pacer.plan(REDMI).ops_resting,undefined);
+ const rests=f.store.db.prepare("SELECT payload FROM events WHERE type='device.op_rest'").all().map(e=>JSON.parse(e.payload));
+ assert.deepEqual(rests.map(e=>[e.device_id,e.operation,e.code]),[[REDMI,'search.posts','SEARCH_NEXT_PAGE_UNAVAILABLE']]);
+});
+test('a phone takes at most its hourly searches, even at the shortest gaps',t=>{
+ const f=pacing(t,afternoon,{random:()=>0}),cap=profile.android.op_caps['search.posts'];let at=afternoon;
+ for(let i=0;i<cap.hourly;i++){
+  assert.equal(f.pacer.excludes(REDMI,'search.posts'),false,`search ${i+1}`);
+  f.pacer.started(REDMI,'search.posts');at+=MIN;f.at(at);f.pacer.finished(REDMI,null,at,'search.posts');at+=cap.gap_min[0]*MIN+1000;f.at(at);
+ }
+ assert.equal(f.pacer.excludes(REDMI,'search.posts'),true,`${cap.hourly} an hour`);
+});
+// 12-05: the search paging was 16 even 4-7 s scrolls in a row.
+test('paging stops to read the cards every few scrolls',async()=>{
+ const views=Array.from({length:12},(_,k)=>screen(['笔记','粉丝','卡片'+k]));
+ const f=fakeAdb(views),waits=[];f.adb.wait=async ms=>{waits.push(ms);};
+ const nav=new XhsNavigation(f.adb,{guard:()=>{},random:()=>.5});
+ await assert.rejects(nav.nextPage(()=>false,{maxSwipes:10}),{code:'PHONE_PAGE_RESPONSE_UNOBSERVED'});
+ // random .5: a 9.5 s read on every 5th scroll, a 2.2 s look after the others.
+ assert.deepEqual(waits,[2200,2200,2200,2200,9500,2200,2200,2200,2200,9500]);
+});
+test('a list end that does not move is given time to load before the next scroll',async()=>{
+ const stuck=screen(['笔记','粉丝','卡片']);
+ const f=fakeAdb([stuck]),waits=[];f.adb.wait=async ms=>{waits.push(ms);};
+ const nav=new XhsNavigation(f.adb,{guard:()=>{},random:()=>.5});
+ await assert.rejects(nav.nextPage(()=>false,{maxSwipes:12}),{code:'PHONE_PAGE_RESPONSE_UNOBSERVED'});
+ assert.deepEqual(waits,[2200,2200,4250,2200],'a 4.25 s wait after the first unchanged screen, then it stops');
+ assert.equal(f.commands.filter(c=>c[1]==='swipe').length,3);
 });

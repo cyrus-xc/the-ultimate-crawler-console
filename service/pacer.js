@@ -33,7 +33,7 @@ class Pacer {
     brake_until INTEGER NOT NULL DEFAULT 0, slow_until INTEGER NOT NULL DEFAULT 0,
     last_brake_at INTEGER, stopped_day INTEGER, reason TEXT)`);
   for(const [name,type] of [['run_op','TEXT'],['run_left','INTEGER'],['session_end','INTEGER'],['rest_until','INTEGER'],['hour_start','INTEGER'],['hour_count','INTEGER'],
-   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT'],['op_times','TEXT']])
+   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT'],['op_times','TEXT'],['op_next','TEXT']])
    if(!store.db.pragma('table_info(device_pacing)').some(c=>c.name===name))store.db.exec(`ALTER TABLE device_pacing ADD COLUMN ${name} ${type}`);
  }
  // Optional per-operation runs: e.g. at most 10-16 profile visits in a row,
@@ -73,13 +73,30 @@ class Pacer {
  excludes(id,op,now=this.now()){
   if(this.probation(id,now)?.exclude_ops?.includes(op))return true;
   const cap=this.opCap(id,op);if(!cap)return false;
+  if(now<(this.opNext(id)[op]||0))return true;
   const times=this.opTimes(id,now)[op]||[];
   return (cap.daily!=null&&times.filter(t=>t>=localDay(now)).length>=cap.daily)||(cap.hourly!=null&&times.filter(t=>t>now-HOUR).length>=cap.hourly);
  }
  // Per-operation day/hour caps (op_caps). Web search went back on 12-05 as a
  // fallback for resting phones, kept small: 653 web searches on 11-19 drew
  // 348 verification challenges.
+ // gap_min spaces one device's runs of the operation (the device takes other
+ // work meanwhile); rest_after rests it longer after a listed failure. Phone
+ // search, 12-02 and 12-05: after 2-3 deep searches back to back the next
+ // search's page 2 never came, and the next search went out 4-13 s later.
  opCap(id,op){return op?this.settings(id).op_caps?.[op]||null:null;}
+ opNext(id){
+  try{return JSON.parse(this.store.db.prepare('SELECT op_next FROM device_pacing WHERE device_id=?').get(id)?.op_next||'{}')||{};}catch{return {};}
+ }
+ spaceOp(id,op,code,now){
+  const cap=this.opCap(id,op);if(!cap)return;
+  const rest=!!(code&&cap.rest_after?.codes?.includes(code)),span=rest?cap.rest_after.min:cap.gap_min;
+  if(!Array.isArray(span))return;
+  const next=this.opNext(id),until=Math.round(now+this.between(span)*MIN);
+  next[op]=Math.max(next[op]||0,until);
+  this.store.db.prepare('UPDATE device_pacing SET op_next=? WHERE device_id=?').run(JSON.stringify(next),id);
+  if(rest)this.store.event(null,'device.op_rest',{device_id:id,operation:op,code,until:next[op]});
+ }
  opTimes(id,now){
   let all={};try{all=JSON.parse(this.store.db.prepare('SELECT op_times FROM device_pacing WHERE device_id=?').get(id)?.op_times||'{}');}catch{}
   const keep=Math.min(localDay(now),now-HOUR);
@@ -261,6 +278,7 @@ class Pacer {
    this.store.db.prepare('UPDATE device_pacing SET rest_until=?,session_end=NULL,run_left=NULL,next_at=? WHERE device_id=?')
     .run(rest,Math.round(rest+this.between(settings.resume_s||[0,0])*1000),id);
   }
+  this.spaceOp(id,op,code,now);
   if(code&&this.brakeCodes.has(code))this.brake(id,code,row,now);
  }
  // The next wake-up after `now`: the end of the next sleep window.
@@ -289,8 +307,9 @@ class Pacer {
  // Today's rhythm for one device, for the console and the activity scheduler.
  plan(id,now=this.now()){
   const use=this.usage(id,now),sleep=this.sleepWindow(id,now)||this.awake(id,now)&&[this.awake(id,now)[1],null];
+  const resting=Object.fromEntries(Object.entries(this.opNext(id)).filter(([,t])=>t>now));
   return {now,state:this.state(id,now),sleep,wake:use?.wake??null,bed:use?.bed??null,blocks:use?.blocks||[],target_ms:use?.target??null,
-   speed_level:this.pace(id,now),count:this.row(id,now).count};
+   speed_level:this.pace(id,now),count:this.row(id,now).count,...(Object.keys(resting).length?{ops_resting:resting}:{})};
  }
  inUse(id,now=this.now()){const use=this.usage(id,now);return !use||use.blocks.some(([from,to])=>now>=from&&now<to);}
 }
