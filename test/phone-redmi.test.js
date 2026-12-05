@@ -53,6 +53,21 @@ test('follow on the English Redmi taps only the row with its rednote ID, then Fo
  assert.deepEqual(taps.map(e=>e[1]),['search_all','search_users','profile']);
  assert.equal(s.log.some(e=>e[1]==='input keyevent 4'),false,'search link: no way back home needed');
 });
+// A verified account (王宁, 12-05 23:59) shows its title where the rednote ID
+// line is; the rest of the header is the same (labels from that night's miss).
+const verified=()=>redmi('profile').map(n=>/^rednote ID/.test(n.text||'')?{...n,text:'演员'}:n.text==='IP：Shanghai'?{...n,text:'IP：Liaoning'}:n);
+test('a verified profile without a rednote ID line is still a profile',()=>{
+ const p=verified();
+ assert.equal(parsers.isProfile(p),true);
+ assert.equal(parsers.onProfile(p,NICK),true);
+ assert.equal(parsers.isProfile(redmi('search_users')),false,'the Users list carries IDs but is no profile');
+});
+test('follow reaches a verified profile from the row with its rednote ID',async()=>{
+ const {s,social}=englishPhone({profile:verified()});
+ const r=await social.run('/follow',{nickname:NICK,user_id:'5be78c86d7af4c00018b6b3d',read_notes:0});
+ assert.deepEqual(r,{state:'followed',notes_read:0});
+ assert.deepEqual(s.log.filter(e=>e[0]==='tap').map(e=>e[1]),['search_all','search_users','profile']);
+});
 test('without a known rednote ID, namesakes stop the follow before any user is tapped',async()=>{
  const {s,social}=englishPhone();social.identify=()=>null;
  await assert.rejects(social.run('/follow',{nickname:NICK,user_id:'5be78c86d7af4c00018b6b3d',read_notes:0}),{code:'USER_AMBIGUOUS',scope:'item'});

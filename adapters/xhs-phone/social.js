@@ -53,7 +53,10 @@ const TAB=[/^(?:首页|Home)$/i,/^(?:消息|Messages?)$/i,/^(?:我|Me)$/i];
 const tabBar=nodes=>TAB.every(t=>nodes.some(n=>t.test(label(n))&&n.center))&&nodes.some(n=>/^(?:发布|release|Post|Publish|Create)$/i.test(n['content-desc']||''));
 // Home is the selected 首页 tab; the 我 tab also has a (profile) 搜索 icon.
 const isHome=nodes=>tabBar(nodes)&&nodes.some(n=>TAB[0].test(n['content-desc']||'')&&n.selected==='true')&&nodes.some(n=>['搜索','Search'].includes(label(n))&&clickable(n));
-const isProfile=nodes=>nodes.some(n=>RED_ID.test(label(n)))&&nodes.some(n=>/^(?:已选定)?笔记$|^Notes(?: selected)?$/i.test(label(n)));
+// A verified account (e.g. an actor, seen 12-05 on the Redmi) shows its title
+// (演员) where others show their rednote ID; every profile shows its IP line.
+const PROFILE_IP=/^IP(?:属地)?[：:]\s*\S+$/;
+const isProfile=nodes=>nodes.some(n=>RED_ID.test(label(n))||PROFILE_IP.test(label(n)))&&nodes.some(n=>/^(?:已选定)?笔记$|^Notes(?: selected)?$/i.test(label(n)));
 const profileRedId=nodes=>{for(const n of nodes){const m=label(n).match(RED_ID);if(m)return m[1];}return null;};
 const profileName=(nodes,nickname)=>{const {height}=viewport(nodes);return nodes.some(n=>sameName(label(n),nickname)&&rect(n)[1]<height*.25);};
 const isNote=nodes=>isNoteUi(nodes)||nodes.some(n=>n['content-desc']==='评论框');
@@ -434,7 +437,10 @@ class XhsSocial {
   this.trace.push('user_result');
   await this.tap(rows[0].node,900,2000);
   nodes=await this.waitFor(n=>isProfile(n)&&profileName(n,nickname),'PROFILE_UNCONFIRMED',{tries:6});
-  if(redId&&profileRedId(nodes)!==redId)fail('PROFILE_IDENTITY_MISMATCH','item',nickname);
+  // A profile without an ID line (verified) was reached from the row that
+  // carried the ID; one that shows another ID is the wrong account.
+  const shown=profileRedId(nodes);
+  if(redId&&shown&&shown!==redId)fail('PROFILE_IDENTITY_MISMATCH','item',nickname);
   this.trace.push('profile');
   return nodes;
  }
