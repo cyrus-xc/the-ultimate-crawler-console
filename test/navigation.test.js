@@ -179,3 +179,32 @@ test('a missing search filter control is recorded with what the screen showed',a
  assert.equal(incidents[0].reason,'UI_CONTROL_NOT_FOUND');
  assert.deepEqual(incidents[0].nodes.map(n=>n.t),['全部','最新','筛选']);assert.deepEqual(incidents[0].nodes[2],{t:'筛选',c:'TextView',x:900,y:300,click:true});
 });
+
+// OPPO 12-06 06:21: XHS reopened on a video note; its comment EditText was
+// taken for the search box and the query went nowhere (UI_CONTROL_AMBIGUOUS).
+{
+ const fs=require('node:fs'),path=require('node:path');
+ const {nodesFromXml}=require('../android/android_adb');
+ const {UiLocator}=require('../android/ui_locator');
+ const real=name=>nodesFromXml(fs.readFileSync(path.join(__dirname,'fixtures','xhs-phone-social',name+'.xml'),'utf8'));
+ const comment=real('dm_empty').find(n=>/EditText$/.test(n.class));
+ const noteWithComment=()=>[...real('note'),comment,{...comment,bounds:'[225,2700][1072,2850]',center:[648,2775]}];
+ test('only the top-bar EditText is the search input on the real Chinese screens',()=>{
+  const l=new UiLocator({serial:'c7dee0b3',appVersion:'9.56.0'});
+  assert.equal(l.locate('search.input',real('search_input')).node.text,'搜索, ');
+  assert.throws(()=>l.locate('search.input',noteWithComment()),{code:'UI_CONTROL_NOT_FOUND'});
+  assert.throws(()=>l.locate('search.input',real('editor')),{code:'UI_CONTROL_NOT_FOUND'},'title/body fields are lower down');
+ });
+ test('search started on a note with comment boxes goes back to the search entry before pasting',async()=>{
+  const typed=()=>real('search_input').map(n=>/EditText$/.test(n.class)?{...n,text:'搜索, 咖啡'}:n);
+  const views=[noteWithComment(),real('home_feed'),real('search_input'),real('search_input'),typed()];
+  const log=[];let clipboard=null;
+  const adb={serial:'c7dee0b3',ui:async()=>views.shift(),shell:async(...a)=>log.push(a.join(' ')),tap:async n=>log.push('tap '+(n.text||n['content-desc'])),wait:async()=>{}};
+  const nav=new XhsNavigation(adb,{guard:()=>{},writeClipboard:async(a,value)=>{clipboard=value;log.push('clipboard');}});
+  await nav.search('咖啡');
+  assert.equal(clipboard,'咖啡');
+  assert.ok(log.indexOf('input keyevent 4')<log.indexOf('tap 搜索'),'Back off the note first');
+  assert.ok(log.indexOf('tap 搜索')<log.indexOf('clipboard'),'the query is written only once the search box shows');
+  assert.equal(log.at(-1),'input keyevent 66');
+ });
+}

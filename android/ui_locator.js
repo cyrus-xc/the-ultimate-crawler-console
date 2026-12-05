@@ -7,7 +7,7 @@ const stableId=n=>{const id=n['resource-id']||'';return id && !/obfuscated|0_res
 const SORT_ANCHORS=['最多点赞','最多评论','最多收藏','Most liked','Most commented','Most saved'];
 const ROLES={
  'search.open':{labels:['搜索','Search','검색']},
- 'search.input':{classSuffix:'EditText'},
+ 'search.input':{classSuffix:'EditText',topBar:true},
  'search.query':{structural:'search_query'},
  'sort.open':{labels:['全部','All','筛选','排序','综合','Sort','Filter']},
  'filter.quick_general':{labels:['综合','Top']},
@@ -18,6 +18,12 @@ const ROLES={
  'sort.comment_descending':{labels:['最多评论','Most commented']},
  'sort.collect_descending':{labels:['最多收藏','Most saved']}
 };
+// The search box sits in the top bar. A note's comment box or an editor field
+// lower down is never the search input: OPPO 12-06 06:21, XHS reopened on a
+// video note and its EditTexts made the search input ambiguous.
+const SEARCH_BOX_TOP=.15;
+const boundsBottom=n=>{const m=String(n.bounds||'').match(/\]\[-?\d+,(-?\d+)\]$/);return m?+m[1]:0;};
+function inTopBar(node,nodes){const height=Math.max(0,...nodes.map(boundsBottom));return height<400||node.center[1]<=height*SEARCH_BOX_TOP;}
 class LocatorError extends Error{constructor(code,role){super(code);this.code=code;this.role=role;}}
 class UiLocator {
  constructor({serial,appVersion,root=null,now=Date.now}={}) {
@@ -34,7 +40,7 @@ class UiLocator {
     const y=submit[0].center[1],tolerance=Math.max(20,(submit[0].height||40)/2);
     return node.clickable==='true' && /TextView$/.test(node.class||'') && !!text(node) && node.center[0]>back[0].center[0] && node.center[0]<clear[0].center[0] && Math.abs(node.center[1]-y)<tolerance && Math.abs(clear[0].center[1]-y)<tolerance && Math.abs(back[0].center[1]-y)<tolerance;
   }
-  return !!node.center && node.enabled!=='false' && (spec.labels?spec.labels.includes(text(node)):(node.class||'').endsWith(spec.classSuffix));
+  return !!node.center && node.enabled!=='false' && (spec.labels?spec.labels.includes(text(node)):(node.class||'').endsWith(spec.classSuffix)) && (!spec.topBar||inTopBar(node,nodes));
  }
  locate(role,nodes){
   let matches=nodes.filter(n=>this.matches(role,n,nodes));

@@ -139,7 +139,10 @@ class XhsNavigation {
     }
     await this.shell('monkey','-p','com.xingin.xhs','-c','android.intent.category.LAUNCHER','1');
     let nodes=await this.ui();
-    let edits=nodes.filter(n=>/EditText$/.test(n.class||''));
+    // Only the top-bar EditText is the search box; XHS may reopen on a note
+    // whose comment box is an EditText too.
+    const searchBox=ns=>ns.filter(n=>this.locator.matches('search.input',n,ns));
+    let edits=searchBox(nodes);
     if(!edits.length){
       let search;
       for(let depth=0;depth<5;depth++){
@@ -153,7 +156,7 @@ class XhsNavigation {
       }
       for(let attempt=0;attempt<2;attempt++){
         await this.tap(search.node);await this.adb.wait(350);nodes=await this.ui();
-        if(nodes.some(n=>/EditText$/.test(n.class||''))){
+        if(searchBox(nodes).length){
           this.locator.locate('search.input',nodes);this.locator.confirm(search,'search_input_visible');break;
         }
         // An open filter sheet may consume the first click to dismiss itself.
@@ -162,14 +165,14 @@ class XhsNavigation {
         try{search=this.locator.locate('search.query',nodes);}catch{failed('SEARCH_INPUT_UNAVAILABLE');}
       }
     }
-    choose(nodes,n=>/EditText$/.test(n.class||'')&&n.center,'SEARCH_INPUT_UNAVAILABLE');
+    choose(nodes,n=>searchBox(nodes).includes(n),'SEARCH_INPUT_UNAVAILABLE');
     await this.action(()=>this.writeClipboard(this.adb,keyword,{port:this.clipboardPort}));
     await this.shell('monkey','-p','com.xingin.xhs','-c','android.intent.category.LAUNCHER','1');
     nodes=await this.ui();const inputCandidate=this.locator.locate('search.input',nodes),input=inputCandidate.node;
     await this.tap(input);await this.shell('input','keyevent','123');
     await this.shell('input','keyevent',...Array(Math.min(280,label(input).length+8)).fill('67'));
     await this.shell('input','keyevent','279');
-    nodes=await this.ui();const actual=label(choose(nodes,n=>/EditText$/.test(n.class||'')&&n.center,'SEARCH_INPUT_UNAVAILABLE')).replace(/^(?:搜索|Search),\s*/i,'');
+    nodes=await this.ui();const box=searchBox(nodes);const actual=label(choose(nodes,n=>box.includes(n),'SEARCH_INPUT_UNAVAILABLE')).replace(/^(?:搜索|Search),\s*/i,'');
     if(actual!==keyword)failed('SEARCH_INPUT_MISMATCH');
     this.locator.confirm(inputCandidate,'search_text_verified');
     if(submit)await this.submitSearch();
