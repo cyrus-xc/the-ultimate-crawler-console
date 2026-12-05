@@ -100,3 +100,11 @@ test('held discovery foreground checks cannot start or restart the App',async t=
  assert.equal(calls.some(a=>a[0]==='monkey'||a[0]==='am'),false);
  await runtime.close();
 });
+// 12-05: both phones lost their first search of the day to APP_MAIN_PROCESS_MISMATCH.
+test('an App process still starting is waited for; a different process name is a mismatch with its source',async t=>{
+ const {runtime,adb}=fixture(t),shell=adb.shell;let names=['<pre-initialized>\0','','com.xingin.xhs\0'];
+ adb.shell=async(...args)=>args[0]==='cat'?names.shift():shell(...args);
+ assert.equal(await runtime.waitForForeground(),'123');
+ names=['com.xingin.xhs:push\0'];
+ await assert.rejects(runtime.foregroundPid(),e=>e.code==='APP_MAIN_PROCESS_MISMATCH'&&e.scope==='device'&&e.diagnostics.stage==='foreground');
+});

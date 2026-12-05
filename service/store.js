@@ -18,6 +18,8 @@ const REPAIRABLE_UI_CODES=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RES
   'APP_WARNING_CANCEL_UNAVAILABLE','APP_WARNING_DISMISS_FAILED',
   // A command the gateway refused is the adapter's bug, not the phone's state.
   'ADB_COMMAND_UNSUPPORTED']);
+// An App or observer that ended: nothing to do with the item being read.
+const APP_ENDED_CODES=new Set(['APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED']);
 // A search results page whose filter or sort controls are missing.
 const SEARCH_FILTER_MISSES=new Set(['QUICK_FILTER_RESET_UNAVAILABLE','FILTER_RESET_UNAVAILABLE','SORT_CONTROL_UNAVAILABLE','SORT_OPTION_UNAVAILABLE']);
 function repairableUiMiss(error,platform,kind){
@@ -256,12 +258,21 @@ class Store {
         const target=parallelism(p.effort,free.length+running,competing);
         if(running>=target)continue;
         const attemptId=randomUUID(),at=this.now();
-        if(unit.started!==null && at-unit.started>=p.limits.execution_timeout_seconds*1000){
+        // The execution clock runs only while the unit is on a device: the
+        // wait after a device fault for the next free phone does not count
+        // (12-05: a search requeued at 14:00 met its first free phone at 14:57
+        // and failed EXECUTION_DEADLINE without running again).
+        let started=unit.started;
+        if(started!==null){
+          const last=this.db.prepare('SELECT max(finished) f FROM attempts WHERE unit_id=?').get(unit.id).f;
+          if(last!==null&&last>=started&&at>last)started+=at-last;
+        }
+        if(started!==null && at-started>=p.limits.execution_timeout_seconds*1000){
           this.db.prepare("UPDATE units SET state='failed',error=? WHERE id=?").run(canonical({code:'EXECUTION_DEADLINE'}),unit.id);this.settle(r.id);continue;
         }
         const lease=this.acquire(device.id,r.id,attemptId);
         this.db.prepare("INSERT INTO attempts(id,unit_id,device_id,state,started) VALUES (?,?,?,'running',?)").run(attemptId,unit.id,device.id,at);
-        this.db.prepare("UPDATE units SET state='running',started=coalesce(started,?) WHERE id=?").run(at,unit.id);
+        this.db.prepare("UPDATE units SET state='running',started=? WHERE id=?").run(started??at,unit.id);
         // Monotonic dispatch sequence ensures fair rotation even within one clock tick.
         const dispatch=this.db.prepare('SELECT coalesce(max(last_dispatch),0)+1 n FROM requests').get().n;
         this.db.prepare('UPDATE requests SET last_dispatch=? WHERE id=?').run(dispatch,r.id);
@@ -445,7 +456,13 @@ class Store {
       this.assertNoCommand(lease.device_id);
       const failure=this.profileFailureForRepair(lease.device_id);
       if(!failure || failure.seq!==seq)return false;
-      this.db.prepare(`INSERT OR IGNORE INTO unit_device_exclusions(unit_id,device_id)
+      // An ended App says nothing about the item: the repaired phone may try
+      // it once more (12-05: the repair barred the only free phone from the
+      // search it had just lost to APP_MAIN_PROCESS_MISMATCH). A second such
+      // failure there bars it, so failure and repair cannot loop.
+      const tries=this.db.prepare("SELECT count(*) n FROM attempts WHERE unit_id=? AND device_id=? AND state='failed' AND json_extract(error,'$.code')=?")
+        .get(failure.unit_id,lease.device_id,failure.code).n;
+      if(!(APP_ENDED_CODES.has(failure.code)&&tries<2))this.db.prepare(`INSERT OR IGNORE INTO unit_device_exclusions(unit_id,device_id)
         SELECT id,? FROM units WHERE id=? AND state IN ('queued','running','waiting_decision') AND started IS NOT NULL`).run(lease.device_id,failure.unit_id);
       this.db.prepare("UPDATE devices SET health='ready' WHERE id=?").run(lease.device_id);
       this.event(null,'device.recovered',{device_id:lease.device_id,reason:failure.code,failure_seq:seq});

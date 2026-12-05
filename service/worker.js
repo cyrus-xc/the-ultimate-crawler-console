@@ -89,7 +89,8 @@ class LocalWorker {
         else if(this.closing && e.code==='STOP_REQUESTED')this.store.yield(claim);
         else {const diagnostics=e.diagnostics,stage=diagnostics?.stage,exceptionType=diagnostics?.exception_type;
           this.store.fail(claim,{code:e.code||'ADAPTER_FAILED',scope:['item','device','platform'].includes(e.scope)?e.scope:'device',
-            ...(e.code==='CAPTURE_FAILED'&&['configuration','attachment','capture'].includes(stage)&&/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(exceptionType||'')?{diagnostics:{stage,exception_type:exceptionType}}:{})});}
+            // APP_MAIN_PROCESS_MISMATCH has four sources; keep which one (12-05 left none).
+            ...(['CAPTURE_FAILED','APP_MAIN_PROCESS_MISMATCH'].includes(e.code)&&['configuration','attachment','capture','foreground'].includes(stage)&&/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(exceptionType||'')?{diagnostics:{stage,exception_type:exceptionType}}:{})});}
       }catch(lost){if(lost.code==='DEVICE_COMMAND_ACTIVE'){this.store.quarantine(claim.device_id,'DEVICE_COMMAND_ACTIVE');return;}if(!['LEASE_LOST','ATTEMPT_LOST'].includes(lost.code))throw lost;}
     } finally {clearInterval(interval);clearTimeout(timeout);this.stoppers.delete(claim.attempt_id);
       if(this.pacer){try{const row=this.store.db.prepare('SELECT error FROM attempts WHERE id=?').get(claim.attempt_id);

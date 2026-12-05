@@ -75,8 +75,11 @@ class PhoneRuntime {
   const candidates=(await this.pidof(this.contract.package)).split(/\s+/);
   const appPid=foregroundMainPid(await this.adb.shell('dumpsys','activity','activities'),candidates);
   if(!appPid)return null;
-  const cmdline=await this.adb.shell('cat',`/proc/${appPid}/cmdline`);
-  if(cmdline.split('\0',1)[0]!==this.contract.package)throw fail('APP_MAIN_PROCESS_MISMATCH');
+  const name=(await this.adb.shell('cat',`/proc/${appPid}/cmdline`)).split('\0',1)[0];
+  // A process Zygote has just forked reads "<pre-initialized>" until it names
+  // itself, and an exiting one reads empty: not the App yet, ask again.
+  if(name===''||name==='<pre-initialized>')return null;
+  if(name!==this.contract.package)throw Object.assign(fail('APP_MAIN_PROCESS_MISMATCH'),{diagnostics:{stage:'foreground',exception_type:'ProcessNameMismatch'}});
   return appPid;
  }
  async waitForForeground(){

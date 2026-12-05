@@ -195,3 +195,39 @@ test('manual repair also returns a phone whose App or observer ended, never one 
   assert.equal((await repair.repair(phone)).health,expected,code);
  }
 });
+
+// 12-05 14:00: Redmi lost a search to APP_MAIN_PROCESS_MISMATCH, was repaired at
+// 14:07 and stayed barred from it; the search failed unrun at 14:57.
+test('a phone repaired after its App ended may retry that item once; a second loss bars it',async t=>{
+ const f=setup(t,{withWeb:false}),ended={code:'APP_MAIN_PROCESS_MISMATCH',scope:'device'};
+ f.store.fail(f.claim,ended);
+ assert.equal(f.device().health,'unavailable');
+ assert.equal((await repairService(t,f,async()=>true).repair(phone)).health,'ready');
+ const again=f.store.claim();
+ assert.equal(again?.unit_id,f.claim.unit_id);
+ f.store.fail(again,ended);
+ assert.equal((await repairService(t,f,async()=>true).repair(phone)).health,'ready');
+ assert.equal(f.store.claim(),null);
+ assert.equal(f.store.request(f.request.id).state,'failed');
+});
+
+test('the execution clock does not run while a requeued unit waits for a free device',t=>{
+ let now=0;const store=new Store(':memory:',{now:()=>now,leaseMs:60*60*1000});t.after(()=>{if(store.db.open)store.close();});
+ const capabilities=[{platform:'xiaohongshu',operation:'profile.posts'}];
+ for(const serial of ['a','b'])store.register({id:`android:${serial}`,kind:'android',serial,capabilities});
+ const request=store.submit({schema_version:'crawler.request.v1',idempotency_key:'clock',platform:'xiaohongshu',operation:'profile.posts',effort:'full',limits:{queue_timeout_seconds:10800},targets:[{user_id:'one'}]});
+ const busy=store.externalLease('android:b','pacer-rest');
+ const first=store.claim();assert.equal(first.device_id,'android:a');
+ now=5000;store.fail(first,{code:'APP_MAIN_PROCESS_MISMATCH',scope:'device'});
+ now=57*60*1000;store.releaseExternal(busy);
+ const second=store.claim();
+ assert.equal(second?.device_id,'android:b');
+ assert.equal(now-store.db.prepare('SELECT started FROM units WHERE id=?').get(second.unit_id).started,5000);
+ // Time on devices still adds up: 5 s + 600 s is past the 600 s limit.
+ now+=600*1000;store.fail(second,{code:'APP_MAIN_PROCESS_MISMATCH',scope:'device'});
+ store.db.prepare("UPDATE devices SET health='ready'").run();
+ now+=60*1000;
+ assert.equal(store.claim(),null);
+ assert.equal(JSON.parse(store.db.prepare('SELECT error FROM units WHERE id=?').get(second.unit_id).error).code,'EXECUTION_DEADLINE');
+ assert.equal(store.request(request.id).state,'failed');
+});
