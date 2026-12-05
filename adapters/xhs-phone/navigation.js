@@ -2,6 +2,7 @@
 const {DevicePause}=require('../../android/android_adb');
 const {writeAndroidClipboard}=require('../../android/android_clipboard');
 const {UiLocator,SORT_ANCHORS}=require('../../android/ui_locator');
+const panelOpen=nodes=>nodes.some(n=>SORT_ANCHORS.includes(label(n))||['重置','Reset','Clear'].includes(label(n)));
 const SORT_LABELS={general:'综合',time_descending:'最新',popularity_descending:'最多点赞',comment_descending:'最多评论',collect_descending:'最多收藏'};
 const label=n=>String(n?.text||n?.['content-desc']||'').trim();
 // Observed profile cards expose one clickable accessibility description, not
@@ -202,8 +203,11 @@ class XhsNavigation {
   // (label, class, position), so the fix starts from the real layout. OPPO's
   // Chinese build missed 综合 9 times on 12-01 and nothing recorded what it saw.
   controlMiss(role,error,nodes){
-    const seen=nodes.filter(n=>n.center&&(label(n)||/EditText$/.test(n.class||''))).sort((a,b)=>a.center[1]-b.center[1]||a.center[0]-b.center[0]).slice(0,60)
-     .map(n=>({t:label(n).slice(0,40),c:String(n.class||'').split('.').pop(),x:n.center[0],y:n.center[1],...(n.selected==='true'?{sel:true}:{}),...(n.clickable==='true'?{click:true}:{})}));
+    // Unlabeled buttons in the upper third (a filter icon has no text) are
+    // kept with their size; a grid of note cards further down is not.
+    const top=Math.max(0,...nodes.map(n=>n.center?n.center[1]+(n.height||0)/2:0))*.3;
+    const seen=nodes.filter(n=>n.center&&(label(n)||/EditText$/.test(n.class||'')||(n.clickable==='true'&&n.center[1]<=top))).sort((a,b)=>a.center[1]-b.center[1]||a.center[0]-b.center[0]).slice(0,80)
+     .map(n=>({t:label(n).slice(0,40),c:String(n.class||'').split('.').pop(),x:n.center[0],y:n.center[1],...(label(n)?{}:{w:n.width||null,h:n.height||null}),...(n.selected==='true'?{sel:true}:{}),...(n.clickable==='true'?{click:true}:{})}));
     this.adb.logIncident?.({kind:'control_miss',role,reason:error?.code||null,nodes:seen});
   }
   async sort(value){
@@ -216,12 +220,16 @@ class XhsNavigation {
     if(!expanded){
       let opener;try{opener=this.locator.locate('sort.open',nodes);}catch(e){this.controlMiss('sort.open',e,nodes);failed('SORT_CONTROL_UNAVAILABLE');}
       await this.tap(opener.node);await this.adb.wait(350);nodes=await this.ui();
+      // The panel slides in; the OPPO (GM1910) was read 350 ms after the tap
+      // and showed no panel yet (12-06 06:50). Look again for up to 3 s.
+      for(let look=0;look<6&&!panelOpen(nodes);look++){await this.adb.wait(500);nodes=await this.ui();}
     }
     // New tasks must not inherit filters selected by an earlier task/person.
     let reset;try{reset=this.locator.locate('sort.reset',nodes);}catch(e){this.controlMiss('sort.reset',e,nodes);failed('FILTER_RESET_UNAVAILABLE');}
     await this.tap(reset.node);await this.adb.wait(350);nodes=await this.ui();
     if(!nodes.some(n=>SORT_ANCHORS.includes(label(n)))){
       const opener=this.locator.locate('sort.open',nodes);await this.tap(opener.node);await this.adb.wait(350);nodes=await this.ui();
+      for(let look=0;look<6&&!nodes.some(n=>SORT_ANCHORS.includes(label(n)));look++){await this.adb.wait(500);nodes=await this.ui();}
     }
     let candidate;try{candidate=this.locator.locate('sort.'+value,nodes);}catch(e){this.controlMiss('sort.'+value,e,nodes);failed('SORT_OPTION_UNAVAILABLE');}
     await this.tap(candidate.node);this.pendingSort={value,candidate};

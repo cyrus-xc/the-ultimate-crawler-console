@@ -237,3 +237,26 @@ test('a missing search filter control is recorded with what the screen showed',a
   assert.ok(incidents[0].nodes.some(n=>n.c==='EditText'&&n.y===240));
  });
 }
+
+// OPPO 12-06 06:50: the sort panel was looked for 350 ms after 全部 was tapped
+// and was not there yet (labels from that control_miss).
+{
+ const at=(text,x,y,extra={})=>({text,class:'android.widget.TextView',center:[x,y],height:60,...extra});
+ const results=()=>[at('全部',120,414,{selected:'true'}),at('用户',390,414),at('综合',142,579,{selected:'true'}),at('最新',336,579),at('附近',530,579),
+  {class:'android.widget.ImageView',clickable:'true',center:[1410,579],width:60,height:120,text:''},at('咖啡日记',364,2399)];
+ const panel=()=>[...results(),at('综合',200,1000),at('最新',500,1000),at('最多点赞',800,1000),at('重置',300,1400)];
+ test('a sort panel that slides in slowly is waited for',async()=>{
+  const views=[results(),results(),results(),panel(),panel()];const taps=[];
+  const nav=new XhsNavigation({ui:async()=>views.shift(),tap:async n=>taps.push(n.text+'@'+n.center[1]),wait:async()=>{}},{guard:()=>{}});
+  await nav.sort('general');
+  assert.deepEqual(taps,['全部@414','重置@1400','综合@1000']);
+ });
+ test('a panel that never opens is reported with the unlabeled buttons near the top',async()=>{
+  const incidents=[];
+  const nav=new XhsNavigation({ui:async()=>results(),tap:async()=>{},wait:async()=>{},logIncident:e=>incidents.push(e)},{guard:()=>{}});
+  await assert.rejects(nav.sort('general'),{code:'FILTER_RESET_UNAVAILABLE'});
+  const icon=incidents[0].nodes.find(n=>n.c==='ImageView');
+  assert.deepEqual([icon.x,icon.y,icon.w,icon.h,icon.click],[1410,579,60,120,true]);
+  assert.equal(incidents[0].nodes.some(n=>n.t==='咖啡日记'),true,'labels anywhere are still kept');
+ });
+}
