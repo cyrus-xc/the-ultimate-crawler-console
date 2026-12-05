@@ -71,7 +71,7 @@ test('the web account spreads its daily items: at most 12 per hour',t=>{
   starts.push(f.now());f.pacer.started(WEB);f.pacer.finished(WEB);
  }
  assert.ok(capped>0,'the hourly cap was reached');
- for(let i=0;i+12<starts.length;i++)assert.ok(starts[i+12]-starts[i]>=45*MIN,'13 items bunched at '+i);
+ for(let i=0;i+12<starts.length;i++)assert.ok(starts[i+12]-starts[i]>=HOUR,'13 items within an hour at '+i);
  assert.ok(f.now()-afternoon>=7*HOUR,'100 items take most of the day, not two hours');
  const st=f.pacer.state(REDMI);
  assert.notEqual(st.state,'hourly_cap','phones have no hourly cap');
@@ -476,4 +476,25 @@ test('a device can search less than the others and keeps the shared spacing',t=>
  f.at(at);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true,'a fifth search waits for tomorrow');
  assert.equal(f.pacer.excludes(REDMI,'search.posts'),false);
  assert.equal(profile.android.speed.max,1.5);assert.equal(profile.web.speed.max,1.5,'the pace never passes 1.5');
+});
+
+// 12-04 00:00-00:43: web read 23 profiles in 43 minutes, 11 at the end of one
+// fixed hour window and 12 at the start of the next.
+test('the hourly cap is a rolling hour: no window edge lets twice the cap through',t=>{
+ const f=pacing(t,afternoon),WEB='web:xhs:default';
+ f.at(afternoon);f.pacer.started(WEB);f.pacer.finished(WEB);
+ for(let i=0;i<11;i++){f.at(afternoon+50*MIN+i*MIN);f.pacer.started(WEB);f.pacer.finished(WEB);}
+ // 61 min: the first item left the hour, so one more fits (12 in the hour).
+ f.at(afternoon+61*MIN);assert.equal(f.pacer.state(WEB).state,'ready');f.pacer.started(WEB);f.pacer.finished(WEB);
+ // 62 min: a fixed window would have restarted at 61 and let 11 more through.
+ f.at(afternoon+62*MIN);
+ const st=f.pacer.state(WEB);
+ assert.equal(st.state,'hourly_cap','12 already in the last hour');
+ assert.equal(st.until,afternoon+50*MIN+HOUR,'free again an hour after the oldest of those 12');
+});
+test('a row from before the rolling hour keeps its last window count',t=>{
+ const f=pacing(t,afternoon),WEB='web:xhs:default';
+ f.at(afternoon);f.pacer.started(WEB);
+ f.store.db.prepare("UPDATE device_pacing SET hour_times=NULL,hour_start=?,hour_count=12 WHERE device_id=?").run(afternoon,WEB);
+ f.at(afternoon+30*MIN);assert.equal(f.pacer.state(WEB).state,'hourly_cap');
 });

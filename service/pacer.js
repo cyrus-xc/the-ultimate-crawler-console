@@ -33,7 +33,7 @@ class Pacer {
     brake_until INTEGER NOT NULL DEFAULT 0, slow_until INTEGER NOT NULL DEFAULT 0,
     last_brake_at INTEGER, stopped_day INTEGER, reason TEXT)`);
   for(const [name,type] of [['run_op','TEXT'],['run_left','INTEGER'],['session_end','INTEGER'],['rest_until','INTEGER'],['hour_start','INTEGER'],['hour_count','INTEGER'],
-   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT'],['op_times','TEXT'],['op_next','TEXT']])
+   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT'],['op_times','TEXT'],['op_next','TEXT'],['hour_times','TEXT']])
    if(!store.db.pragma('table_info(device_pacing)').some(c=>c.name===name))store.db.exec(`ALTER TABLE device_pacing ADD COLUMN ${name} ${type}`);
  }
  // Optional per-operation runs: e.g. at most 10-16 profile visits in a row,
@@ -44,6 +44,16 @@ class Pacer {
  rateFor(id,op){const r=this.settings(id).rate;return r&&op&&r.ops.includes(op)?r:null;}
  rateTimes(id,now){
   let times=[];try{times=JSON.parse(this.store.db.prepare('SELECT rate_times FROM device_pacing WHERE device_id=?').get(id)?.rate_times||'[]');}catch{}
+  return times.filter(t=>t>now-HOUR);
+ }
+ // The hourly cap counts starts in any rolling hour. A window anchored at its
+ // first item let web read 23 profiles in 43 minutes across two windows
+ // (12-04 00:00-00:43). Rows from before keep their last window's count.
+ hourTimes(id,now){
+  const row=this.store.db.prepare('SELECT hour_times,hour_start,hour_count FROM device_pacing WHERE device_id=?').get(id);
+  let times=[];
+  if(row?.hour_times==null){if(row?.hour_start>now-HOUR)times=Array(row.hour_count||0).fill(row.hour_start);}
+  else try{times=JSON.parse(row.hour_times)||[];}catch{}
   return times.filter(t=>t>now-HOUR);
  }
  rateCap(id,now){const r=this.settings(id).rate;return r?Math.max(1,Math.floor(r.per_hour*this.pace(id,now))):null;}
@@ -234,8 +244,7 @@ class Pacer {
   if(row.count>=settings.daily_cap)return {state:'daily_cap',until:localDay(now)+DAY};
   // Spread the day's items over the waking hours instead of spending them all
   // right after midnight.
-  if(settings.hourly_cap&&row.hour_start&&now<row.hour_start+HOUR&&row.hour_count>=settings.hourly_cap)
-   return {state:'hourly_cap',until:row.hour_start+HOUR};
+  if(settings.hourly_cap){const times=this.hourTimes(id,now);if(times.length>=settings.hourly_cap)return {state:'hourly_cap',until:times[times.length-settings.hourly_cap]+HOUR};}
   const cap=this.rateCap(id,now);
   if(cap){const times=this.rateTimes(id,now);if(times.length>=cap)return {state:'rate_cap',until:times[times.length-cap]+HOUR};}
   if(now<row.break_until)return {state:'break',until:row.break_until};
@@ -249,6 +258,7 @@ class Pacer {
   this.store.db.prepare('UPDATE device_pacing SET count=count+1,burst_left=burst_left-1 WHERE device_id=?').run(id);
   if(!row.hour_start||now>=row.hour_start+HOUR)this.store.db.prepare('UPDATE device_pacing SET hour_start=?,hour_count=1 WHERE device_id=?').run(now,id);
   else this.store.db.prepare('UPDATE device_pacing SET hour_count=hour_count+1 WHERE device_id=?').run(id);
+  this.store.db.prepare('UPDATE device_pacing SET hour_times=? WHERE device_id=?').run(JSON.stringify([...this.hourTimes(id,now),now]),id);
   if(this.rateFor(id,op))this.store.db.prepare('UPDATE device_pacing SET rate_times=? WHERE device_id=?').run(JSON.stringify([...this.rateTimes(id,now),now]),id);
   if(this.opCap(id,op)){const times=this.opTimes(id,now);times[op]=[...(times[op]||[]),now];this.store.db.prepare('UPDATE device_pacing SET op_times=? WHERE device_id=?').run(JSON.stringify(times),id);}
   // A usage session starts with the first item; an old one that ended while
