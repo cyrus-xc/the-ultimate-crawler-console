@@ -154,7 +154,7 @@ class Guard {
   const head=result.ok?`Crawler guard paused ${id} for ${minutes} min (until ${stamp(until)}).`
    :`Crawler guard could not pause ${id} (${result.code}). Please run: fleetctl set ${id} off --hours 2`;
   const text=`${head}\nRule: ${hits.map(h=>h.code+': '+h.text).join('; ')}\nLast 60 min: ${describe(summary)}`+
-   (advice?`\nDeepSeek: ${advice.why}${advice.suggest?`\nSuggestion: ${advice.suggest}`:''}`:'\n(local model unavailable)');
+   (advice?`\nLocal model (explains only): ${advice.why}${advice.suggest?`\nSuggestion: ${advice.suggest}`:''}`:'\n(local model unavailable)');
   this.w.journal(`가드 일시정지 · ${id}`,text);
   await this.w.feishu(text,{all:true});
  }
@@ -163,7 +163,7 @@ class Guard {
   this.record({device:id,hits:[],summary,advice});
   // The model's pause wish is reported for a person to decide; it is never applied.
   if(advice?.verdict==='pause'){
-   const text=`Crawler guard: DeepSeek suggests pausing ${id} (not applied; the fixed rules did not fire).\nLast 60 min: ${describe(summary)}\nWhy: ${advice.why}`+
+   const text=`Crawler guard: the local model suggests pausing ${id} (not applied; the fixed rules did not fire).\nLast 60 min: ${describe(summary)}\nWhy: ${advice.why}`+
     (advice.suggest?`\nSuggestion: ${advice.suggest}`:'');
    this.w.journal(`모델 일시정지 제안 · ${id}`,text);
    await this.w.feishu(text);

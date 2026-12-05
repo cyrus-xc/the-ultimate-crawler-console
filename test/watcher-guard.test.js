@@ -159,7 +159,7 @@ test('without a rule hit the model may only recommend a pause, which is reported
  const w=f.watcher();await w.guard.cycle(START);
  assert.equal(f.modeCalls().length,0,'no mode change');
  const [text]=f.sent();
- assert.match(text,/DeepSeek suggests pausing android:p \(not applied; the fixed rules did not fire\)/);
+ assert.match(text,/the local model suggests pausing android:p \(not applied; the fixed rules did not fire\)/);
  assert.ok(!text.includes('<at'),'a suggestion is not an @All alert');
  f.setReply('VERDICT: ok\nWHY: Fine.\nSUGGEST: none');
  f.log(calm(START+HOUR));f.at(START+HOUR);await w.guard.cycle(f.now());

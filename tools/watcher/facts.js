@@ -1,0 +1,145 @@
+'use strict';
+// Code-computed facts for one crawler interruption. The local model is asked
+// only to pick among the causes these facts support, or "unknown"; the
+// confidence and the value to review are decided here, never by the model.
+// (Until 12-05 the model got raw JSON and had to name one trigger and one
+// pacing value every time, so it always produced both, evidence or not.)
+const {summarize,HUMAN_BASELINE}=require('./guard');
+
+const MIN=60000;
+// What each code means, in the words Feishu readers need.
+const GLOSSARY={
+ VERIFICATION_REQUIRED:'XHS showed a verification (slider or captcha) screen: a platform signal about the account or device.',
+ CRAWLER_VERIFICATION_REQUIRED:'XHS showed a verification screen: a platform signal about the account or device.',
+ LOGIN_OR_VERIFICATION_REQUIRED:'XHS asked to log in or verify: a platform signal, or an expired session.',
+ LOGIN_REQUIRED:'The account was logged out (session expired or revoked).',
+ XHS_ACCESS_RESTRICTED:'XHS restricted access to a page or the account: a platform signal.',
+ CRAWLER_ACCESS_RESTRICTED:'XHS restricted access: a platform signal.',
+ ACCESS_RESTRICTED:'XHS restricted access: a platform signal.',
+ PHONE_CAPTCHA:'A captcha appeared on the phone: a platform signal.',
+ UI_BLOCKED_BY_OVERLAY:'Something covered the XHS screen (an XHS prompt or an Android dialog).',
+ UI_BLOCKED:'The phone saw the screen stop responding to scrolling; an overlay is named when one was seen.',
+ XHS_NOTICE:'XHS showed a notice the phone dismissed (rules reminder, update, activity); usually informational.',
+ SEARCH_NEXT_PAGE_UNAVAILABLE:'A search result list stopped loading more results (page 2 or later never came).',
+ PHONE_PAGE_RESPONSE_UNOBSERVED:'The phone scrolled but no new page of data arrived.',
+ PHONE_FIRST_PAGE_UNOBSERVED:'A profile or search opened but its first page of data never arrived.',
+ QUICK_FILTER_RESET_UNAVAILABLE:'Our adapter did not find the search filter reset control: our UI miss, not a platform signal.',
+ FILTER_RESET_UNAVAILABLE:'Our adapter did not find a filter control: our UI miss.',
+ APP_MAIN_PROCESS_MISMATCH:'The XHS App had restarted under us at attachment: our side, not a platform signal.',
+ OBSERVER_DETACHED:'Our screen observer stopped: our side.',
+};
+const PLATFORM_SIGNALS=new Set(['VERIFICATION_REQUIRED','CRAWLER_VERIFICATION_REQUIRED','LOGIN_OR_VERIFICATION_REQUIRED',
+ 'XHS_ACCESS_RESTRICTED','CRAWLER_ACCESS_RESTRICTED','ACCESS_RESTRICTED','PHONE_CAPTCHA']);
+const STALL_CODES=new Set(['SEARCH_NEXT_PAGE_UNAVAILABLE','PHONE_PAGE_RESPONSE_UNOBSERVED']);
+const SEARCH_OPS=new Set(['search.posts','place.search']);
+// Labels of an ordinary search result page (tabs), in both XHS builds.
+const RESULT_PAGE=/^(?:Top|Latest|Nearby|综合|最新|附近|最热)$/;
+// The value a person would review for each cause; null when nothing in our
+// pacing explains it.
+const REVIEW={
+ search_burst:'android.op_caps.search.posts.gap_min (minutes between searches)',
+ stalled_pages:'android.op_caps.search.posts.rest_after.min (rest after a stalled page)',
+ fast_gestures:'adapter scroll rhythm (adapters/xhs-phone/navigation.js swipe/read waits)',
+ link_burst:'android.rate.per_hour (profile reads an hour)',
+ no_break:'android.burst / android.break_s (items before a break, break length)',
+ long_day:'devices.<id>.daily_cap',
+ session_expiry:null,notice_only:null,our_ui_miss:null,
+};
+
+const median=values=>{if(!values.length)return null;const s=[...values].sort((a,b)=>a-b);return s[Math.floor((s.length-1)/2)];};
+const r1=x=>x===null?null:Math.round(x*10)/10;
+
+// incident: {code, op, overlay, labels}; seq: watcher.sequence(); inputs: raw
+// input-log rows of the 30 min before; ctx: {searchGapMin, dailyCap, countToday}.
+function incidentFacts(incident,seq,inputs,ctx={}){
+ const code=incident.code,items=seq.items||[];
+ const before=items.filter(i=>i.t<=60);
+ const searches=before.filter(i=>SEARCH_OPS.has(i.op)).map(i=>i.t).sort((a,b)=>a-b);
+ const searchGaps=[];for(let i=1;i<searches.length;i++)searchGaps.push((searches[i]-searches[i-1])/60);
+ const stalls=before.filter(i=>STALL_CODES.has(i.code)).length;
+ const s=summarize(inputs,[],{from:0,to:30*MIN});
+ const swipes=inputs.filter(e=>e.kind==='swipe').map(e=>e.at).sort((a,b)=>a-b);
+ let swipesMaxMin=0;for(let i=0,j=0;i<swipes.length;i++){while(swipes[i]-swipes[j]>=MIN)j++;swipesMaxMin=Math.max(swipesMaxMin,i-j+1);}
+ const gapsS=seq.gaps_s||[];
+ const longestGapMin=gapsS.length?r1(Math.max(...gapsS)/60):null;
+ const resultPage=(incident.labels||[]).some(l=>RESULT_PAGE.test(String(l).trim()));
+ const facts={
+  code,meaning:GLOSSARY[code]||null,platform_signal:PLATFORM_SIGNALS.has(code),op:incident.op||null,
+  items_30min:before.length,failed_30min:before.filter(i=>i.state==='failed').length,
+  searches_30min:searches.length,closest_searches_min:searchGaps.length?r1(Math.min(...searchGaps)):null,
+  search_gap_rule_min:ctx.searchGapMin??null,stalled_pages_30min:stalls,
+  swipes_30min:swipes.length,swipes_max_per_min:swipesMaxMin,
+  gesture_gap_median_s:s.gap_median_s,gesture_gap_p10_s:s.gap_p10_s,gestures_30min:s.actions,
+  deep_links_max_10min:s.open_link_max_10min,
+  item_gap_median_s:median(gapsS),longest_pause_min:longestGapMin,
+  items_today:ctx.countToday??null,daily_cap:ctx.dailyCap??null,
+  overlay_seen:incident.overlay||null,screen_is_result_list:resultPage,
+ };
+ const candidates=[];
+ const add=(id,evidence)=>candidates.push({id,evidence,review:REVIEW[id]});
+ if(code==='XHS_NOTICE')add('notice_only','a notice the phone dismissed; work went on');
+ else if(code==='LOGIN_REQUIRED'&&facts.failed_30min===0)add('session_expiry',`logged out with ${facts.items_30min} items and no failure in the 30 min before`);
+ else if(!facts.platform_signal&&!['UI_BLOCKED','UI_BLOCKED_BY_OVERLAY'].includes(code))add('our_ui_miss',GLOSSARY[code]||code);
+ if(code==='UI_BLOCKED'&&!facts.overlay_seen&&facts.screen_is_result_list)
+  add('stalled_pages',`no overlay was seen and the screen was the ordinary result list: the list stopped loading (${stalls} stalled page(s) in 30 min)`);
+ else if(stalls)add('stalled_pages',`${stalls} search/profile page(s) stopped loading in the 30 min before`);
+ const ruleMin=ctx.searchGapMin??4;
+ if(searches.length>=3||(facts.closest_searches_min!==null&&facts.closest_searches_min<ruleMin))
+  add('search_burst',`${searches.length} searches in 30 min, closest ${facts.closest_searches_min??'-'} min apart (spacing rule ${ruleMin} min)`);
+ const p10=HUMAN_BASELINE.fast_gap_p10_s;
+ // The guard's baseline (checked against four days of real input), or a
+ // sustained one swipe every 2.4 s; a feed read swipes 10-15 times a minute.
+ if((s.actions>=15&&s.gap_p10_s!==null&&s.gap_p10_s<p10)||swipesMaxMin>=25)
+  add('fast_gestures',`gesture gap p10 ${s.gap_p10_s??'-'} s (baseline ${p10} s), up to ${swipesMaxMin} swipes in one minute`);
+ if(s.open_link_max_10min>HUMAN_BASELINE.open_link_10min_min)
+  add('link_burst',`${s.open_link_max_10min} deep links within 10 min (baseline ${HUMAN_BASELINE.open_link_10min_min})`);
+ if(before.length>=10&&longestGapMin!==null&&longestGapMin<3)
+  add('no_break',`${before.length} items in 30 min, no pause longer than ${longestGapMin} min`);
+ if(facts.daily_cap&&facts.items_today!==null&&facts.items_today>=0.8*facts.daily_cap)
+  add('long_day',`${facts.items_today} items today of a ${facts.daily_cap} cap`);
+ // Confidence by rule, not by the model: one behavioural cause stands out, or
+ // several compete, or nothing in the evidence explains a platform signal.
+ const behavioural=candidates.filter(c=>REVIEW[c.id]);
+ const benign=candidates.some(c=>['notice_only','session_expiry','our_ui_miss'].includes(c.id));
+ const confidence=benign&&!facts.platform_signal?'high':behavioural.length===1?'medium':'low';
+ return {facts,candidates,confidence};
+}
+
+const factLine=f=>[
+ `${f.items_30min} items (${f.failed_30min} failed) in the 30 min before`,
+ `${f.searches_30min} searches`+(f.closest_searches_min!==null?`, closest ${f.closest_searches_min} min apart`:''),
+ `${f.stalled_pages_30min} stalled pages`,
+ `${f.swipes_30min} swipes (max ${f.swipes_max_per_min}/min), gesture gap p10 ${f.gesture_gap_p10_s??'-'} s`,
+ ...(f.items_today!==null?[`${f.items_today} items today`+(f.daily_cap?` of ${f.daily_cap}`:'')]:[]),
+].join('; ');
+
+// The prompt: glossary, facts, candidates, and past reviewed cases. The model
+// returns JSON; anything else is replaced by the code's own pick.
+function prompt(incident,result,examples=[]){
+ const ids=result.candidates.map(c=>c.id);
+ const system='You explain one interruption of a Xiaohongshu crawler account to partners, in English. '+
+  'The facts were computed by code and are correct; do not invent numbers or events. '+
+  `Pick the cause only from these ids: ${JSON.stringify([...ids,'unknown'])}. Choose "unknown" when no candidate fits the facts. `+
+  'Return only JSON: {"screen":"what the screen or notice says, from the labels, at most 12 words, or empty","cause":"one id","why":"one sentence that cites a number from the facts"}';
+ const user=JSON.stringify({incident:{code:incident.code,op:incident.op||null,overlay:incident.overlay||null,screen_labels:(incident.labels||[]).slice(0,20)},
+  meaning:result.facts.meaning,facts:result.facts,candidates:result.candidates.map(({id,evidence})=>({id,evidence})),
+  past_reviewed_cases:examples.slice(0,4)});
+ return {system,user};
+}
+function parseAnswer(text,result){
+ const ids=new Set([...result.candidates.map(c=>c.id),'unknown']);
+ let j=null;
+ if(text)try{j=JSON.parse(String(text).replace(/^```(?:json)?\s*|\s*```$/g,'').trim().match(/\{[\s\S]*\}/)?.[0]||'');}catch{j=null;}
+ if(!j||!ids.has(j.cause)||typeof j.why!=='string')return null;
+ return {screen:typeof j.screen==='string'?j.screen.slice(0,120):'',cause:j.cause,why:j.why.slice(0,300)};
+}
+// What the screen was, when the code can tell: the model copied a post title
+// off an ordinary result list as "the screen" (12-05 18:38 replay).
+const codeScreen=(facts)=>facts.screen_is_result_list&&!facts.overlay_seen?'the ordinary search result list, no overlay':null;
+// The code's own pick when the model is down or answers out of bounds.
+function fallback(result){
+ const c=result.candidates[0];
+ return c?{screen:'',cause:c.id,why:c.evidence,by:'code'}:{screen:'',cause:'unknown',why:'no rule in the evidence explains it',by:'code'};
+}
+
+module.exports={incidentFacts,prompt,parseAnswer,fallback,factLine,codeScreen,GLOSSARY,PLATFORM_SIGNALS,REVIEW};

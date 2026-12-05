@@ -6,7 +6,7 @@ const {Watcher}=require('../tools/watcher/watcher');
 const {createInputLog}=require('../service/input_log');
 
 function input(extra={}){return {schema_version:'crawler.request.v1',idempotency_key:'w1',platform:'xiaohongshu',operation:'post.detail',effort:'full',targets:[{post_id:'n1'}],...extra};}
-function setup(t,{local=true}={}){
+function setup(t,{local=true,reply='트리거: 연속 상세 열기'}={}){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'watcher-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  const runtime=path.join(dir,'runtime'),analysis=path.join(dir,'analysis');
  fs.mkdirSync(runtime,{recursive:true});fs.mkdirSync(path.join(analysis,'runtime'),{recursive:true});fs.mkdirSync(path.join(analysis,'core','llm'),{recursive:true});
@@ -18,13 +18,13 @@ function setup(t,{local=true}={}){
  store.register({id:'android:p',kind:'android',serial:'p',capabilities:[{platform:'xiaohongshu',operation:'post.detail'}]});
  const calls=[];
  const fetchImpl=async(url,options)=>{const body=JSON.parse(options.body||'{}');calls.push({url,body});
-  const json=url.includes('tenant_access_token')?{tenant_access_token:'t'}:url.includes('chat/completions')?{choices:[{message:{content:'트리거: 연속 상세 열기'}}]}:{code:0};
+  const json=url.includes('tenant_access_token')?{tenant_access_token:'t'}:url.includes('chat/completions')?{choices:[{message:{content:reply}}]}:{code:0};
   return {ok:true,json:async()=>json};};
  return {runtime,analysis,store,calls,fetchImpl,at:v=>{now=v;},now:()=>now};
 }
 
 test('a detection is journaled with its preceding sequence and analysed only by a local model',async t=>{
- const f=setup(t);
+ const f=setup(t,{reply:'{"screen":"","cause":"unknown","why":"1 item and 1 swipe before; nothing in the facts explains it"}'});
  const log=createInputLog(path.join(f.runtime,'input-log'),{now:f.now});
  log('android:p',{kind:'swipe',values:[1,2,3,4,400]});
  const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
@@ -33,7 +33,9 @@ test('a detection is journaled with its preceding sequence and analysed only by 
  await w.cycle();
  const incident=JSON.parse(fs.readFileSync(path.join(f.runtime,'watcher','incidents.jsonl'),'utf8').trim());
  assert.equal(incident.code,'XHS_ACCESS_RESTRICTED');assert.equal(incident.sequence.items.length,1);
- assert.equal(incident.sequence.input_counts.swipe,1);assert.match(incident.analysis,/트리거/);
+ assert.equal(incident.sequence.input_counts.swipe,1);
+ assert.equal(incident.analysis.cause,'unknown');assert.equal(incident.analysis.by,'model');assert.match(incident.analysis.why,/1 swipe/);
+ assert.equal(incident.facts.platform_signal,true);assert.equal(incident.facts.swipes_30min,1);assert.equal(incident.confidence,'low');
  const llm=f.calls.find(c=>c.url.includes('chat/completions'));
  assert.equal(llm.url,'http://127.0.0.1:18199/v1/chat/completions');assert.equal(llm.body.model,'M');
  assert.match(fs.readFileSync(path.join(f.runtime,'watcher','journal.md'),'utf8'),/XHS_ACCESS_RESTRICTED/);
@@ -47,7 +49,8 @@ test('a metered model is never called; evidence is still recorded',async t=>{
  f.store.submit(input());const claim=f.store.claim();f.store.fail(claim,{code:'VERIFICATION_REQUIRED',scope:'platform'});
  await w.cycle();
  assert.ok(!f.calls.some(c=>c.url.includes('chat/completions')));
- assert.equal(JSON.parse(fs.readFileSync(path.join(f.runtime,'watcher','incidents.jsonl'),'utf8').trim()).analysis,null);
+ const recorded=JSON.parse(fs.readFileSync(path.join(f.runtime,'watcher','incidents.jsonl'),'utf8').trim());
+ assert.deepEqual([recorded.analysis.by,recorded.analysis.cause],['code','unknown'],'the code\'s own reading stands in');
 });
 
 test('a phone needing repair alerts once with @All and the database stays untouched',async t=>{
@@ -206,4 +209,18 @@ test('a phone adb cannot see for 30 minutes asks a person once; a short drop doe
 test('the watcher self-fixes exactly the phone failures the service can repair',()=>{
  const {SELF_FIX}=require('../tools/watcher/watcher.js'),{REPAIRABLE_UI_CODES}=require('../service/store.js');
  assert.deepEqual([...SELF_FIX].sort(),[...REPAIRABLE_UI_CODES].sort());
+});
+
+// 12-05: the model got raw JSON and had to name a trigger and a value every
+// time. Now a reply outside the code's candidates is dropped for the code's pick.
+test('a model answer outside the code-checked candidates is replaced by the code pick',async t=>{
+ const f=setup(t,{reply:'{"screen":"x","cause":"rapid_swipes","why":"made up"}'});
+ const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
+ f.store.submit(input());const claim=f.store.claim();f.store.fail(claim,{code:'VERIFICATION_REQUIRED',scope:'platform'});
+ await w.cycle();
+ const recorded=JSON.parse(fs.readFileSync(path.join(f.runtime,'watcher','incidents.jsonl'),'utf8').trim());
+ assert.deepEqual([recorded.analysis.by,recorded.analysis.cause],['code','unknown']);
+ const sent=f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content).text).join('\n');
+ assert.match(sent,/Meaning: XHS showed a verification/);assert.match(sent,/Facts \(code\):/);
+ assert.match(sent,/Value to review: none/);assert.ok(!/rapid_swipes/.test(sent));
 });

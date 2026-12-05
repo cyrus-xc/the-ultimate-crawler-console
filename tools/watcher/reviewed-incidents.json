@@ -1,0 +1,20 @@
+[
+  {
+    "when": "2026-12-05 18:38",
+    "device": "Redmi",
+    "code": "UI_BLOCKED",
+    "op": "search.posts",
+    "facts": "no overlay; screen was the ordinary result list (Top/Latest tabs); 2 SEARCH_NEXT_PAGE_UNAVAILABLE in the 30 min before; searches went out 4-13 s apart; 59 swipes",
+    "reviewed_cause": "stalled_pages",
+    "note": "the list stopped loading after searches in quick succession; fixed by spacing searches and resting search after a stalled page (commit ea66f78)"
+  },
+  {
+    "when": "2026-12-01 07:38",
+    "device": "OPPO",
+    "code": "VERIFICATION_REQUIRED",
+    "op": "search.posts",
+    "facts": "came during a search; the spacing of the searches before it was not recorded",
+    "reviewed_cause": "unknown",
+    "note": "an operator cleared it 12-02 10:28; both phone verifications so far came during searches"
+  }
+]

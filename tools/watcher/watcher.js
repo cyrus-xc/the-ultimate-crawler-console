@@ -14,6 +14,8 @@
 // It runs until WATCHER_UNTIL when set, otherwise permanently.
 const fs=require('node:fs'),path=require('node:path');
 const Database=require('better-sqlite3');
+const {incidentFacts,prompt:factPrompt,parseAnswer,fallback,factLine,codeScreen,REVIEW,GLOSSARY}=require('./facts');
+const {loadProfile}=require('../../service/pacer');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const localDay=ms=>Math.floor((ms+OFFSET)/DAY)*DAY-OFFSET;
@@ -250,20 +252,36 @@ class Watcher {
   for(const incident of found){
    const seq=this.sequence(incident.device,incident.at);
    const record={agent:AGENT,...incident,sequence:seq};
-   // Feishu is read by partners: the explanation is written in English.
-   const answer=await this.ask(
-    'You review a Xiaohongshu crawler account that was interrupted (verification, login loss, a notice, a restriction). Use only the evidence. Answer in English, at most 4 short lines: 1) what the screen/notice says if labels are given 2) most likely trigger in the preceding sequence 3) confidence low/medium/high 4) one pacing value to change.',
-    JSON.stringify(record));
-   record.analysis=answer;
+   // Code first: facts, candidate causes, confidence. The model only picks a
+   // candidate (or "unknown") and words it; out-of-bounds answers are dropped.
+   const result=incidentFacts(incident,seq,this.inputs(incident.device,incident.at-30*MIN,incident.at+MIN),this.pacingContext(incident.device,seq));
+   const {system,user}=factPrompt(incident,result,this.reviewedIncidents());
+   const picked=parseAnswer(await this.ask(system,user,{maxTokens:300}),result);
+   const analysis=picked?{...picked,by:'model'}:fallback(result);
+   analysis.screen=codeScreen(result.facts)||analysis.screen;
+   const review=REVIEW[analysis.cause]||null;
+   record.facts=result.facts;record.candidates=result.candidates;record.confidence=result.confidence;record.analysis=analysis;
    this.append('incidents.jsonl',JSON.stringify(record)+'\n');
    const screen=incident.labels?.length?incident.labels.slice(0,12).join(' | '):'';
+   const causeLine=`${analysis.cause}: ${analysis.why} (confidence ${result.confidence}, set by rule; cause picked by ${analysis.by==='model'?'the local model from code-checked candidates':'code, local model unavailable or out of bounds'})`;
    this.journal(`탐지 ${incident.code} · ${incident.device} · ${incident.op||''}`,
-    `- 직전 30분: 작업 ${seq.items.length}건, 작업 간격(초) ${JSON.stringify(seq.gaps_s.slice(-10))}, 입력 ${JSON.stringify(seq.input_counts)}\n`+
-    (incident.overlay?`- 오버레이: ${incident.overlay}\n`:'')+(screen?`- 화면: ${screen}\n`:'')+`\n${answer||'(로컬 모델 응답 없음: 증거만 기록)'}`);
-   await this.feishu(`Crawler interruption: ${nameOf(incident.device)} ${incident.code} at ${stamp(incident.at).slice(11)}`+(screen?`\nScreen: ${screen}`:'')+
-    (answer?`\nLocal model analysis only (nothing was changed automatically):\n${answer}`:'\n(local model unavailable; evidence saved)'));
+    `- 의미: ${result.facts.meaning||'-'}\n- 사실(코드): ${factLine(result.facts)}\n`+(incident.overlay?`- 오버레이: ${incident.overlay}\n`:'')+(screen?`- 화면: ${screen}\n`:'')+
+    `- 후보: ${result.candidates.map(c=>c.id).join(', ')||'없음'}\n- 원인: ${causeLine}\n- 검토할 값: ${review||'없음'}`);
+   // Feishu is read by partners: written in English.
+   await this.feishu(`Crawler interruption: ${nameOf(incident.device)} ${incident.code} at ${stamp(incident.at).slice(11)}`+(incident.op?` during ${incident.op}`:'')+
+    (result.facts.meaning?`\nMeaning: ${result.facts.meaning}`:'')+(analysis.screen?`\nScreen: ${analysis.screen}`:screen?`\nScreen: ${screen}`:'')+
+    `\nFacts (code): ${factLine(result.facts)}\nLikely cause: ${causeLine}`+
+    `\nValue to review: ${review||'none (nothing in our pacing explains it)'}. Nothing was changed automatically.`);
   }
  }
+ // Spacing rule and day cap of the device, for the facts.
+ pacingContext(device,seq){
+  let profile=null;try{profile=loadProfile(process.env.CRAWLER_PACING_PROFILE||'human_v1');}catch{}
+  const kind=device.startsWith('web:')?'web':'android',p=profile?.[kind]||{};
+  return {searchGapMin:p.op_caps?.['search.posts']?.gap_min?.[0]??null,dailyCap:p.devices?.[device]?.daily_cap??p.daily_cap??null,countToday:seq.pacing?.count_today??null};
+ }
+ // Past cases a person reviewed, given to the model as context only.
+ reviewedIncidents(){try{return JSON.parse(fs.readFileSync(path.join(__dirname,'reviewed-incidents.json'),'utf8'));}catch{return [];}}
  newEvents(){
   if(!this.state.eventCursor)this.state.eventCursor=this.db.prepare('SELECT coalesce(max(seq),0) n FROM events').get().n;
   const rows=this.db.prepare("SELECT seq,type,created,payload FROM events WHERE seq>? AND type IN ('device.incident','device.login_required') ORDER BY seq LIMIT 200").all(this.state.eventCursor);
@@ -281,8 +299,14 @@ class Watcher {
   const local=now-day;
   if(local>=23.5*HOUR&&!this.state.summaries[key]){
    const stats=this.dayStats(day,now);
+   // The model gets yesterday's numbers and what each code means, so it can
+   // compare instead of guessing; it may say nothing stands out.
+   const codes=new Set(Object.values(stats.devices).flatMap(d=>Object.keys(d.codes)));
+   const input={today:stats,yesterday:this.dayStats(day-DAY,day).devices,code_meanings:Object.fromEntries([...codes].map(c=>[c,GLOSSARY[c]||'no description'])),
+    device_names:NAMES};
    // Feishu is read by partners: summaries and reports go out in English.
-   const answer=await this.ask('You review Xiaohongshu crawler pacing. Write today\'s summary in English, at most 5 lines: throughput, detections/brakes, suspicious patterns, what to check tomorrow. Use only the evidence given.',JSON.stringify(stats));
+   const answer=await this.ask('You review a Xiaohongshu crawler day for partners, in English, at most 5 short lines: throughput per device against yesterday, failures by meaning (platform signal or our own UI miss), anything to check tomorrow. '+
+    'Use only the numbers given; do not invent causes. If nothing stands out, say so in one line.',JSON.stringify(input));
    const text=`Crawler watcher daily summary (${stamp(now).slice(0,10)})\n`+Object.entries(stats.devices).map(([d,s])=>`- ${d}: ${s.items} items, ${s.ok} succeeded, errors ${JSON.stringify(s.codes)}`).join('\n')+`\n- Brakes ${stats.brakes}, detections ${stats.incidents.length}\n\n${answer||''}`;
    this.journal('일일 요약',text);await this.feishu(text);
    this.state.summaries[key]=true;

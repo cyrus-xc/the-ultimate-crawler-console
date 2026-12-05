@@ -200,6 +200,19 @@ test('an automatic UI-miss repair restores a proven idle phone; other faults are
  assert.equal(g.device().health,'unavailable');
 });
 
+test('automatic UI-miss restores stop at six a day',async t=>{
+ const f=setup(t);savedFailure(f);
+ const failedAt=f.store.events(f.request.id).find(e=>e.type==='unit.failed').created;
+ let now=failedAt+10*60000;f.store.now=()=>now;
+ for(let i=0;i<6;i++)f.store.event(null,'device.connection_verified',{device_id:phone,manual:false,healthy:true,auto:'ui_miss'});
+ let probed=0;const repair=repairService(t,f,async()=>{probed++;return true;});
+ repair.inventory.snapshot=new Map([['one',{serial:'one',state:'device'}]]);
+ repair.tick();await repair.pending.get(phone);
+ assert.equal(probed,0);assert.equal(f.device().health,'unavailable','an operator after six');
+ now+=25*3600000;repair.uiChecked.clear();repair.tick();await repair.pending.get(phone);
+ assert.equal(f.device().health,'ready','a new day');
+});
+
 test('a disappearing transport invalidates the idle probe before recovery',async t=>{
  const f=setup(t);savedFailure(f);
  const repair=repairService(t,f,async()=>{

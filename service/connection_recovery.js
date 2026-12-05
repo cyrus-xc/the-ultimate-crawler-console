@@ -16,6 +16,9 @@ const {PhoneRecoveryLog}=require('./phone_recovery_log');
 // tries for one incident it waits for an operator.
 const UI_REPAIR_DELAYS_MS=[10,20,40,80].map(m=>m*60000);
 const UI_REPAIR_CHECK_MS=30000;
+// A phone that fails again right after each repair would cycle all day (each
+// failure is a new incident); six automatic restores a day, then an operator.
+const UI_REPAIRS_PER_DAY=6;
 
 class ConnectionRecovery {
  constructor(store,gateway,inventory,{hasDisplay=()=>false,pollMs=1000,retryMs=60000,waitMs=800,attempts=24,sleep=delay,verifyIdle=serial=>verifyPhoneIdle(serial,{adbPath:gateway.adbPath})}={}){
@@ -114,7 +117,7 @@ class ConnectionRecovery {
     this.store.releaseExternal(lease);
     if(schedule)this.gateway.recoverDevice(id,{stopped:true});
     const healthy=(!!schedule||current.health==='ready') && !Object.keys(current.faults).length;
-    this.store.event(null,'device.connection_verified',{device_id:id,manual,healthy});
+    this.store.event(null,'device.connection_verified',{device_id:id,manual,healthy,...(uiMiss?{auto:'ui_miss'}:{})});
    });
    verified=true;
   }finally{
@@ -157,6 +160,9 @@ class ConnectionRecovery {
   this.uiChecked.set(device.id,now);
   const failure=this.store.profileFailureForRepair(device.id);
   if(!failure)return null;
+  const restored=this.store.db.prepare(`SELECT count(*) n FROM events WHERE type='device.connection_verified' AND json_extract(payload,'$.device_id')=?
+   AND json_extract(payload,'$.auto')='ui_miss' AND json_extract(payload,'$.healthy')=1 AND created>=?`).get(device.id,now-86400000).n;
+  if(restored>=UI_REPAIRS_PER_DAY)return null;
   const tries=this.store.db.prepare(`SELECT count(*) n,max(created) last FROM events WHERE type='device.repair_started'
    AND json_extract(payload,'$.device_id')=? AND json_extract(payload,'$.failure_seq')=?`).get(device.id,failure.seq);
   if(tries.n>=UI_REPAIR_DELAYS_MS.length)return null;
