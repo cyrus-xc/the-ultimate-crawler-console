@@ -195,7 +195,8 @@ function chatMessages(nodes,now=Date.now()){
 function sendButton(nodes){
  const input=chatInput(nodes);if(!input)return null;
  const r=rect(input);
- return nodes.find(n=>label(n)==='发送'&&clickable(n)&&n.center[1]>=r[1]&&n.center[1]<=r[3]&&n.center[0]>r[2])||null;
+ // The English build (Redmi) labels it Send: DMs 84/85 found no 发送 (12-05).
+ return nodes.find(n=>/^(?:发送|Send)$/i.test(label(n))&&clickable(n)&&n.center[1]>=r[1]&&n.center[1]<=r[3]&&n.center[0]>r[2])||null;
 }
 
 // ---- publish ----------------------------------------------------------------
@@ -514,7 +515,11 @@ class XhsSocial {
   }
   await this.pause(1200,4000);
   nodes=await this.ui();const send=sendButton(nodes);
-  if(!send)fail('DM_SEND_CONTROL_UNAVAILABLE');
+  if(!send){
+   // Leave nothing half-typed behind: 84/85 left their text in the chat box.
+   try{await this.keysInto(chatInput,[123,...Array(Math.min(600,[...String(chatInput(nodes)?.text||'')].length+5)).fill(67)]);}catch{}
+   fail('DM_SEND_CONTROL_UNAVAILABLE');
+  }
   if(dry_run){
    // Smoke runs stop here: clear the text and leave without sending.
    await this.keysInto(chatInput,[123,...Array(Math.min(600,[...String(chatInput(nodes)?.text||'')].length+5)).fill(67)]);

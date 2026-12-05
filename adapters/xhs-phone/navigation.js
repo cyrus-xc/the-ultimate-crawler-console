@@ -24,9 +24,10 @@ const RED_ID=/^(?:小红书号|rednote ID|RED ID)[：:]\s*(\S+)$/i;
 const USERS_TAB=/^(?:用户|Users)$/i,SEARCH_TABS=/^(?:全部|用户|商品|图片|视频|All|Users|Products|Images|Videos|Locations)$/i;
 // Rows of the search 用户 tab: an exact nickname with the 小红书号 printed
 // under it in the same row. The query box (top of the screen) never counts.
-// "粉丝 1.1万" / "粉丝 368" under the name of a 用户-tab row.
-const FANS=/^粉丝[\s·・]*([\d.]+)\s*([万wW千kK])?$/;
-const fansCount=s=>{const m=String(s).match(FANS);if(!m)return null;const v=parseFloat(m[1]);return Math.round(v*({万:1e4,w:1e4,W:1e4,千:1e3,k:1e3,K:1e3}[m[2]]||1));};
+// "粉丝 1.1万" / "粉丝 368" under the name of a 用户-tab row; the English build
+// prints "Fans 277.5k" (12-05: unread there, so follow #78 stayed USER_AMBIGUOUS).
+const FANS=/^(?:粉丝|Fans)[\s·・]*([\d.]+)\s*([万wW千kKmM亿])?$/;
+const fansCount=s=>{const m=String(s).match(FANS);if(!m)return null;const v=parseFloat(m[1]);return Math.round(v*({万:1e4,w:1e4,W:1e4,千:1e3,k:1e3,K:1e3,m:1e6,M:1e6,亿:1e8}[m[2]]||1));};
 function searchUserRows(nodes,nickname){
  const ids=nodes.filter(n=>n.center&&RED_ID.test(label(n)));
  const fans=nodes.filter(n=>n.center&&FANS.test(label(n)));

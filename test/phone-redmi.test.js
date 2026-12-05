@@ -140,3 +140,20 @@ test("the real followed screens read as followed: profile row and Users tab",()=
  const row=searchUserRows(redmi("search_users_followed"),NICK).find(r=>r.redId===RED);
  assert.ok(row);
 });
+
+// 12-05: follow #78 (王宁, 60万 fans) failed USER_AMBIGUOUS although its follower
+// count was known: the English build prints "Fans 277.5k", which went unread.
+test('English search rows carry the follower count',()=>{
+ const {fansCount}=require('../adapters/xhs-phone/navigation');
+ const rows=searchUserRows(redmi('search_users'),NICK);
+ assert.ok(rows.some(r=>r.fans===277500),JSON.stringify(rows.map(r=>r.fans)));
+ assert.equal(fansCount('粉丝 1.1万'),11000);assert.equal(fansCount('Fans 277.5k'),277500);
+ assert.equal(fansCount('Fans 1.2m'),1200000);assert.equal(fansCount('Fans 14'),14);
+});
+// 12-05: Redmi DMs 84/85 typed their message and found no 发送: the English
+// build says Send (the Chinese dump with only that label changed).
+test('English chat: the Send button is found',()=>{
+ const xml=fs.readFileSync(path.join(__dirname,'fixtures','xhs-phone-social','dm_typed.xml'),'utf8');
+ assert.ok(xml.includes('text="发送"'));
+ assert.equal(parsers.sendButton(nodesFromXml(xml.replace(/text="发送"/g,'text="Send"'))).bounds,'[1223,1809][1365,1929]');
+});
