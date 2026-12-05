@@ -239,7 +239,7 @@ test('idle proof requires a live process listing and no input or forwarding for 
 });
 
 test('manual repair also returns a phone whose App or observer ended, never one with other codes',async t=>{
- for(const [code,expected] of [['APP_MAIN_PROCESS_MISMATCH','ready'],['QUICK_FILTER_RESET_UNAVAILABLE','ready'],['FILTER_RESET_UNAVAILABLE','ready'],['SORT_OPTION_UNAVAILABLE','ready'],['APP_NOT_READY','ready'],['OBSERVER_DETACHED','ready'],['CAPTURE_TIMEOUT','unavailable'],['APP_VERSION_MISMATCH','unavailable']]){
+ for(const [code,expected] of [['APP_MAIN_PROCESS_MISMATCH','ready'],['QUICK_FILTER_RESET_UNAVAILABLE','ready'],['FILTER_RESET_UNAVAILABLE','ready'],['SORT_OPTION_UNAVAILABLE','ready'],['UI_CONTROL_AMBIGUOUS','ready'],['SEARCH_CONTROL_UNAVAILABLE','ready'],['APP_NOT_READY','ready'],['OBSERVER_DETACHED','ready'],['CAPTURE_TIMEOUT','unavailable'],['APP_VERSION_MISMATCH','unavailable']]){
   const f=setup(t),error={code,scope:'device'};
   f.store.tx(()=>{
    f.store.finish(f.claim,'failed',error);
