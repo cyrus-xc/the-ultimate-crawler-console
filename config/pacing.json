@@ -72,9 +72,10 @@
         ]
       },
       "speed": {
+        "why": "12-06: ceiling 1.5 (was 3); clean days stop raising the pace there, so volume never creeps toward a verification",
         "step": 0.05,
         "min": 0.5,
-        "max": 3,
+        "max": 1.5,
         "clean_h": 24,
         "freeze_h": 48,
         "ceiling_days": 7
@@ -97,7 +98,13 @@
         "android:c7dee0b3": {
           "daily_cap": 120,
           "hourly_cap": 40,
-          "why": "caps: VERIFICATION_REQUIRED 12-01 07:38; search back on 12-06 after the GM1910 search fixes (live OPPO search 07:40 passed)"
+          "op_caps": {
+            "search.posts": {
+              "daily": 4,
+              "hourly": 2
+            }
+          },
+          "why": "caps: VERIFICATION_REQUIRED 12-01 07:38; search back on 12-06 after the GM1910 search fixes (live OPPO search 07:40 passed), 4 a day until 3 clean days (12-09), then the phones' 12"
         }
       },
       "probation": {}
@@ -133,9 +140,10 @@
       "sleep_jitter_min": 20,
       "sleep_shift_min": 80,
       "speed": {
+        "why": "12-06: ceiling 1.5 (was 3); clean days stop raising the pace there, so volume never creeps toward a verification",
         "step": 0.05,
         "min": 0.5,
-        "max": 3,
+        "max": 1.5,
         "clean_h": 24,
         "freeze_h": 48,
         "ceiling_days": 7

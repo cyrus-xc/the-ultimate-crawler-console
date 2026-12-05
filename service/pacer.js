@@ -61,8 +61,13 @@ class Pacer {
   // Each account's own day/hour caps (devices), then probation after a
   // platform signal (e.g. OPPO's verification on 12-01): lower caps until a
   // set time, then the device's own settings again.
-  const caps=o=>o?{...(o.daily_cap?{daily_cap:o.daily_cap}:{}),...(o.hourly_cap?{hourly_cap:o.hourly_cap}:{})}:{};
-  return {...profile,...caps(profile?.devices?.[id]),...caps(this.probation(id))};
+  // op_caps there override the profile's per operation and per field, so a
+  // device can search less than the others (OPPO back on search 12-06) and
+  // keeps the shared spacing.
+  const ops=(base,extra)=>{const out={...(base||{})};for(const [op,c] of Object.entries(extra))out[op]={...(out[op]||{}),...c};return out;};
+  const caps=(o,base)=>o?{...(o.daily_cap?{daily_cap:o.daily_cap}:{}),...(o.hourly_cap?{hourly_cap:o.hourly_cap}:{}),...(o.op_caps?{op_caps:ops(base,o.op_caps)}:{})}:{};
+  const own={...profile,...caps(profile?.devices?.[id],profile?.op_caps)};
+  return {...own,...caps(this.probation(id),own.op_caps)};
  }
  // Operations a device does not take until its adapter is fixed there
  // (devices.<id>.exclude_ops; OPPO's search misses its 重置 control, 12-05).

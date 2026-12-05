@@ -462,3 +462,18 @@ test('each phone has its own day/hour caps and excluded operations; probation lo
  assert.equal(g.pacer.settings(REDMI).daily_cap,50,'probation is lower still');
  g.at(afternoon+DAY+MIN);assert.equal(g.pacer.settings(REDMI).daily_cap,200,'then the device cap again');
 });
+
+// 12-06: OPPO searches again, but fewer than the Redmi until it has been clean
+// for a few days; it keeps the phones' spacing. The pace stops at 1.5.
+test('a device can search less than the others and keeps the shared spacing',t=>{
+ const live=profile.android.devices,shared=profile.android.op_caps['search.posts'];
+ assert.deepEqual(live[ONEPLUS].op_caps['search.posts'],{daily:4,hourly:2},'the live config ramps OPPO search');
+ const f=pacing(t,afternoon,{devices:live});
+ assert.deepEqual(f.pacer.opCap(ONEPLUS,'search.posts'),{...shared,daily:4,hourly:2});
+ assert.deepEqual(f.pacer.opCap(REDMI,'search.posts'),shared,'the Redmi keeps the phones’ caps');
+ let at=afternoon;
+ for(let i=0;i<4;i++){f.at(at);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),false,'search '+(i+1));f.pacer.started(ONEPLUS,'search.posts');f.pacer.finished(ONEPLUS,null,f.now(),'search.posts');at+=31*MIN;}
+ f.at(at);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true,'a fifth search waits for tomorrow');
+ assert.equal(f.pacer.excludes(REDMI,'search.posts'),false);
+ assert.equal(profile.android.speed.max,1.5);assert.equal(profile.web.speed.max,1.5,'the pace never passes 1.5');
+});
