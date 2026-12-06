@@ -43,6 +43,17 @@ test('query control is re-resolved if first tap only dismisses a filter sheet',a
  const taps=[];const nav=new XhsNavigation({ui:async()=>views.shift(),shell:async()=>{},tap:async n=>taps.push(n),wait:async()=>{}},{guard:()=>{},writeClipboard:async()=>{}});
  await nav.search('咖啡');assert.equal(taps[0],query);assert.equal(taps[1],query);
 });
+// OPPO 12-06 14:06: a profile read left XHS on another user's profile; its
+// notes-row 搜索 (搜索ta的笔记) was taken for the global search entry.
+test('a profile page own notes search is passed by with Back, never tapped',async()=>{
+ const row=(text,x)=>({...node(text),center:[x,384],height:40});
+ const profile=[node('个人页头图'),node('发私信'),row('已选定笔记',135),row('笔记',135),{...row('搜索',1342),class:'android.widget.ImageView',clickable:'true'}];
+ const views=[profile,[node('搜索')],[node('','android.widget.EditText'),node('搜索','android.widget.Button')],[node('','android.widget.EditText'),node('搜索','android.widget.Button')],[node('咖啡','android.widget.EditText'),node('搜索','android.widget.Button')]],commands=[],taps=[];
+ const nav=new XhsNavigation({ui:async()=>views.shift(),shell:async(...a)=>commands.push(a),tap:async n=>taps.push(n),wait:async()=>{}},{guard:()=>{},writeClipboard:async()=>{}});
+ await nav.search('咖啡');
+ assert.ok(commands.some(a=>a.join(' ')==='input keyevent 4'));
+ assert.ok(!taps.some(n=>n.center?.[1]===384),'the profile notes search was tapped');
+});
 test('search returns from a previous detail by normal Back navigation',async()=>{
  const views=[[node('A previous post')],[node('搜索')],[node('','android.widget.EditText'),node('搜索','android.widget.Button')],[node('','android.widget.EditText'),node('搜索','android.widget.Button')],[node('咖啡','android.widget.EditText'),node('搜索','android.widget.Button')]],commands=[];
  const nav=new XhsNavigation({ui:async()=>views.shift(),shell:async(...a)=>commands.push(a),tap:async()=>{},wait:async()=>{}},{guard:()=>{},writeClipboard:async()=>{}});

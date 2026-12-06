@@ -157,7 +157,8 @@ class XhsNavigation {
         if(search)break;
         // A prior detail/profile job may leave XHS away from its search entry.
         // Use bounded normal Back navigation, never guessed icon coordinates.
-        if(depth===4||nodes.some(n=>['发现','Discover','Explore'].includes(label(n)))||nodes.some(n=>['搜索','Search','검색'].includes(label(n))))failed('SEARCH_CONTROL_UNAVAILABLE');
+        // A profile's own notes search is not an entry: go Back past it.
+        if(depth===4||nodes.some(n=>['发现','Discover','Explore'].includes(label(n)))||nodes.some(n=>['搜索','Search','검색'].includes(label(n))&&this.locator.matches('search.open',n,nodes)))failed('SEARCH_CONTROL_UNAVAILABLE');
         await this.shell('input','keyevent','4');await this.adb.wait(350);nodes=await this.ui();
       }
       for(let attempt=0;attempt<2;attempt++){

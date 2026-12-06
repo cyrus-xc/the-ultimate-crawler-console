@@ -6,7 +6,7 @@ const text=n=>String(n.text||n['content-desc']||'').trim();
 const stableId=n=>{const id=n['resource-id']||'';return id && !/obfuscated|0_resource_name/.test(id)?id:null;};
 const SORT_ANCHORS=['最多点赞','最多评论','最多收藏','Most liked','Most commented','Most saved'];
 const ROLES={
- 'search.open':{labels:['搜索','Search','검색']},
+ 'search.open':{labels:['搜索','Search','검색'],notOnProfileTabs:true},
  'search.input':{classSuffix:'EditText',topBar:true},
  'search.query':{structural:'search_query'},
  'sort.open':{labels:['全部','All','筛选','排序','综合','Sort','Filter']},
@@ -24,6 +24,11 @@ const ROLES={
 const SEARCH_BOX_TOP=.15;
 const boundsBottom=n=>{const m=String(n.bounds||'').match(/\]\[-?\d+,(-?\d+)\]$/);return m?+m[1]:0;};
 function inTopBar(node,nodes){const height=Math.max(0,...nodes.map(boundsBottom));return height<400||node.center[1]<=height*SEARCH_BOX_TOP;}
+// A 搜索 on a profile's notes tab row searches that profile's notes only (OPPO
+// 12-06 14:06: a profile read left XHS on another user's profile and its
+// 搜索ta的笔记 box opened); it is never the global search entry.
+const PROFILE_TABS=/^(?:已选定)?笔记$|^(?:Selected )?Notes$|^Notes selected$|^노트$/i;
+function onProfileTabs(node,nodes){const tol=Math.max(20,(node.height||40)/2);return nodes.some(n=>n!==node&&n.center&&PROFILE_TABS.test(text(n))&&Math.abs(n.center[1]-node.center[1])<tol);}
 class LocatorError extends Error{constructor(code,role){super(code);this.code=code;this.role=role;}}
 class UiLocator {
  constructor({serial,appVersion,root=null,now=Date.now}={}) {
@@ -40,7 +45,7 @@ class UiLocator {
     const y=submit[0].center[1],tolerance=Math.max(20,(submit[0].height||40)/2);
     return node.clickable==='true' && /TextView$/.test(node.class||'') && !!text(node) && node.center[0]>back[0].center[0] && node.center[0]<clear[0].center[0] && Math.abs(node.center[1]-y)<tolerance && Math.abs(clear[0].center[1]-y)<tolerance && Math.abs(back[0].center[1]-y)<tolerance;
   }
-  return !!node.center && node.enabled!=='false' && (spec.labels?spec.labels.includes(text(node)):(node.class||'').endsWith(spec.classSuffix)) && (!spec.topBar||inTopBar(node,nodes));
+  return !!node.center && node.enabled!=='false' && (spec.labels?spec.labels.includes(text(node)):(node.class||'').endsWith(spec.classSuffix)) && (!spec.topBar||inTopBar(node,nodes)) && (!spec.notOnProfileTabs||!onProfileTabs(node,nodes));
  }
  locate(role,nodes){
   let matches=nodes.filter(n=>this.matches(role,n,nodes));

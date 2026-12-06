@@ -47,3 +47,10 @@ test('observed English Redmi controls retain the same five semantic sort roles',
  for(const [role,label] of Object.entries({general:'Top',time_descending:'Latest',popularity_descending:'Most liked',comment_descending:'Most commented',collect_descending:'Most saved'}))assert.equal(l.locate('sort.'+role,nodes).node.text,label);
  assert.equal(l.locate('filter.quick_general',nodes).node.center[1],420);assert.equal(l.locate('sort.reset',nodes).node.text,'Clear');
 });
+
+test('a 搜索 on a profile notes tab row is not the global search entry',()=>{
+ const l=new UiLocator({serial:'a',appVersion:'v'});
+ const icon={...node('id'),center:[1342,384],height:40},tab={text:'笔记',class:'android.widget.TextView',center:[135,384]};
+ assert.throws(()=>l.locate('search.open',[icon,tab]),{code:'UI_CONTROL_NOT_FOUND'});
+ assert.equal(l.locate('search.open',[{...node('id'),center:[1342,120]},tab]).node.center[1],120);
+});
