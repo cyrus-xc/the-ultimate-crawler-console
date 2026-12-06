@@ -262,6 +262,11 @@ class PhoneConsumer {
      else result=await capture(NATIVE[operation],values,trigger);
     }
     catch(error){
+     // The capture window closing on a later page is that page's response never
+     // coming: paging with reading pauses ran past it (12-06 17:46: the Redmi's
+     // food search took 46 s for each of pages 2 and 3, page 4 ran past 55 s,
+     // failed CAPTURE_TIMEOUT and the phone sat out with no repair).
+     if(page>0&&error?.code==='CAPTURE_TIMEOUT')error.code='PHONE_PAGE_RESPONSE_UNOBSERVED';
      // A later search page that never loads (end of results, or XHS giving no
      // more) is about this keyword, not the phone: earlier pages are kept and
      // the phone stays available. As a phone fault it stopped the Redmi 5 times

@@ -494,14 +494,17 @@ class Store {
       SELECT seq,type,request_id,json_extract(payload,'$.unit_id') unit_id,json_extract(payload,'$.code') code FROM events
       WHERE type IN ('unit.failed','device.quarantined','device.recovered','lease.expired') AND json_extract(payload,'$.device_id')=?
       ORDER BY seq DESC LIMIT 1
-    ) SELECT i.seq,i.unit_id,i.code,a.error,a.state,a.finished,d.kind,json_extract(r.payload,'$.platform') platform,json_extract(r.payload,'$.operation') operation
+    ) SELECT i.seq,i.unit_id,i.code,a.error,a.state,a.finished,d.kind,json_extract(r.payload,'$.platform') platform,json_extract(r.payload,'$.operation') operation,u.checkpoint
       FROM incident i JOIN requests r ON r.id=i.request_id JOIN units u ON u.id=i.unit_id AND u.request_id=r.id
       JOIN attempts a ON a.unit_id=u.id JOIN devices d ON d.id=a.device_id
       WHERE i.type='unit.failed' AND d.id=? AND d.health='unavailable' AND d.quarantined=0 AND NOT EXISTS (SELECT 1 FROM json_each(d.faults))
       AND NOT EXISTS (SELECT 1 FROM attempts WHERE device_id=d.id AND finished IS NULL)
       ORDER BY a.rowid DESC LIMIT 1`).get(id,id);
     const error=parse(row?.error);
-    if(row?.state!=='failed' || row.finished===null || row.code!==error?.code || !repairableUiMiss(error,row.platform,row.kind))return null;
+    // A capture timeout after this unit committed pages is a later page that
+    // never loaded, not the phone (one before the consumer named it so).
+    const laterPage=error?.code==='CAPTURE_TIMEOUT'&&error.scope==='device'&&row?.checkpoint!=null&&row.platform==='xiaohongshu'&&row.kind==='android';
+    if(row?.state!=='failed' || row.finished===null || row.code!==error?.code || !(repairableUiMiss(error,row.platform,row.kind)||laterPage))return null;
     return {seq:row.seq,unit_id:row.unit_id,code:row.code,ended:APP_ENDED_CODES.has(uiCode(error))};
   }
   restoreProfileFailure(lease,seq){

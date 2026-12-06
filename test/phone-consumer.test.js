@@ -341,6 +341,23 @@ test('a device-scoped failure releases observer, forward and server so a repair 
  assert.deepEqual(JSON.parse(f.fs.readFileSync(f.stateFile,'utf8')),{forward:null,ownedServer:null});
 });
 
+test('a later search page whose capture window closes is the same: the keyword fails, the phone stays (12-06 17:46)',async t=>{
+ const f=fixture(t,{...base,params:{max_items:10}});
+ f.replies[0].response.data.has_more=true;f.replies[0].response.data.cursor='actual1';
+ f.replies.push(Object.assign(Error('CAPTURE_TIMEOUT'),{code:'CAPTURE_TIMEOUT',scope:'device'}));
+ f.worker.dispatch();await Promise.all(f.worker.active.values());
+ const r=f.store.request(f.request.id);
+ assert.equal(r.units[0].error.code,'SEARCH_NEXT_PAGE_UNAVAILABLE');assert.equal(r.units[0].error.scope,'item');
+ assert.equal(f.store.devices().find(d=>d.id==='p').health,'ready');
+ assert.ok(f.store.results(f.request.id).length>=1,'the first page is kept');
+});
+test('a first search page whose capture window closes still takes the phone out',async t=>{
+ const f=fixture(t,{...base,params:{max_items:10}});
+ f.replies[0]=Object.assign(Error('CAPTURE_TIMEOUT'),{code:'CAPTURE_TIMEOUT',scope:'device'});
+ f.worker.dispatch();await Promise.all(f.worker.active.values());
+ assert.equal(f.store.request(f.request.id).units[0].error.code,'CAPTURE_TIMEOUT');
+ assert.equal(f.store.devices().find(d=>d.id==='p').health,'unavailable');
+});
 test('a later search page that never loads fails only the keyword: earlier results stay, the phone stays available',async t=>{
  const f=fixture(t,{...base,params:{max_items:10}});
  f.replies[0].response.data.has_more=true;f.replies[0].response.data.cursor='actual1';

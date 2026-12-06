@@ -253,6 +253,23 @@ test('manual repair also returns a phone whose App or observer ended, never one 
  }
 });
 
+// 12-06 17:46: the Redmi's food search committed three pages, then the fourth ran past the
+// capture window (CAPTURE_TIMEOUT); the phone sat out because no repair took that code.
+test('a capture timeout after committed pages is repaired; one before any page is not',async t=>{
+ for(const [checkpoint,expected] of [[{seen_ids:['a']},'ready'],[null,'unavailable']]){
+  const f=setup(t),error={code:'CAPTURE_TIMEOUT',scope:'device'};
+  f.store.tx(()=>{
+   f.store.finish(f.claim,'failed',error);
+   f.store.db.prepare("UPDATE units SET state='queued',error=?,checkpoint=? WHERE id=?").run(JSON.stringify(error),checkpoint&&JSON.stringify(checkpoint),f.claim.unit_id);
+   f.store.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(phone);
+   f.store.event(f.claim.request_id,'unit.failed',{device_id:phone,unit_id:f.claim.unit_id,code:error.code});
+   f.store.settle(f.claim.request_id);
+  });
+  const repair=repairService(t,f,async()=>true);
+  assert.equal((await repair.repair(phone)).health,expected,String(!!checkpoint));
+ }
+});
+
 // 12-06 11:19: Redmi's Frida script had ended under it and the failure came back as
 // CAPTURE_FAILED/InvalidOperationError, which no repair returned; it sat out.
 test('a capture whose Frida script ended is repaired like a detached observer; other capture failures are not',async t=>{
