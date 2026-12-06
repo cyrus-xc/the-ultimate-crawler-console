@@ -3,6 +3,8 @@ package xiaohongshu
 import (
 	"context"
 	"encoding/json"
+	"math/rand"
+	"time"
 )
 
 const ProfileWalkVersion = "xhs_profile_walk_v2"
@@ -18,6 +20,13 @@ type ProfileWalk struct {
 }
 type profileWalkKey struct{}
 
+// A person reads a note before opening the next one. 12-06: once a web walk
+// went on past its first card (it used to stop there), it opened 3 notes in
+// 8 s. Each further card waits 3-8 s first; the first card and a walk that
+// stops on its selected card add nothing.
+var walkDwell = func() time.Duration { return 3*time.Second + time.Duration(rand.Int63n(int64(5*time.Second))) }
+var walkPause = navigationPause
+
 func WithProfileWalk(ctx context.Context, walk ProfileWalk) context.Context {
 	return context.WithValue(ctx, profileWalkKey{}, walk)
 }
@@ -29,6 +38,7 @@ func HasProfileWalk(ctx context.Context) bool { _, ok := profileWalk(ctx); retur
 
 func visitProfileCards(ctx context.Context, feeds []json.RawMessage, since int64, seen, anchors, skip map[string]bool,
 	before func(string) error, visit func(string, string) (bool, error)) (string, string, error) {
+	opened := false
 	for _, raw := range feeds {
 		if err := ctx.Err(); err != nil {
 			return "", "", err
@@ -78,6 +88,12 @@ func visitProfileCards(ctx context.Context, feeds []json.RawMessage, since int64
 		if token == "" {
 			token = card.Card.Token
 		}
+		if opened {
+			if err := walkPause(ctx, walkDwell()); err != nil {
+				return "", "", err
+			}
+		}
+		opened = true
 		selected, err := visit(nid, token)
 		if err != nil {
 			return "", "", err

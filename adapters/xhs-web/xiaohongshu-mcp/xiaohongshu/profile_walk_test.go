@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func profileCards(ids ...int) []json.RawMessage {
@@ -87,5 +88,34 @@ func TestProfileWalkAdmissionRunsBeforeHydrationAndCanStopNextCard(t *testing.T)
 		if failAt == 2 && (err != context.Canceled || len(admitted) != 2 || len(hydrated) != 1) {
 			t.Fatalf("blocked admission hydrated next detail: %v %v %v", admitted, hydrated, err)
 		}
+	}
+}
+
+func TestProfileWalkReadsEachNoteBeforeOpeningTheNext(t *testing.T) {
+	pauses := []time.Duration{}
+	defer func(p func(context.Context, time.Duration) error) { walkPause = p }(walkPause)
+	walkPause = func(_ context.Context, d time.Duration) error { pauses = append(pauses, d); return nil }
+	calls := 0
+	_, _, err := visitProfileCards(context.Background(), profileCards(1, 2, 3), 0, map[string]bool{}, nil, nil, nil,
+		func(string, string) (bool, error) { calls++; return false, nil })
+	if err != nil || calls != 3 || len(pauses) != 2 {
+		t.Fatalf("calls=%d pauses=%v err=%v", calls, pauses, err)
+	}
+	for _, d := range pauses {
+		if d < 3*time.Second || d >= 8*time.Second {
+			t.Fatalf("dwell %v outside 3-8 s", d)
+		}
+	}
+	pauses = pauses[:0]
+	_, reason, _ := visitProfileCards(context.Background(), profileCards(1, 2), 0, map[string]bool{}, nil, nil, nil,
+		func(string, string) (bool, error) { return true, nil })
+	if reason != "client_selected" || len(pauses) != 0 {
+		t.Fatalf("a walk that stops on its first card waited: %v %v", reason, pauses)
+	}
+	walkPause = func(context.Context, time.Duration) error { return context.Canceled }
+	_, _, err = visitProfileCards(context.Background(), profileCards(1, 2), 0, map[string]bool{}, nil, nil, nil,
+		func(string, string) (bool, error) { return false, nil })
+	if err != context.Canceled {
+		t.Fatalf("a cancelled dwell did not stop the walk: %v", err)
 	}
 }
