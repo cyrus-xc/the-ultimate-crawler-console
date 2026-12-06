@@ -29,6 +29,8 @@ const header=(title,template,subtitle)=>({title:{tag:'plain_text',content:title}
 const text=content=>({tag:'markdown',content});
 const hr={tag:'hr'};
 const button=(label,type,value)=>({tag:'button',text:{tag:'plain_text',content:label},type,width:'default',behaviors:[{type:'callback',value}]});
+// A button that asks first (Feishu shows Confirm / Cancel before the callback).
+const confirmButton=(label,type,value,title,body)=>({...button(label,type,value),confirm:{title:{tag:'plain_text',content:title},text:{tag:'plain_text',content:body}}});
 const card=(head,elements,summary)=>({schema:'2.0',config:{update_multi:true,summary:{content:summary}},header:head,body:{elements}});
 
 function decisionLine(a){
@@ -38,15 +40,19 @@ function decisionLine(a){
  const result=a.result?.code?` — ${a.result.code}`:'';
  return `**${label}**${who}${when}${result}`;
 }
-function actions(a,blocked){
+// all: the callback value of an "Approve all" button for this kind of card
+// (DM cards only; posts are always decided one by one).
+function actions(a,blocked,all=null){
  if(a.state!=='proposed')return [text(decisionLine(a))];
  const out=[];
  if(blocked)out.push(text(`⚠️ **Blocked:** ${blocked}. Approve is disabled; reject it and fix the template.`));
  out.push({tag:'column_set',horizontal_spacing:'8px',columns:[
   ...(blocked?[]:[{tag:'column',width:'auto',elements:[button('Approve','primary_filled',{op:'approve',id:a.id})]}]),
   {tag:'column',width:'auto',elements:[button('Reject','danger',{op:'reject',id:a.id})]},
+  ...(all&&!blocked?[{tag:'column',width:'auto',elements:[confirmButton('Approve all DMs','primary',all,'Approve all waiting DMs?',
+   'Every DM card still waiting here is approved; each is sent from its own account in its next active block. DMs that ask for contact details are skipped.')]}]:[]),
  ]});
- out.push(text(`<font color='grey'>Or @bot: \`ok ${tag(a)}\` / \`reject ${tag(a)}\`</font>`));
+ out.push(text(`<font color='grey'>Or @bot: \`ok ${tag(a)}\` / \`reject ${tag(a)}\`${all?' / `ok all` (every waiting DM and follow)':''}</font>`));
  return out;
 }
 function dmBlocked(a){return SYSTEM_CONTACT.test(a.payload?.message||'')?'the message asks for contact details off XHS':null;}
@@ -59,7 +65,7 @@ function dmCard(a){
   text(`**Message**\n${md(p.message||'')}`),
   ...(a.note?[text(`<font color='grey'>${md(a.note)}</font>`)]:[]),
   hr,
-  ...actions(a,dmBlocked(a)),
+  ...actions(a,dmBlocked(a),{op:'approve_all',kind:'dm',id:a.id}),
  ],`DM ${tag(a)} to ${p.nickname||''}`);
 }
 
@@ -85,7 +91,7 @@ function postCard(a,imageKeys=[]){
 }
 
 // One card for a batch of proposed follows; each row has its own buttons.
-function followPlanCard(list,{day}={}){
+function followPlanCard(list,{day,group=null}={}){
  const open=list.filter(a=>a.state==='proposed').length;
  const rows=list.flatMap(a=>{
   const p=a.payload||{},url=profileUrl(p);
@@ -98,7 +104,10 @@ function followPlanCard(list,{day}={}){
   ]}];
  });
  return card(header(`Follow plan${day?' · '+day:''}`,open?'blue':'grey',`${list.length} follow(s), ${open} waiting`),[
-  ...rows,hr,text(`<font color='grey'>Or @bot: \`reject F<id>\` / \`ok F<id>\`</font>`),
+  ...rows,hr,
+  ...(group&&open>1?[confirmButton(`Approve all (${open})`,'primary_filled',{op:'approve_all',group},'Approve all waiting follows?',
+   `The ${open} follows still waiting on this card are approved.`)]:[]),
+  text(`<font color='grey'>Or @bot: \`reject F<id>\` / \`ok F<id>\` / \`ok all F\`</font>`),
  ],`Follow plan: ${list.length} creators`);
 }
 

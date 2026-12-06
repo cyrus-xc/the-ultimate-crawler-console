@@ -182,6 +182,61 @@ test('follows: one plan card per settled batch, per-row buttons',async()=>{
  assert.ok(after.includes('Rejected'));
 });
 
+const press=(value,openId=APPROVER)=>({operator:{open_id:openId},action:{tag:'button',value},context:{open_message_id:'om_1',open_chat_id:'oc_test'}});
+const post=id=>({id,kind:'post',device_id:'android:7e9c701e',state:'proposed',created:T0-10*MIN,payload:{title:'t',content:'c',tags:[],images:[]}});
+
+test('Approve all on a DM card approves every DM shown and waiting, skips blocked ones, never posts',async()=>{
+ const bad=dm(14);bad.payload.message='你好！方便加个微信聊聊合作吗？';
+ const t=setup({activities:[dm(12),dm(13),bad,post(30)]});await t.bridge.sync();
+ const card12=t.feishu.sent.find(s=>json(s.card).includes('DM D12')).card,c=json(card12);
+ assert.ok(c.includes('"op":"approve_all","kind":"dm","id":12'),'button on the DM card');
+ assert.ok(c.includes('"confirm"'),'asks before approving all');
+ assert.ok(!json(t.feishu.sent.find(s=>json(s.card).includes('DM D14')).card).includes('approve_all'),'not on a blocked card');
+ t.svc.activities.push(dm(15));   // proposed after the cards: has no card yet, so it waits
+ const r=await t.bridge.onCardAction(press({op:'approve_all',kind:'dm',id:12}));
+ assert.deepEqual(t.svc.calls.filter(x=>x.path==='/v1/activities/decide').map(x=>[x.body.id,x.body.approved,x.body.by]),
+  [[12,true,'feishu:'+APPROVER],[13,true,'feishu:'+APPROVER]]);
+ assert.equal(r.toast.type,'success');assert.match(r.toast.content,/Approved 2 DMs; 1 blocked/);
+ assert.equal(r.card.type,'raw');assert.ok(json(r.card.data).includes('Approved'));
+ assert.ok(t.feishu.updates.some(u=>json(u.card).includes('DM D13')&&json(u.card).includes('Approved')),'the other DM card is updated');
+ assert.ok(!t.feishu.updates.some(u=>json(u.card).includes('DM D12')),'the pressed card is answered in the callback');
+ assert.equal(t.svc.activities.find(a=>a.id===30).state,'proposed','posts are never approved in bulk');
+ const again=await t.bridge.onCardAction(press({op:'approve_all',kind:'dm',id:12}));
+ assert.equal(again.toast.type,'info');assert.match(again.toast.content,/Nothing waiting/);
+ const other=await t.bridge.onCardAction(press({op:'approve_all',kind:'dm',id:13},OTHER));
+ assert.equal(other.toast.type,'error');
+});
+
+test('Approve all on a follow plan approves the waiting follows of that plan only',async()=>{
+ const t=setup({activities:[follow(21,T0-MIN),follow(22,T0-MIN),follow(23,T0-MIN)]});
+ t.tick(2*MIN);await t.bridge.sync();
+ assert.ok(json(t.feishu.sent[0].card).includes('Approve all (3)'));
+ await t.bridge.onCardAction(click('reject',22));
+ const gid=Object.keys(t.bridge.state.groups)[0];
+ const r=await t.bridge.onCardAction(press({op:'approve_all',group:gid}));
+ assert.deepEqual(t.svc.calls.filter(x=>x.path==='/v1/activities/decide').map(x=>[x.body.id,x.body.approved]),[[22,false],[21,true],[23,true]]);
+ assert.match(r.toast.content,/Approved 2 follows/);
+ const after=json(r.card.data);
+ assert.ok(!after.includes('"op":"approve"'),'no open rows left');
+ assert.ok(!after.includes('Approve all'),'the button goes once nothing waits');
+});
+
+test('@bot "ok all" approves every waiting DM and follow, "ok all F" only follows; never posts',async()=>{
+ const t=setup({activities:[dm(12),follow(21,T0-5*MIN),post(30)]});await t.bridge.sync();
+ assert.equal((await t.bridge.onMessage(msg('ok all',{openId:OTHER}))).refused,'approver');
+ assert.ok(!t.svc.calls.some(x=>x.path.includes('decide')));
+ const f=await t.bridge.onMessage(msg('ok all F'));
+ assert.deepEqual(t.svc.calls.filter(x=>x.path==='/v1/activities/decide').map(x=>x.body.id),[21]);
+ assert.match(f.decided.message,/Approved 1 follow\./);
+ await t.bridge.onMessage(msg('approve all'));
+ assert.deepEqual(t.svc.calls.filter(x=>x.path==='/v1/activities/decide').map(x=>x.body.id),[21,12]);
+ assert.match(t.feishu.texts.at(-1).text,/Approved 1 DM\./);
+ assert.ok(t.feishu.updates.some(u=>json(u.card).includes('DM D12')&&json(u.card).includes('Approved')));
+ assert.equal(t.svc.activities.find(a=>a.id===30).state,'proposed');
+ await t.bridge.onMessage(msg('ok all'));
+ assert.match(t.feishu.texts.at(-1).text,/Nothing waiting/);
+});
+
 test('decide falls back to the legacy approve/reject route',async()=>{
  const runtime=tmp(),svc=fakeService({activities:[dm(12)],legacy:true}),feishu=fakeFeishu();
  const b=new Bridge({runtime,feishu,service:{url:'http://svc',token:'t',fetchImpl:svc.fetchImpl},chatId:'oc',approvers:[APPROVER],now:()=>T0});

@@ -2,6 +2,9 @@
 
 Cards for pending `dm` / `post` activities and follow batches; Approve/Reject
 buttons and `@bot ok D12` / `@bot reject D12` over the Feishu long connection;
+"Approve all DMs" on DM cards, "Approve all (N)" on follow plans and `@bot ok all`
+(`ok all D` / `ok all F`) approve every waiting card already shown, after a confirm
+(posts never in bulk, DMs asking for contact details skipped);
 KOL replies as thread cards, answered by replying to the card with `@bot text`.
 
 - Run: `node tools/feishu-bridge/main.js` (unit: `deploy/systemd/crawler-feishu-bridge.service`)

@@ -24,6 +24,8 @@ const FOLLOW_SETTLE=2*MIN,CALLBACK_BUDGET=2500,MAX_REPLY=500;
 const COMMAND=/^(ok|approve|yes|reject|no)\s+([DPF])\s*(\d+)$/i;
 const BARE=/^(ok|approve|yes|reject|no)$/i;
 const APPROVE=/^(ok|approve|yes)$/i;
+// "ok all" approves every waiting DM and follow; "ok all D" / "ok all F" one kind.
+const ALL=/^(ok|approve|yes)\s+all(?:\s+([DF]))?$/i;
 const CARD_KINDS=new Set(['dm','post','publish']);
 const REMIND_AFTER=6*HOUR,CLOSING_AFTER=24*HOUR;
 
@@ -73,7 +75,7 @@ class Bridge {
  render(entry){
   if(entry.group){
    const g=this.state.groups[entry.group];
-   return cards.followPlanCard(g.ids.map(id=>this.state.cards[id]?.snap).filter(Boolean),{day:g.day});
+   return cards.followPlanCard(g.ids.map(id=>this.state.cards[id]?.snap).filter(Boolean),{day:g.day,group:entry.group});
   }
   const a=entry.snap;
   if(a.kind==='dm')return cards.dmCard(a);
@@ -275,7 +277,19 @@ class Bridge {
    if(done.key)out.card={type:'raw',data:this.renderThread(done.key)};
    return out;
   }
-  if(!id||!['approve','reject'].includes(op))return {toast:{type:'error',content:'Unknown action.'}};
+  if(op==='approve_all'){
+   const group=value?.group?String(value.group):null;
+   if(!group&&value?.kind!=='dm')return {toast:{type:'error',content:'Unknown action.'}};
+   const clicked=group?this.state.cards[this.state.groups[group]?.ids?.[0]]:this.state.cards[id];
+   const work=this.approveAll(group?{group}:{kinds:['dm']},openId,{skip:clicked?this.messageOf(clicked):null});
+   const timer=new Promise(r=>setTimeout(()=>r(null),CALLBACK_BUDGET).unref?.());
+   const done=await Promise.race([work,timer]);
+   if(!done){work.then(()=>clicked&&this.refresh(clicked)).catch(()=>{});return {toast:{type:'info',content:'Approving all… the cards update as each one goes through.'}};}
+   const out={toast:{type:done.ok?(done.info?'info':'success'):'error',content:done.message}};
+   if(clicked)out.card={type:'raw',data:this.render(clicked)};
+   return out;
+  }
+
   const work=this.decideAndShow(id,op==='approve',openId,{patch:false});
   const timer=new Promise(r=>setTimeout(()=>r(null),CALLBACK_BUDGET).unref?.());
   const done=await Promise.race([work,timer]);
@@ -287,7 +301,7 @@ class Bridge {
  async decideAndShow(id,approved,openId,{patch=true}={}){
   const entry=this.state.cards[id],label=entry?cards.tag(entry.snap):'#'+id;
   if(approved&&entry?.snap?.kind==='dm'&&cards.dmBlocked(entry.snap))
-   return {ok:false,message:`${label}: blocked, the message asks for contact details off XHS.`,entry};
+   return {ok:false,blocked:true,message:`${label}: blocked, the message asks for contact details off XHS.`,entry};
   try{
    const a=await this.decide(id,approved,openId);
    const changed=a&&this.apply(a);this.save();
@@ -303,6 +317,34 @@ class Bridge {
    return {ok:false,message:`${label}: ${e.code||e.message}`,entry:null};
   }
  }
+ // ---- approve all ----
+ // Cards already shown in Feishu and still waiting: a card being sent, or an
+ // activity that has no card yet, waits for its own decision. Posts are never
+ // approved in bulk. Returns [ids to approve, blocked DM count].
+ waiting({kinds=['dm','follow'],group=null}={}){
+  const open=Object.entries(this.state.cards).filter(([,e])=>e.state==='proposed'&&!e.sending&&this.messageOf(e)&&
+   (group?e.group===group:kinds.includes(e.snap.kind)));
+  const blocked=open.filter(([,e])=>e.snap.kind==='dm'&&cards.dmBlocked(e.snap)).length;
+  return [open.filter(([,e])=>!(e.snap.kind==='dm'&&cards.dmBlocked(e.snap))).map(([id])=>Number(id)).sort((a,b)=>a-b),blocked];
+ }
+ // One by one through the service (each gets by=feishu:<open_id>); every card
+ // that changed is updated once, except `skip` (answered in the callback).
+ async approveAll(scope,openId,{skip=null}={}){
+  const [ids,blocked]=this.waiting(scope);
+  const plural=(k,w)=>`${k} ${w}${k===1?'':'s'}`;
+  if(!ids.length)return {ok:true,info:true,message:`Nothing waiting to approve${blocked?`; ${plural(blocked,'blocked DM')} need a reject`:''}.`};
+  const n={dm:0,follow:0},touched=new Map();let already=0,failed=0,error=null;
+  for(const id of ids){
+   const kind=this.state.cards[id]?.snap?.kind==='follow'?'follow':'dm';
+   const r=await this.decideAndShow(id,true,openId,{patch:false});
+   if(r.entry)touched.set(this.messageOf(r.entry),r.entry);
+   if(r.ok)n[kind]++;else if(r.info)already++;else{failed++;error=error||r.message;}
+  }
+  for(const [msg,entry] of touched)if(msg&&msg!==skip)await this.refresh(entry);
+  const done=[n.dm&&plural(n.dm,'DM'),n.follow&&plural(n.follow,'follow')].filter(Boolean).join(' and ');
+  const extra=[blocked&&`${blocked} blocked (asks for contact details) skipped`,already&&`${already} already decided`,failed&&`${failed} failed (${error})`].filter(Boolean);
+  return {ok:!failed,message:`Approved ${done||'nothing'}${extra.length?'; '+extra.join('; '):''}.`};
+ }
  // Text that @mentions the bot. Returned for tests; never throws.
  async onMessage(data){
   const m=data?.message||{},openId=data?.sender?.sender_id?.open_id;
@@ -315,6 +357,11 @@ class Bridge {
   const parent=m.parent_id||m.root_id;
   // The log names the sender so the approver's open_id can be found at setup.
   if(!this.approver(openId)){this.log('message from non-approver open_id '+openId);await reply('Only the approver can decide or answer KOLs from Feishu.');return {refused:'approver'};}
+  const all=text.match(ALL);
+  if(all){
+   const only={D:['dm'],F:['follow']}[(all[2]||'').toUpperCase()];
+   const r=await this.approveAll({kinds:only||['dm','follow']},openId);await reply(r.message);return {decided:r};
+  }
   const cmd=text.match(COMMAND);
   if(cmd){
    const id=Number(cmd[3]),entry=this.state.cards[id];
@@ -327,7 +374,7 @@ class Bridge {
   // "ok" / "reject" as a reply to an activity card.
   const target=parent&&Object.entries(this.state.cards).find(([,e])=>!e.group&&(e.msg===m.parent_id||e.msg===m.root_id));
   if(target&&BARE.test(text)){const r=await this.decideAndShow(Number(target[0]),APPROVE.test(text),openId);await reply(r.message);return {decided:r};}
-  await reply('Commands: "ok D12" / "reject D12" (D=DM, P=post, F=follow). To answer a KOL, reply to its "KOL replied" card.');
+  await reply('Commands: "ok D12" / "reject D12" (D=DM, P=post, F=follow), "ok all" (every waiting DM and follow; "ok all D" / "ok all F" for one kind). To answer a KOL, reply to its "KOL replied" card.');
   return {help:true};
  }
  async relay(key,text,reply){
