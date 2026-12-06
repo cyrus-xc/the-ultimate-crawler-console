@@ -224,3 +224,46 @@ test('a model answer outside the code-checked candidates is replaced by the code
  assert.match(sent,/Meaning: XHS showed a verification/);assert.match(sent,/Facts \(code\):/);
  assert.match(sent,/Value to review: none/);assert.ok(!/rapid_swipes/.test(sent));
 });
+
+test('a post without a cover past the grace period is reported once per set, and once when all are covered',async t=>{
+ const f=setup(t);
+ const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,now:f.now,fetchImpl:f.fetchImpl});
+ const texts=()=>f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content||'{}').text||'');
+ const dir=path.join(f.analysis,'runtime','post-covers');fs.mkdirSync(dir,{recursive:true});
+ const write=(missing,extra={})=>fs.writeFileSync(path.join(dir,'invariant.json'),JSON.stringify({schema:'post_cover_invariant_v1',checked_at:new Date(f.now()).toISOString(),
+  last_ok_at:new Date(f.now()).toISOString(),error:null,grace_hours:6,missing,...extra}));
+ const row=(id,overdue,reason='POST_URL_NOT_A_NOTE')=>({post_id:id,campaign_id:'c',campaign_title:'Amalfi',account_name:'岚之翼魂',reason,overdue});
+ await w.postCovers(f.now());
+ assert.equal(texts().length,0,'no invariant yet: nothing to say');
+ write([row('p1',false)]);await w.postCovers(f.now());
+ assert.equal(texts().length,0,'inside the grace period');
+ write([row('p1',true)]);await w.postCovers(f.now());await w.postCovers(f.now());
+ assert.equal(texts().length,1);
+ assert.match(texts()[0],/ROCK-HOUSE post cover missing \(person needed\): 1 post/);
+ assert.match(texts()[0],/Amalfi: 岚之翼魂 - the registered link is not a note .*\[POST_URL_NOT_A_NOTE\]/);
+ write([row('p1',true,'CRAWL_BUDGET_SPENT')]);await w.postCovers(f.now());
+ assert.equal(texts().length,1,'a new reason for the same post is not a new alert');
+ write([row('p1',true),row('p2',true,'CRAWL_TIMEOUT')]);await w.postCovers(f.now());
+ assert.equal(texts().length,2);assert.match(texts()[1],/2 post\(s\).*\n.*\n- Amalfi: 岚之翼魂 - the crawler read of the note failed \[CRAWL_TIMEOUT\]/);
+ write([]);await w.postCovers(f.now());await w.postCovers(f.now());
+ assert.equal(texts().length,3);assert.match(texts()[2],/every listed post shows its cover again/);
+});
+
+test('a post-cover sweep that stops completing is reported once, and once when it completes again',async t=>{
+ const f=setup(t);
+ const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,now:f.now,fetchImpl:f.fetchImpl});
+ const texts=()=>f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content||'{}').text||'');
+ const dir=path.join(f.analysis,'runtime','post-covers');fs.mkdirSync(dir,{recursive:true});
+ const ok=new Date(f.now()).toISOString();
+ fs.writeFileSync(path.join(dir,'invariant.json'),JSON.stringify({schema:'post_cover_invariant_v1',last_ok_at:ok,checked_at:ok,error:'ROCKHOUSE_UNREACHABLE',
+  missing:[{post_id:'p1',overdue:true,reason:'COVER_NOT_OBSERVED'}]}));
+ f.at(f.now()+2*3600e3);await w.postCovers(f.now());
+ assert.equal(texts().filter(x=>/has not completed/.test(x)).length,0,'2 hours is not yet stale');
+ assert.equal(texts().filter(x=>/cover missing/.test(x)).length,1);
+ f.at(f.now()+3600e3);await w.postCovers(f.now());await w.postCovers(f.now());
+ assert.equal(texts().filter(x=>/has not completed since .*ROCKHOUSE_UNREACHABLE/.test(x)).length,1);
+ fs.writeFileSync(path.join(dir,'invariant.json'),JSON.stringify({schema:'post_cover_invariant_v1',last_ok_at:new Date(f.now()).toISOString(),checked_at:new Date(f.now()).toISOString(),error:null,missing:[]}));
+ await w.postCovers(f.now());
+ assert.equal(texts().filter(x=>/completing again/.test(x)).length,1);
+ assert.equal(texts().filter(x=>/shows its cover again/.test(x)).length,1);
+});

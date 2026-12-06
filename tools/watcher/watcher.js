@@ -25,6 +25,12 @@ const AGENT='crawler',FIX_PER_DAY=3,LLM_PER_HOUR=6;
 // rule (rest + reconnect) fixes; the local model only explains.
 const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web'};
 const nameOf=id=>NAMES[id]?`${NAMES[id]} (${id})`:id;
+// Why a post still has no cover, in words a partner can act on.
+const COVER_REASONS={POST_URL_NOT_A_NOTE:'the registered link is not a note (for example a profile link); the creator must submit the note link',
+ SHORT_LINK_UNRESOLVED:'the short link does not resolve to a note yet',COVER_NOT_OBSERVED:'no read has seen this note\'s images yet',
+ CRAWL_BUDGET_SPENT:'waiting for a crawler read of the note (today\'s read budget is used)',LIFECYCLE_PENDING:'the campaign is changing state',
+ PLATFORM_NOT_READ:'covers are read for Xiaohongshu posts only',COVER_NOT_STORED:'ROCK-HOUSE did not store the picture'};
+const coverReason=code=>COVER_REASONS[code]||(/^CRAWL_/.test(code||'')?'the crawler read of the note failed':/^COVER_/.test(code||'')?'the cover image could not be fetched':'ROCK-HOUSE refused the cover');
 function explainAlert(code){
  const [kind,detail='']=code.split(':');
  return ({SELF_FIX_LIMIT:`stopped: the automatic fix (code rule: rest + reconnect) was already used ${FIX_PER_DAY}/${FIX_PER_DAY} times today; last error ${detail}. It stays stopped until a person looks or tomorrow.`,
@@ -351,11 +357,40 @@ class Watcher {
    await this.feishu("Local model "+(m.served||source.model)+" has been offline since "+stamp(m.downSince).slice(11)+". Crawling continues; incident analysis, DM and post drafting are paused until it is back.");
   }
  }
+ // ---- ROCK-HOUSE post covers ----
+ // xhs-analysis tools/post_cover_sweep.py (timer, every 30 min) gives every
+ // registered post its cover and writes runtime/post-covers/invariant.json.
+ // People hear once per set of posts still without a cover past the grace
+ // period, once when every post has one again, and once when the sweep has
+ // not completed for 3 hours (then the missing list itself is not trusted).
+ async postCovers(now){
+  let inv;try{inv=JSON.parse(fs.readFileSync(path.join(this.analysisRoot,'runtime','post-covers','invariant.json'),'utf8'));}catch{return;}
+  if(inv?.schema!=='post_cover_invariant_v1')return;
+  const s=(this.state.covers??={});
+  const lastOk=Date.parse(inv.last_ok_at||inv.checked_at||'');
+  const stale=!Number.isFinite(lastOk)||now-lastOk>=3*HOUR;
+  if(stale){
+   if(!s.stale&&await this.feishu(`ROCK-HOUSE post cover check has not completed since ${Number.isFinite(lastOk)?stamp(lastOk):'its start'}`+
+    (inv.error?` (last error ${inv.error})`:'')+'. Covers of new posts may be missing; check post-cover-sweep.timer on the analysis host.'))s.stale=true;
+   return;
+  }
+  if(s.stale&&await this.feishu('ROCK-HOUSE post cover check is completing again.'))s.stale=false;
+  const overdue=(inv.missing||[]).filter(r=>r&&r.overdue);
+  const key=overdue.map(r=>r.post_id).sort().join(',');
+  if(key&&key!==s.alerted){
+   const lines=overdue.slice(0,15).map(r=>`- ${r.campaign_title||r.campaign_id}: ${r.account_name||'unknown creator'} - ${coverReason(r.reason)} [${r.reason}]`);
+   if(overdue.length>15)lines.push(`- and ${overdue.length-15} more`);
+   if(await this.feishu(`ROCK-HOUSE post cover missing (person needed): ${overdue.length} post(s) still show no cover after ${inv.grace_hours||6} h\n${lines.join('\n')}`))s.alerted=key;
+  }else if(!key&&s.alerted){
+   if(await this.feishu('ROCK-HOUSE post covers: every listed post shows its cover again.'))s.alerted=null;
+  }
+ }
  async cycle(){
   const now=this.now();
   await this.modelHealth(now);this.save();
   // Save after each step so a stop never repeats a delivered alert or report.
   await this.alerts(now);this.save();
+  await this.postCovers(now);this.save();
   await this.incidents(now);this.save();
   await this.summaries(now);this.save();
   if(this.planner){await this.planner.cycle(now);this.save();}
