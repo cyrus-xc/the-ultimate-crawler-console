@@ -248,7 +248,7 @@ class Watcher {
    // Screen text captured by the phone adapter when the platform objected.
    if(code&&DETECTION.has(code))found.push({at:a.finished,device:a.device_id,code,op:a.op,labels:error.diagnostics?.ui_labels});
   }
-  for(const e of this.newIncidentsFromLog())if(e.kind==='ui_blocked')found.push({at:e.at,device:e.device_id,code:'UI_BLOCKED',overlay:e.overlay,labels:e.labels});
+  for(const e of this.newIncidentsFromLog())if(e.kind==='ui_blocked')found.push({at:e.at,device:e.device_id,code:'UI_BLOCKED',overlay:e.overlay,loading:e.loading,end:e.end,lists:e.lists,labels:e.labels});
   else this.append('digests.jsonl',JSON.stringify({agent:AGENT,at:e.at,device:e.device_id,dialog:e.dialog})+'\n');
   for(const e of this.newEvents()){
    // A notice the phone acknowledged, or a lost web login outside collection.

@@ -122,9 +122,16 @@ class XhsNavigation {
     }
     return nodes;
   }
+  // Read-only evidence of the stopped screen. 12-04 15:26, 12-05 18:37 and
+  // 12-06 22:24/22:48 the Redmi's search list stopped moving 2-3 swipes into
+  // page 2 with no overlay, and 20 labels could not say why: a spinner still
+  // turning, the list's end marker, or a list that no longer scrolls.
   blocked(nodes){
     const overlay=overlayIn(nodes);
-    this.adb.logIncident?.({kind:'ui_blocked',overlay,labels:nodes.map(label).filter(Boolean).slice(0,20)});
+    const loading=nodes.some(n=>/ProgressBar/.test(n.class||'')||/^(?:加载中|正在加载|Loading)/i.test(label(n)));
+    const end=nodes.map(label).find(t=>/没有更多|到底了|THE END|No more/i.test(t))||null;
+    const lists=nodes.filter(n=>n.scrollable==='true').slice(0,5).map(n=>({c:String(n.class||'').split('.').pop(),id:n['resource-id']||'',h:n.height||null}));
+    this.adb.logIncident?.({kind:'ui_blocked',overlay,loading,end,lists,labels:nodes.map(label).filter(Boolean).slice(0,40)});
     failed(overlay?'UI_BLOCKED_BY_OVERLAY':'PHONE_PAGE_RESPONSE_UNOBSERVED');
   }
   async shell(...args){return this.action(()=>this.adb.shell(...args));}

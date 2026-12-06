@@ -317,6 +317,29 @@ test('pagination stops after two swipes leave the screen unchanged and names the
  assert.equal(f.incidents.at(-1).kind,'ui_blocked');assert.equal(f.incidents.at(-1).overlay,'prompt:允许');
 });
 
+test('a list that stops with no overlay records whether it was loading, at its end, or still scrollable',async()=>{
+ const stuck=screen(['Top','Latest','Nearby','卤味 探店','小吃 合集']).concat(
+  {class:'android.widget.ProgressBar',text:'',center:[540,2200],width:80,height:80},
+  {class:'androidx.recyclerview.widget.RecyclerView','resource-id':'com.xingin.xhs:id/list',scrollable:'true',text:'',center:[540,1300],width:1080,height:1900});
+ const f=fakeAdb([stuck]);
+ const nav=new XhsNavigation(f.adb,{guard:()=>{},random:()=>.5});
+ await assert.rejects(nav.nextPage(()=>false,{maxSwipes:12}),{code:'PHONE_PAGE_RESPONSE_UNOBSERVED'});
+ const e=f.incidents.at(-1);
+ assert.equal(e.kind,'ui_blocked');assert.equal(e.overlay,null);
+ assert.equal(e.loading,true);assert.equal(e.end,null);
+ assert.deepEqual(e.lists,[{c:'RecyclerView',id:'com.xingin.xhs:id/list',h:1900}]);
+ assert.ok(e.labels.includes('Latest'));
+ // Reading the screen adds no input: only the swipes before the stop.
+ assert.ok(f.commands.every(c=>c[1]==='swipe'));
+});
+
+test('the end of the list is named when the stopped screen shows it',async()=>{
+ const f=fakeAdb([screen(['卤味 探店','- THE END -']).concat({text:'',center:[540,1170],width:1080,height:2340})]);
+ const nav=new XhsNavigation(f.adb,{guard:()=>{},random:()=>.5});
+ await assert.rejects(nav.nextPage(()=>false,{maxSwipes:12}),{code:'PHONE_PAGE_RESPONSE_UNOBSERVED'});
+ assert.equal(f.incidents.at(-1).end,'- THE END -');assert.equal(f.incidents.at(-1).loading,false);
+});
+
 test('swipes vary in column, length, drift and speed',async()=>{
  const views=Array.from({length:60},(_,i)=>screen(['笔记 '+i,'粉丝']).concat({text:'',center:[540,1170],width:1080,height:2340}));
  const f=fakeAdb(views);
