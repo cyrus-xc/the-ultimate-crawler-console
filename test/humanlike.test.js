@@ -557,6 +557,48 @@ test('web keeps the last 10 of its day for campaign work; the cap itself holds f
  f.store.db.prepare('UPDATE device_pacing SET count=100 WHERE device_id=?').run(WEB);
  assert.equal(f.pacer.state(WEB).state,'daily_cap','the day cap still stops campaign work too');
 });
+test('background work leaves the web its last 40: 30 for normal work, then the campaign 10 (12-06 pm)',t=>{
+ const WEB='web:xhs:default';
+ const f=pacing(t,afternoon,{devices:{[WEB]:{reserve:{campaign:{daily:10},normal:{daily:30}}}}});f.at(afternoon+MIN);
+ const live=loadProfile('human_v1').web.devices[WEB].reserve;
+ assert.deepEqual([live.campaign.daily,live.normal.daily],[10,30],'live: background stops at 60, normal at 90');
+ f.pacer.row(WEB);
+ const at=(n,priority)=>{f.store.db.prepare('UPDATE device_pacing SET count=? WHERE device_id=?').run(n,WEB);return f.pacer.excludes(WEB,'profile.posts',undefined,{priority});};
+ assert.equal(at(59,'background'),false,'59 of 100: background still reads');
+ assert.equal(at(60,'background'),true,'60: background stops');
+ assert.equal(at(60,'normal'),false,'a food search still finds the web');
+ assert.equal(at(89,'normal'),false);
+ assert.equal(at(90,'normal'),true,'90: the campaign 10 stays');
+ assert.equal(at(99,'campaign'),false);
+ assert.equal(f.pacer.reserved(REDMI,undefined,'background'),false,'phones keep no reserve');
+});
+test('the worker gives the web to a food search and leaves a background read waiting past 60',t=>{
+ const {pacedAccepts}=require('../service/worker');
+ const WEB='web:xhs:default';
+ const f=pacing(t,afternoon,{devices:{[WEB]:{reserve:{campaign:{daily:10},normal:{daily:30}}}}});f.at(afternoon+MIN);
+ f.store.register({id:WEB,kind:'web',capabilities:[{platform:'xiaohongshu',operation:'post.detail'}]});
+ f.pacer.row(WEB);f.store.db.prepare('UPDATE device_pacing SET count=70 WHERE device_id=?').run(WEB);
+ const submit=(k,extra={})=>f.store.submit({schema_version:'crawler.request.v1',idempotency_key:k,platform:'xiaohongshu',operation:'post.detail',effort:'full',targets:[{post_id:k}],routing:{kinds:['web']},...extra});
+ const background=submit('refresh',{priority:'background'});f.at(afternoon+2*MIN);
+ const food=submit('food');
+ const accepts=pacedAccepts(f.pacer);
+ const c=f.store.claim({deviceIds:[WEB],accepts});
+ assert.equal(c.request_id,food.id);
+ f.store.commit(c,{done:true});
+ assert.equal(f.store.claim({deviceIds:[WEB],accepts}),null,'the background read waits for a phone or tomorrow');
+ assert.notEqual(f.store.request(background.id).state,'succeeded');
+});
+test('a brake reason shows only while the brake holds; afterwards it is history',t=>{
+ const f=pacing(t,afternoon);f.at(afternoon+60000);
+ f.pacer.started(REDMI);f.pacer.finished(REDMI,'VERIFICATION_REQUIRED');
+ const held=f.pacer.view(REDMI);
+ assert.equal(held.state,'brake');assert.equal(held.reason,'VERIFICATION_REQUIRED');
+ f.at(held.until+DAY);
+ const later=f.pacer.view(REDMI);
+ assert.notEqual(later.state,'brake');
+ assert.equal(later.reason,null,'a rest days later is not a verification');
+ assert.equal(later.last_brake.reason,'VERIFICATION_REQUIRED');
+});
 test('the worker hands the reserved web to campaign work and leaves older food reads waiting',t=>{
  const {pacedAccepts}=require('../service/worker');
  const WEB='web:xhs:default';

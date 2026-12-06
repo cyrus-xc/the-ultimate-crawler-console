@@ -126,7 +126,7 @@
       ],
       "daily_cap": 100,
       "hourly_cap": 12,
-      "devices": {"web:xhs:default": {"reserve": {"why": "12-06: campaign link reads (xhslink resolves only on web) waited behind food and backfill reads and were cancelled; the last 10 of the day are kept for campaign work", "campaign": {"daily": 10}}}},
+      "devices": {"web:xhs:default": {"reserve": {"why": "12-06: campaign link reads (xhslink resolves only on web) waited behind food and backfill reads and were cancelled; the last 10 of the day are kept for campaign work", "campaign": {"daily": 10}, "normal": {"why": "12-06 pm: background reads (backfill, catalog refresh) had the web at 90 of 100 by 14:46 and the food session's search waited 6 h; background work stops at 60, leaving 30 for normal work before the campaign 10", "daily": 30}}}},
       "op_caps": {"search.posts": {"daily": 10, "hourly": 3, "gap_min": [6, 15]}},
       "start_stagger_s": [
         5,

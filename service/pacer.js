@@ -85,15 +85,21 @@ class Pacer {
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
   return !!(kind==='android'?this.profile.android:this.profile.web)?.devices?.[id]?.exclude_ops?.includes(op);
  }
- // The last part of a device's day kept for campaign work
- // (devices.<id>.reserve.campaign.daily): other requests stop at daily_cap
- // minus the reserve. Web only resolves xhslink short links, so a campaign
- // read must still find it with room late in the day (12-06).
- reserve(id){
+ // The last parts of a device's day kept for higher-ranked work
+ // (devices.<id>.reserve.<rank>.daily). Campaign work may use the whole day;
+ // normal work stops at daily_cap minus the campaign reserve; background work
+ // (catalog refresh, backfill) also leaves the normal reserve. Web only
+ // resolves xhslink short links, so a campaign read must still find it with
+ // room late in the day (12-06). 12-06 pm: the night's and morning's
+ // background reads had the web at 90 of 100 by 14:46, and the food session's
+ // search waited 6 h for a phone.
+ kept(id,priority='normal'){
+  if(priority==='campaign')return 0;
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
-  return (kind==='android'?this.profile.android:this.profile.web)?.devices?.[id]?.reserve?.campaign?.daily||0;
+  const r=(kind==='android'?this.profile.android:this.profile.web)?.devices?.[id]?.reserve||{};
+  return (r.campaign?.daily||0)+(priority==='background'?r.normal?.daily||0:0);
  }
- reserved(id,now=this.now()){const n=this.reserve(id);return n>0&&this.row(id,now).count>=this.settings(id).daily_cap-n;}
+ reserved(id,now=this.now(),priority='normal'){const n=this.kept(id,priority);return n>0&&this.row(id,now).count>=this.settings(id).daily_cap-n;}
  probation(id,now=this.now()){
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
   const p=(kind==='android'?this.profile.android:this.profile.web)?.probation?.[id];
@@ -104,7 +110,7 @@ class Pacer {
  // A request routed to this one device (an operator's test of the fix) is
  // not held back by the device's exclude_ops; probation still applies.
  excludes(id,op,now=this.now(),{pinned=false,priority='normal'}={}){
-  if(priority!=='campaign'&&this.reserved(id,now))return true;
+  if(this.reserved(id,now,priority))return true;
   if(this.probation(id,now)?.exclude_ops?.includes(op)||(!pinned&&this.deviceExcludes(id,op)))return true;
   const cap=this.opCap(id,op);if(!cap)return false;
   if(now<(this.opNext(id)[op]||0))return true;
@@ -341,7 +347,11 @@ class Pacer {
  }
  view(id,now=this.now()){
   const settings=this.settings(id),row=this.row(id,now),state=this.state(id,now);
-  return {...state,count:row.count,cap:settings.daily_cap,stopped:row.stopped_day===localDay(now),reason:row.reason,pace:this.pace(id,now)};
+  // reason is the brake's code while the brake holds; afterwards it is only
+  // history (12-06: a rest showed VERIFICATION_REQUIRED from a 12-01 brake).
+  const braked=state.state==='brake';
+  return {...state,count:row.count,cap:settings.daily_cap,stopped:row.stopped_day===localDay(now),reason:braked?row.reason:null,
+   last_brake:row.last_brake_at?{reason:row.reason,at:row.last_brake_at}:null,pace:this.pace(id,now)};
  }
  // Today's rhythm for one device, for the console and the activity scheduler.
  plan(id,now=this.now()){
