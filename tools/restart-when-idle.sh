@@ -6,26 +6,40 @@
 #     12-05: two restarts 3 minutes apart outlasted a food run's retry and
 #     killed its profile phase at 30/75.
 #  3. Idle: no lease and no open attempt; waits until DEADLINE (HH:MM, local).
+#     A phone browsing in its usage block (lease owner local:phone-warmup) is
+#     not work: the service's drain yields it. 12-06: warm-up leases held a
+#     deploy back for most of an OPPO usage block.
 #  4. After: the service is active and answers on its port within 30 s, else
 #     its journal is printed and the exit code is 1.
 # --watcher also restarts crawler-watcher.service (monitoring only, no wait).
 # Every outcome is appended to runtime/restarts.log.
 # Usage: DEADLINE=HH:MM tools/restart-when-idle.sh [--watcher] [--skip-tests]
+#        tools/restart-when-idle.sh --idle-check   (prints leases/open, exit 0 idle, 2 busy)
 set -u
 cd "$(dirname "$0")/.." || exit 1
-DB=runtime/queue.db
+DB=${RESTART_DB:-runtime/queue.db}
 UNIT=ultimate-crawler.service
 MIN_GAP_S=${MIN_GAP_S:-600}
 PORT=${PORT:-18323}
-WATCHER=0; TESTS=1
+WATCHER=0; TESTS=1; CHECK=0
 for arg in "$@"; do
   case "$arg" in
     --watcher) WATCHER=1 ;;
     --skip-tests) TESTS=0 ;;
+    --idle-check) CHECK=1 ;;
     *) echo "unknown option: $arg" >&2; exit 64 ;;
   esac
 done
 log(){ echo "$(date '+%F %T') $*" | tee -a runtime/restarts.log; }
+busy(){
+  leases=$(sqlite3 "$DB" "select count(*) from leases where owner<>'local:phone-warmup'")
+  open=$(sqlite3 "$DB" "select count(*) from attempts where finished is null")
+  [ "$leases" != 0 ] || [ "$open" != 0 ]
+}
+if [ "$CHECK" = 1 ]; then
+  if busy; then echo "busy leases=$leases open=$open"; exit 2; fi
+  echo "idle leases=$leases open=$open"; exit 0
+fi
 
 # 1. Preflight
 bad=0
@@ -57,9 +71,7 @@ fi
 # 3. Idle
 deadline=$(date -d "today ${DEADLINE:-23:59}" +%s)
 while :; do
-  leases=$(sqlite3 "$DB" "select count(*) from leases")
-  open=$(sqlite3 "$DB" "select count(*) from attempts where finished is null")
-  [ "$leases" = 0 ] && [ "$open" = 0 ] && break
+  busy || break
   if [ "$(date +%s)" -ge "$deadline" ]; then
     log "not restarted: no idle window before ${DEADLINE:-23:59} (leases=$leases open=$open)"; exit 2
   fi
