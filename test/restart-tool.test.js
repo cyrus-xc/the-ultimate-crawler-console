@@ -16,14 +16,16 @@ function db(t,sql){
 }
 const check=file=>spawnSync('bash',[tool,'--idle-check'],{env:{...process.env,RESTART_DB:file},encoding:'utf8'});
 
-test('a phone browsing in its usage block does not hold a restart back',{skip:!haveSqlite&&'no sqlite3'},t=>{
- const r=check(db(t,"INSERT INTO leases VALUES('android:c7dee0b3','t1','local:phone-warmup',1,0,NULL);"));
+test('browsing that fills idle time does not hold a restart back',{skip:!haveSqlite&&'no sqlite3'},t=>{
+ const r=check(db(t,"INSERT INTO leases VALUES('android:c7dee0b3','t1','local:phone-warmup',1,0,NULL);INSERT INTO leases VALUES('web:xhs:default','t3','local:web-activity',1,0,NULL);"));
  assert.equal(r.status,0,r.stdout+r.stderr);assert.match(r.stdout,/^idle leases=0 open=0/);
 });
 
-test('a work lease or an open attempt does',{skip:!haveSqlite&&'no sqlite3'},t=>{
+test('a work lease, a connection repair or an open attempt does',{skip:!haveSqlite&&'no sqlite3'},t=>{
  let r=check(db(t,"INSERT INTO leases VALUES('android:7e9c701e','t2','scheduler:attempt',1,0,'a1');"));
  assert.equal(r.status,2);assert.match(r.stdout,/^busy leases=1 open=0/);
+ r=check(db(t,"INSERT INTO leases VALUES('android:7e9c701e','t4','local:connection-repair',1,0,NULL);"));
+ assert.equal(r.status,2);
  r=check(db(t,"INSERT INTO attempts VALUES('a1','u1','web:xhs:default','running',1,NULL,NULL);"));
  assert.equal(r.status,2);assert.match(r.stdout,/^busy leases=0 open=1/);
  r=check(db(t,''));

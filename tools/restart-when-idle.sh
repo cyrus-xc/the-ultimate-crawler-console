@@ -6,9 +6,10 @@
 #     12-05: two restarts 3 minutes apart outlasted a food run's retry and
 #     killed its profile phase at 30/75.
 #  3. Idle: no lease and no open attempt; waits until DEADLINE (HH:MM, local).
-#     A phone browsing in its usage block (lease owner local:phone-warmup) is
-#     not work: the service's drain yields it. 12-06: warm-up leases held a
-#     deploy back for most of an OPPO usage block.
+#     Browsing that fills idle time (lease owners local:phone-warmup and
+#     local:web-activity) is not work: the service's drain stops it. 12-06:
+#     warm-up leases held a deploy back for most of an OPPO usage block.
+#     A connection repair (local:connection-repair) is waited for.
 #  4. After: the service is active and answers on its port within 30 s, else
 #     its journal is printed and the exit code is 1.
 # --watcher also restarts crawler-watcher.service (monitoring only, no wait).
@@ -32,7 +33,7 @@ for arg in "$@"; do
 done
 log(){ echo "$(date '+%F %T') $*" | tee -a runtime/restarts.log; }
 busy(){
-  leases=$(sqlite3 "$DB" "select count(*) from leases where owner<>'local:phone-warmup'")
+  leases=$(sqlite3 "$DB" "select count(*) from leases where owner NOT IN ('local:phone-warmup','local:web-activity')")
   open=$(sqlite3 "$DB" "select count(*) from attempts where finished is null")
   [ "$leases" != 0 ] || [ "$open" != 0 ]
 }
