@@ -318,7 +318,12 @@ class Pacer {
   // the day: it rests until a little after its next wake-up (tomorrow
   // without a sleep plan). Speed goes back one level (paceBrake).
   const wake=this.nextWake(id,now);
-  const until=Math.round((wake??localDay(now)+DAY)+this.between(brake.after_wake_min||[10,40])*MIN);
+  let back=wake??localDay(now)+DAY;
+  // A second signal within the window means the account is being watched
+  // (11-28: the Redmi was asked twice in 17 hours): it also sits out the
+  // next waking day.
+  if(repeat)back=this.nextWake(id,back+MIN)??back+DAY;
+  const until=Math.round(back+this.between(brake.after_wake_min||[10,40])*MIN);
   this.store.db.prepare('UPDATE device_pacing SET brake_until=?,slow_until=0,last_brake_at=?,stopped_day=NULL,reason=? WHERE device_id=?')
    .run(until,now,code,id);
   this.store.event(null,'device.pacing_brake',{device_id:id,code,until,repeat});

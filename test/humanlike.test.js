@@ -183,6 +183,27 @@ test('after a break the first item waits 10-25 seconds more',t=>{
  assert.fail('no break seen');
 });
 
+test('a second signal within a day keeps the device off for the next waking day too',t=>{
+ const f=pacing(t,afternoon);f.at(afternoon+60000);
+ f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS,'VERIFICATION_REQUIRED');
+ const first=f.pacer.state(ONEPLUS);f.at(first.until);
+ assert.notEqual(f.pacer.state(ONEPLUS).state,'brake');
+ f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS,'VERIFICATION_REQUIRED');
+ const next=f.pacer.nextWake(ONEPLUS,f.now()),after=f.pacer.nextWake(ONEPLUS,next+MIN),second=f.pacer.state(ONEPLUS);
+ assert.equal(second.state,'brake');
+ assert.ok(after-next>=20*HOUR,'the wake after next is a day later');
+ assert.ok(second.until>=after+10*MIN&&second.until<=after+40*MIN,'sits out the next waking day');
+ const events=f.store.db.prepare("SELECT payload FROM events WHERE type='device.pacing_brake'").all().map(e=>JSON.parse(e.payload).repeat);
+ assert.deepEqual(events,[false,true]);
+ // A signal more than a day after the last one is treated as a first one.
+ const g=pacing(t,afternoon);g.at(afternoon+60000);
+ g.pacer.started(ONEPLUS);g.pacer.finished(ONEPLUS,'VERIFICATION_REQUIRED');
+ g.at(afternoon+25*HOUR);
+ g.pacer.started(ONEPLUS);g.pacer.finished(ONEPLUS,'VERIFICATION_REQUIRED');
+ const wake=g.pacer.nextWake(ONEPLUS,g.now()),again=g.pacer.state(ONEPLUS);
+ assert.ok(again.until>=wake+10*MIN&&again.until<=wake+40*MIN,'back after the next wake-up');
+});
+
 test('a detection signal ends the day: the device rests until shortly after its next wake-up, with no slowed phase',t=>{
  const f=pacing(t,afternoon);f.at(afternoon+60000);
  f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS,'XHS_ACCESS_RESTRICTED');
