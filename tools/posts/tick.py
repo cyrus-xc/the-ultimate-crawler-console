@@ -15,6 +15,10 @@ from .comfy_lease import ComfyLease
 from .validate import History
 
 CLOSED = ('rejected', 'expired')
+# The service refuses the account itself, not this draft: the OPPO runs no
+# activities, and from 12-04 its draft was re-proposed every tick (41 refusals
+# by 12-06). Such an account is parked for a day instead.
+CANNOT_POST = ('ACTIVITY_DEVICE_REQUIRED', 'ACTIVITY_UNSUPPORTED')
 
 
 def reconcile(schedule, activities):
@@ -47,6 +51,8 @@ def retry_proposals(schedule, client, root):
     for acc, s in schedule.state.items():
         if not s.get('drafted_id') or s.get('activity_id') or acc not in schedule.personas:
             continue
+        if schedule.parked(acc):
+            continue
         path = root / 'drafts' / slug(acc) / s['drafted_id'] / 'meta.json'
         meta = read_json(path, None)
         if not meta:
@@ -55,10 +61,15 @@ def retry_proposals(schedule, client, root):
             act = client.propose_post(acc, meta['payload'], meta.get('note'))
             meta['proposal'] = {'ok': True, 'activity': act}
             schedule.mark_drafted(acc, s['drafted_id'], act.get('id'))
+            schedule.unpark(acc)
             out.append((acc, 'proposed'))
         except ServiceError as e:
             meta['proposal'] = {'ok': False, 'code': e.code, 'status': e.status}
-            out.append((acc, 'retry failed: ' + e.code))
+            if e.code in CANNOT_POST:
+                until = schedule.park(acc, e.code)
+                out.append((acc, f'parked: {e.code} until {until.isoformat(timespec="minutes")}'))
+            else:
+                out.append((acc, 'retry failed: ' + e.code))
         write_json(path, meta)
     return out
 
@@ -93,6 +104,8 @@ def run(schedule, client=None, root=None, rng=None, lease=None, draft_fn=None, l
         if meta.get('id'):
             act = (meta.get('proposal') or {}).get('activity') or {}
             schedule.mark_drafted(acc, meta['id'], act.get('id'))
+            if (meta.get('proposal') or {}).get('code') in CANNOT_POST:
+                schedule.park(acc, meta['proposal']['code'])
         results.append(meta)
         log(f"{acc}: draft {meta.get('id') or 'skipped: ' + str(meta.get('skipped'))}"
             f" proposal={'ok' if (meta.get('proposal') or {}).get('ok') else (meta.get('proposal') or {}).get('code')}")

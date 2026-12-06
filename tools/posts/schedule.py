@@ -119,6 +119,22 @@ class Schedule:
         self.state.setdefault(account, {})['last_post_at'] = at.isoformat()
         return self.redraw(account, at)
 
+    def park(self, account, code, days=1):
+        """The service says this account cannot take a post at all (its device runs no
+        activities): stop proposing and drafting for it for a day, then ask once again."""
+        until = self.now() + timedelta(days=days)
+        self.state.setdefault(account, {})['parked'] = {'code': code, 'until': until.isoformat()}
+        self._save()
+        return until
+
+    def parked(self, account):
+        p = self.state.get(account, {}).get('parked')
+        return bool(p) and datetime.fromisoformat(p['until']) > self.now()
+
+    def unpark(self, account):
+        if self.state.get(account, {}).pop('parked', None) is not None:
+            self._save()
+
     def mark_drafted(self, account, draft_id, activity_id=None):
         self.state.setdefault(account, {}).update(drafted_id=draft_id, activity_id=activity_id)
         self._save()
@@ -130,6 +146,8 @@ class Schedule:
         for account in self.personas:
             self.next_at(account)
             s = self.state[account]
+            if self.parked(account):
+                continue
             if not s.get('drafted_id') and datetime.fromisoformat(s['draft_at']) <= now:
                 out.append(account)
         return out

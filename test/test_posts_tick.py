@@ -154,10 +154,13 @@ class NoComfy:
 
 class FakeService:
     """Stateful stand-in for the crawler service's post activities."""
-    def __init__(self, fail_first=0):
-        self.acts, self.fail_first = [], fail_first
+    def __init__(self, fail_first=0, refuse=None):
+        self.acts, self.fail_first, self.refuse, self.calls = [], fail_first, refuse, 0
 
     def propose_post(self, device, payload, note=None):
+        self.calls += 1
+        if self.refuse:
+            raise ServiceError(self.refuse, 404)
         if self.fail_first:
             self.fail_first -= 1
             raise ServiceError('UNREACHABLE: refused')
@@ -229,6 +232,41 @@ class TickRunTest(unittest.TestCase):
         self.assertTrue(svc.acts[0]['note'])
         drafts = list((self.root / 'drafts' / 'web_xhs_default').iterdir())
         self.assertEqual(len(drafts), 1)
+
+    def test_an_account_the_service_cannot_post_for_is_parked_for_a_day(self):
+        # 12-04..12-06: the OPPO runs no activities; its draft was re-proposed every tick.
+        s, clock = self.due_schedule()
+        svc = FakeService(refuse='ACTIVITY_DEVICE_REQUIRED')
+        first = self.run_tick(s, svc)[0]
+        self.assertEqual(first['proposal']['code'], 'ACTIVITY_DEVICE_REQUIRED')
+        self.assertTrue(s.parked(WEB))
+        self.assertEqual(svc.calls, 1)
+        start = clock.at
+        for hours in (1, 6, 23):  # ticks within the day: no proposal, no new draft
+            clock.at = start + timedelta(hours=hours)
+            self.assertEqual(self.run_tick(s, svc), [])
+        self.assertEqual(svc.calls, 1)
+        clock.at = start + timedelta(hours=25)  # the day is over: asked once again, still refused
+        self.run_tick(s, svc)
+        self.assertEqual(svc.calls, 2)
+        self.assertTrue(s.parked(WEB))
+        clock.at += timedelta(days=1, minutes=1)  # activities turned on: the same draft goes out
+        svc.refuse = None
+        self.run_tick(s, svc)
+        self.assertFalse(s.parked(WEB))
+        self.assertNotIn('parked', s.state[WEB])
+        self.assertEqual((s.state[WEB]['drafted_id'], s.state[WEB]['activity_id']), (first['id'], 1))
+        self.assertEqual(len(list((self.root / 'drafts' / 'web_xhs_default').iterdir())), 1)
+
+    def test_a_passing_outage_is_still_retried_every_tick(self):
+        s, clock = self.due_schedule()
+        svc = FakeService(fail_first=2)
+        self.run_tick(s, svc)
+        self.assertFalse(s.parked(WEB))
+        self.run_tick(s, svc)
+        self.assertEqual(svc.calls, 2)
+        self.run_tick(s, svc)
+        self.assertEqual(s.state[WEB]['activity_id'], 1)
 
     def test_comfy_lease_only_for_scenery(self):
         class Lease:
