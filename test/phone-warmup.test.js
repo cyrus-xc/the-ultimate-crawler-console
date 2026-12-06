@@ -298,3 +298,53 @@ test('approved phone work takes the phone from browsing and browsing resumes aft
  warmup.tick();
  assert.equal(store.devices().find(d=>d.id===phone).owner,OWNER,'browsing resumes');
 });
+
+test('outside its usage blocks the phone is put down once, then picked up again in the next block',async t=>{
+ let inBlock=true;const downs=[];
+ const pacer={usage:()=>({blocks:[]}),sleepWindow:()=>null,inUse:()=>inBlock,inBreak:()=>false};
+ const {store,warmup,advance}=fixture(t,{pacer,sessions:true,putDown:async({device})=>{
+  downs.push(device.id);assert.equal(store.devices().find(d=>d.id===device.id).owner,OWNER,'put down under the warm-up lease');}});
+ const owner=()=>store.devices().find(d=>d.id===phone).owner;
+ warmup.tick();
+ assert.equal(owner(),OWNER,'browses inside its block');
+ inBlock=false;warmup.tick();
+ await warmup.active.get(phone)?.done;
+ assert.deepEqual(downs,[],'not while the browse hands the phone back');
+ advance(2000);warmup.tick();
+ await warmup.active.get(phone)?.done;
+ assert.deepEqual(downs,[phone]);
+ assert.equal(owner(),null,'the lease is returned');
+ assert.equal(store.db.prepare("SELECT count(*) n FROM events WHERE type='device.put_down'").get().n,1);
+ for(let i=0;i<5;i++){advance(1000);warmup.tick();await warmup.active.get(phone)?.done;}
+ assert.deepEqual(downs,[phone],'once per time away');
+ inBlock=true;advance(1000);warmup.tick();
+ assert.equal(owner(),OWNER,'picked up again in the next block');
+ inBlock=false;warmup.tick();await warmup.active.get(phone)?.done;
+ advance(2000);warmup.tick();await warmup.active.get(phone)?.done;
+ assert.deepEqual(downs,[phone,phone],'and put down after it');
+});
+
+test('a phone someone holds or one with an account fault is left alone',async t=>{
+ const downs=[];
+ const pacer={usage:()=>({blocks:[]}),sleepWindow:()=>null,inUse:()=>false,inBreak:()=>false};
+ const {store,warmup}=fixture(t,{pacer,sessions:true,putDown:async({device})=>{downs.push(device.id);}});
+ const lease=store.externalLease(phone,'external:console:person');
+ warmup.tick();await warmup.active.get(phone)?.done;
+ assert.deepEqual(downs,[]);
+ store.releaseExternal(lease);
+ store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(JSON.stringify({xiaohongshu:'LOGIN_REQUIRED'}),phone);
+ warmup.tick();await warmup.active.get(phone)?.done;
+ assert.deepEqual(downs,[]);
+});
+
+test('putting the phone down presses Home and nothing else',async t=>{
+ const {warmupPutDown}=require('../adapters/xhs-phone/warmup');
+ const store=new Store(':memory:');t.after(()=>store.close());
+ store.register({id:phone,kind:'android',serial:'test-phone',capabilities:[{platform:'xiaohongshu',operation:'search.posts'}]});
+ const lease=store.externalLease(phone,OWNER),sent=[];
+ const gateway={execute:async(_,{args})=>{sent.push(args.join(' '));return {stdout:'',stderr:''};},
+  executeTrusted:async(_,{args})=>{sent.push(args.join(' '));return {stdout:'',stderr:''};}};
+ await warmupPutDown(store,gateway)({device:store.devices().find(d=>d.id===phone),lease,guard:()=>{},signal:new AbortController().signal});
+ assert.equal(sent.length,1,sent.join(' | '));
+ assert.match(sent[0],/input'? '?keyevent'? '?3'?$/);
+});

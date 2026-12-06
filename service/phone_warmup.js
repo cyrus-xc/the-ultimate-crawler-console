@@ -17,9 +17,9 @@ const transientUi=new Set(['WARMUP_HOME_UNCONFIRMED','WARMUP_FEED_CARDS_UNAVAILA
 const warmupFault=code=>problem(code,409);
 
 class PhoneWarmup {
- constructor(store,gateway,{browse,random=Math.random,wait=sleep,now=store.now,activeNow=()=>performance.now(),onError=()=>{},pacer=null,likesPerDay=8,sessions=false,activityDue=null}={}){
-  Object.assign(this,{store,gateway,browse,random,wait,now,activeNow,onError,pacer,likesPerDay,sessions,activityDue});
-  this.likes=new Map();this.uiMisses=new Map();
+ constructor(store,gateway,{browse,putDown=null,random=Math.random,wait=sleep,now=store.now,activeNow=()=>performance.now(),onError=()=>{},pacer=null,likesPerDay=8,sessions=false,activityDue=null}={}){
+  Object.assign(this,{store,gateway,browse,putDown,random,wait,now,activeNow,onError,pacer,likesPerDay,sessions,activityDue});
+  this.likes=new Map();this.uiMisses=new Map();this.down=new Set();
   this.active=new Map();this.handoff=new Map();this.closing=false;
   store.db.exec(`CREATE TABLE IF NOT EXISTS phone_warmup (
     device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
@@ -142,6 +142,7 @@ class PhoneWarmup {
      WHERE device_id=? AND day=? AND state='scheduled'`).run(id,day);
    const task=this.active.get(id),row=this.latest(id);
    if(task){
+    if(task.putDown)continue;
     const reason=modes&&!modes.warms(id)?'WARMUP_PREEMPTED':
      task.day!==row.day||!readyStates.has(row.state)?'WARMUP_STOPPED':
      !this.available(device,row)?'WARMUP_PHONE_UNAVAILABLE':
@@ -153,6 +154,14 @@ class PhoneWarmup {
    }
    if((this.handoff.get(id)||0)<=now)this.handoff.delete(id);
    if(modes&&!modes.warms(id))continue;
+   // Outside its usage blocks (and asleep) the phone is put down once: XHS
+   // leaves the screen. 12-06: both phones played a video note on a loop all
+   // night. The screen stays on: turned off, the OPPO would lock behind its PIN.
+   if(this.putDown&&this.pacer?.usage?.(id,now)&&!this.inSession(id,row,now)){
+    if(!this.down.has(id)&&!device.owner&&!this.handoff.has(id)&&this.available(device,row))this.lay(device);
+    continue;
+   }
+   this.down.delete(id);
    if(!readyStates.has(row.state)||device.owner||this.handoff.has(id)||!this.available(device,row)||this.waiting(device)||!this.inSession(id,row,now))continue;
    this.run(device,row);
   }
@@ -219,6 +228,30 @@ class PhoneWarmup {
     }
    }finally{
     clearInterval(heartbeat);
+    try{
+     await this.gateway.retire(lease);
+     this.store.releaseExternal(lease);
+     this.gateway.forgetReleased(lease);
+    }catch{this.store.quarantine(id,'WARMUP_CLEANUP_FAILED');}
+    finally{this.active.delete(id);}
+   }
+  })().catch(error=>this.onError(error));
+ }
+ lay(device){
+  const id=device.id;
+  let lease;
+  try{lease=this.store.externalLease(id,OWNER);}catch{return;}
+  this.down.add(id);
+  const controller=new AbortController(),{signal}=controller;
+  const guard=()=>{if(signal.aborted)throw signal.reason;this.store.assertLease(lease,{owner:OWNER,externalOnly:true});};
+  const task={putDown:true,controller,guard};
+  this.active.set(id,task);
+  task.done=(async()=>{
+   try{
+    await this.putDown({device,lease,guard,signal});
+    this.store.event(null,'device.put_down',{device_id:id});
+   }catch(error){if(!signal.aborted)this.onError(error);}
+   finally{
     try{
      await this.gateway.retire(lease);
      this.store.releaseExternal(lease);

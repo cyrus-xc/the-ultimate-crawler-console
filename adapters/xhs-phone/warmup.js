@@ -218,4 +218,13 @@ function warmupBrowser(store,gateway){
   return browseFeed(adb,context);
  };
 }
-module.exports={warmupBrowser,browseFeed};
+// Outside its usage blocks a person puts the phone down: Home, so XHS leaves
+// the screen and stops playing. The screen stays on (stay awake while
+// charging); turned off, the OPPO would lock behind its PIN.
+function warmupPutDown(store,gateway){
+ return async context=>{
+  const adb=makeTransport({gateway,store,claim:{device_id:context.device.id,lease:context.lease},context,drainOnStop:true});
+  await adb.shell('input','keyevent','3');
+ };
+}
+module.exports={warmupBrowser,warmupPutDown,browseFeed};

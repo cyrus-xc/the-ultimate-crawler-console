@@ -77,9 +77,9 @@ async function start({env=process.env,listen=true}={}){
   scheduler=new Scheduler(store,adapters,{pacer});scheduler.start();
   if(gateway){
    const {PhoneWarmup}=require('./phone_warmup');
-   const {warmupBrowser}=require('../adapters/xhs-phone/warmup');
+   const {warmupBrowser,warmupPutDown}=require('../adapters/xhs-phone/warmup');
    warmup=new PhoneWarmup(store,gateway,{
-    browse:warmupBrowser(store,gateway),
+    browse:warmupBrowser(store,gateway),putDown:warmupPutDown(store,gateway),
     // With a pacing profile, warm-up runs as daytime sessions and in pacing breaks.
     pacer,sessions:!!pacer,
     // Approved phone activities take the phone from browsing (webActivity is set below).
