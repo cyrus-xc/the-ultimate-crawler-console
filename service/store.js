@@ -24,6 +24,11 @@ const REPAIRABLE_UI_CODES=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RES
 const APP_ENDED_CODES=new Set(['APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED']);
 // A search results page whose filter or sort controls are missing.
 const SEARCH_FILTER_MISSES=new Set(['QUICK_FILTER_RESET_UNAVAILABLE','FILTER_RESET_UNAVAILABLE','SORT_CONTROL_UNAVAILABLE','SORT_OPTION_UNAVAILABLE']);
+// Web failures that are no platform signal: a slow page (CRAWLER_TIMEOUT) and
+// the web crawler's unclassified error (CRAWLER_ACCESS_UNAVAILABLE; captchas,
+// restrictions, rate limits and logins have their own codes). One alone does
+// not take the web out; two in a row do.
+const WEB_LONE_FAILURES=new Set(['CRAWLER_TIMEOUT','CRAWLER_ACCESS_UNAVAILABLE']);
 // Before capture_cli named it, a Frida script that had ended came back as
 // CAPTURE_FAILED/InvalidOperationError (Redmi 12-06 11:19), which no repair
 // returned: it is an observer that ended.
@@ -347,7 +352,13 @@ class Store {
         else if(!device.quarantined&&profilePageMiss(error,claim.payload.platform,claim.payload.operation,device.kind)){
           this.db.prepare('INSERT OR IGNORE INTO unit_device_exclusions VALUES (?,?)').run(claim.unit_id,claim.device_id);
           error={...error,scope:'operation'};
-        }else if(error.code==='CRAWLER_TIMEOUT'&&device.kind==='web'&&!this.previousTimeout(claim))error={...error,scope:'operation'};
+        }else if(device.kind==='web'&&WEB_LONE_FAILURES.has(error.code)&&!this.previousWebFailure(claim)){
+          // An unclassified error belongs to that note: it is not read on the web
+          // again (12-06 15:51: a post.detail sent without its xsec_token left the
+          // web unavailable, and campaign short links resolve only on web).
+          if(error.code==='CRAWLER_ACCESS_UNAVAILABLE')this.db.prepare('INSERT OR IGNORE INTO unit_device_exclusions VALUES (?,?)').run(claim.unit_id,claim.device_id);
+          error={...error,scope:'operation'};
+        }
         else this.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(claim.device_id);
       }
       if(error.scope==='platform'){
@@ -363,22 +374,22 @@ class Store {
   // the queue once; two in a row on the device take it out. 12-06 10:46: one
   // slow post.detail left the web unavailable until an operator resumed it,
   // and campaign link reads resolve only on web.
-  previousTimeout(claim){
+  previousWebFailure(claim){
     const prev=this.db.prepare(`SELECT state,json_extract(error,'$.code') code FROM attempts
       WHERE device_id=? AND id<>? AND finished IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(claim.device_id,claim.attempt_id);
-    return !!prev&&prev.state==='failed'&&prev.code==='CRAWLER_TIMEOUT';
+    return !!prev&&prev.state==='failed'&&WEB_LONE_FAILURES.has(prev.code);
   }
   // A web left unavailable by one lone timeout before that rule (its last
   // attempt a timeout, the one before not) is back in service at start.
-  restoreLoneTimeout(){
+  restoreLoneWebFailure(){
     return this.tx(()=>{
       const restored=[];
       for(const d of this.db.prepare("SELECT id FROM devices WHERE kind='web' AND health='unavailable' AND quarantined=0 AND NOT EXISTS (SELECT 1 FROM json_each(faults))").all()){
         const [last,before]=this.db.prepare("SELECT state,json_extract(error,'$.code') code FROM attempts WHERE device_id=? AND finished IS NOT NULL ORDER BY rowid DESC LIMIT 2").all(d.id);
-        const timeout=a=>a?.state==='failed'&&a.code==='CRAWLER_TIMEOUT';
+        const timeout=a=>a?.state==='failed'&&WEB_LONE_FAILURES.has(a.code);
         if(!timeout(last)||timeout(before)||this.db.prepare('SELECT 1 FROM leases WHERE device_id=?').get(d.id))continue;
         this.db.prepare("UPDATE devices SET health='ready' WHERE id=?").run(d.id);
-        this.event(null,'device.recovered',{device_id:d.id,reason:'CRAWLER_TIMEOUT',lone:true});restored.push(d.id);
+        this.event(null,'device.recovered',{device_id:d.id,reason:last.code,lone:true});restored.push(d.id);
       }
       return restored;
     });

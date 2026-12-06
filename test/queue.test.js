@@ -228,6 +228,43 @@ test('a lone web timeout puts the read back in the queue; two in a row take the 
   c=phone2.claim();phone2.fail(c,{code:'CRAWLER_TIMEOUT',scope:'device'});
   assert.equal(phone2.devices()[0].health,'unavailable','phones keep their own rules');
 });
+test('a lone unclassified web error leaves that note off the web, not the web; two in a row take it out',t=>{
+  // 12-06 15:51: one post.detail sent without its xsec_token failed CRAWLER_ACCESS_UNAVAILABLE
+  // and left the web unavailable; no web browse or campaign short-link read ran after it.
+  let now=1;const s=setup(t,{now:()=>now});
+  s.register({id:'web:xhs:default',kind:'web',capabilities:[{platform:'xiaohongshu',operation:'post.detail'}]});
+  const health=()=>s.devices()[0].health,unit=id=>s.db.prepare('SELECT state FROM units WHERE id=?').get(id).state;
+  for(const k of ['a','b'])s.submit(input({idempotency_key:k,targets:[{post_id:k}]}));
+  let c=s.claim();const first=c.unit_id;s.fail(c,{code:'CRAWLER_ACCESS_UNAVAILABLE',scope:'device'});now++;
+  assert.equal(health(),'ready','one unreadable note is not the web');
+  c=s.claim();assert.notEqual(c.unit_id,first,'that note is not read on the web again');
+  s.commit(c,{done:true});now++;
+  assert.equal(s.claim(),null);
+  assert.equal(unit(first),'failed','with no other device the note fails alone');
+  assert.equal(health(),'ready');
+  for(const k of ['c','d'])s.submit(input({idempotency_key:k,targets:[{post_id:k}]}));
+  c=s.claim();s.fail(c,{code:'CRAWLER_TIMEOUT',scope:'device'});now++;
+  assert.equal(health(),'ready');
+  c=s.claim();s.fail(c,{code:'CRAWLER_ACCESS_UNAVAILABLE',scope:'device'});
+  assert.equal(health(),'unavailable','two in a row: the web is out');
+  for(const code of ['CRAWLER_ACCESS_RESTRICTED','CRAWLER_RATE_LIMITED']){
+    const w=setup(t);w.register({id:'web:xhs:default',kind:'web',capabilities:[{platform:'xiaohongshu',operation:'post.detail'}]});
+    w.submit(input({idempotency_key:'x',targets:[{post_id:'x'}]}));
+    const x=w.claim();w.fail(x,{code,scope:'device'});
+    assert.equal(w.devices()[0].health,'unavailable',code+' is never let through');
+  }
+});
+test('a web left out by one lone unclassified error comes back at start',t=>{
+  const s=setup(t);
+  s.register({id:'web:xhs:default',kind:'web',capabilities:[{platform:'xiaohongshu',operation:'post.detail'}]});
+  s.submit(input({idempotency_key:'a',targets:[{post_id:'a'}]}));
+  let c=s.claim();s.commit(c,{done:true,items:[]});
+  s.submit(input({idempotency_key:'b',targets:[{post_id:'b'}]}));
+  c=s.claim();s.fail(c,{code:'CRAWLER_ACCESS_UNAVAILABLE',scope:'device'});
+  s.db.prepare("UPDATE devices SET health='unavailable'").run(); // as on 12-06 15:51, before the rule
+  assert.deepEqual(s.restoreLoneWebFailure(),['web:xhs:default']);
+  assert.ok(s.db.prepare("SELECT 1 FROM events WHERE type='device.recovered' AND json_extract(payload,'$.reason')='CRAWLER_ACCESS_UNAVAILABLE'").get());
+});
 test('a web left out by one lone timeout comes back at start, two in a row stay out',t=>{
   const s=setup(t);
   s.register({id:'web:xhs:default',kind:'web',capabilities:[{platform:'xiaohongshu',operation:'post.detail'}]});
@@ -236,12 +273,12 @@ test('a web left out by one lone timeout comes back at start, two in a row stay 
   s.submit(input({idempotency_key:'b',targets:[{post_id:'b'}]}));
   c=s.claim();s.fail(c,{code:'CRAWLER_TIMEOUT',scope:'device'});
   s.db.prepare("UPDATE devices SET health='unavailable'").run(); // as before the rule
-  assert.deepEqual(s.restoreLoneTimeout(),['web:xhs:default']);
+  assert.deepEqual(s.restoreLoneWebFailure(),['web:xhs:default']);
   assert.equal(s.devices()[0].health,'ready');
   assert.ok(s.db.prepare("SELECT 1 FROM events WHERE type='device.recovered' AND json_extract(payload,'$.lone')=1").get());
   c=s.claim();s.fail(c,{code:'CRAWLER_TIMEOUT',scope:'device'});
   assert.equal(s.devices()[0].health,'unavailable');
-  assert.deepEqual(s.restoreLoneTimeout(),[],'two in a row wait for an operator');
+  assert.deepEqual(s.restoreLoneWebFailure(),[],'two in a row wait for an operator');
   s.db.prepare("UPDATE devices SET health='unavailable',faults=? ").run(JSON.stringify({xiaohongshu:'VERIFICATION_REQUIRED'}));
-  assert.deepEqual(s.restoreLoneTimeout(),[],'a platform fault is never cleared here');
+  assert.deepEqual(s.restoreLoneWebFailure(),[],'a platform fault is never cleared here');
 });
