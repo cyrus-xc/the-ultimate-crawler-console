@@ -16,7 +16,11 @@ def emit(value):
 
 def error_event(error, stage):
     code=str(error)
-    if not re.fullmatch(r'[A-Z][A-Z0-9_]{1,100}',code):code='CAPTURE_FAILED'
+    # Frida raises InvalidOperationError on a script or session that has been
+    # destroyed: the observer ended under us (Redmi 12-06 11:19, right after a
+    # DM activity). Named so, the host is replaced and the phone repaired.
+    if type(error).__name__=='InvalidOperationError':code='OBSERVER_DETACHED'
+    elif not re.fullmatch(r'[A-Z][A-Z0-9_]{1,100}',code):code='CAPTURE_FAILED'
     return {'event':'error','code':code,'diagnostics':{'exception_type':type(error).__name__,'stage':stage,**(getattr(error,'diagnostics',None) or {})}}
 
 def load_contract(path, frida_version):

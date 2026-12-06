@@ -24,8 +24,14 @@ const REPAIRABLE_UI_CODES=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RES
 const APP_ENDED_CODES=new Set(['APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED']);
 // A search results page whose filter or sort controls are missing.
 const SEARCH_FILTER_MISSES=new Set(['QUICK_FILTER_RESET_UNAVAILABLE','FILTER_RESET_UNAVAILABLE','SORT_CONTROL_UNAVAILABLE','SORT_OPTION_UNAVAILABLE']);
+// Before capture_cli named it, a Frida script that had ended came back as
+// CAPTURE_FAILED/InvalidOperationError (Redmi 12-06 11:19), which no repair
+// returned: it is an observer that ended.
+function uiCode(error){
+  return error?.code==='CAPTURE_FAILED'&&error.diagnostics?.exception_type==='InvalidOperationError'?'OBSERVER_DETACHED':error?.code;
+}
 function repairableUiMiss(error,platform,kind){
-  return REPAIRABLE_UI_CODES.has(error?.code) && error.scope==='device' && platform==='xiaohongshu' && kind==='android';
+  return REPAIRABLE_UI_CODES.has(uiCode(error)) && error.scope==='device' && platform==='xiaohongshu' && kind==='android';
 }
 function profilePageMiss(error,platform,operation,kind){
   return error?.code==='PHONE_FIRST_PAGE_UNOBSERVED' && error.scope==='device' &&
@@ -485,7 +491,7 @@ class Store {
       ORDER BY a.rowid DESC LIMIT 1`).get(id,id);
     const error=parse(row?.error);
     if(row?.state!=='failed' || row.finished===null || row.code!==error?.code || !repairableUiMiss(error,row.platform,row.kind))return null;
-    return {seq:row.seq,unit_id:row.unit_id,code:row.code};
+    return {seq:row.seq,unit_id:row.unit_id,code:row.code,ended:APP_ENDED_CODES.has(uiCode(error))};
   }
   restoreProfileFailure(lease,seq){
     return this.tx(()=>{
@@ -499,7 +505,7 @@ class Store {
       // failure there bars it, so failure and repair cannot loop.
       const tries=this.db.prepare("SELECT count(*) n FROM attempts WHERE unit_id=? AND device_id=? AND state='failed' AND json_extract(error,'$.code')=?")
         .get(failure.unit_id,lease.device_id,failure.code).n;
-      if(!(APP_ENDED_CODES.has(failure.code)&&tries<2))this.db.prepare(`INSERT OR IGNORE INTO unit_device_exclusions(unit_id,device_id)
+      if(!(failure.ended&&tries<2))this.db.prepare(`INSERT OR IGNORE INTO unit_device_exclusions(unit_id,device_id)
         SELECT id,? FROM units WHERE id=? AND state IN ('queued','running','waiting_decision') AND started IS NOT NULL`).run(lease.device_id,failure.unit_id);
       this.db.prepare("UPDATE devices SET health='ready' WHERE id=?").run(lease.device_id);
       this.event(null,'device.recovered',{device_id:lease.device_id,reason:failure.code,failure_seq:seq});

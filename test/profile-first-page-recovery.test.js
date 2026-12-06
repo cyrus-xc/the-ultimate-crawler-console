@@ -253,6 +253,25 @@ test('manual repair also returns a phone whose App or observer ended, never one 
  }
 });
 
+// 12-06 11:19: Redmi's Frida script had ended under it and the failure came back as
+// CAPTURE_FAILED/InvalidOperationError, which no repair returned; it sat out.
+test('a capture whose Frida script ended is repaired like a detached observer; other capture failures are not',async t=>{
+ for(const [type,expected] of [['InvalidOperationError','ready'],['ProcessNotFoundError','unavailable'],[undefined,'unavailable']]){
+  const f=setup(t),error={code:'CAPTURE_FAILED',scope:'device',diagnostics:{stage:'capture',exception_type:type}};
+  f.store.tx(()=>{
+   f.store.finish(f.claim,'failed',error);
+   f.store.db.prepare("UPDATE units SET state='queued',error=? WHERE id=?").run(JSON.stringify(error),f.claim.unit_id);
+   f.store.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(phone);
+   f.store.event(f.claim.request_id,'unit.failed',{device_id:phone,unit_id:f.claim.unit_id,code:'CAPTURE_FAILED'});
+   f.store.settle(f.claim.request_id);
+  });
+  const repair=repairService(t,f,async()=>true);
+  assert.equal((await repair.repair(phone)).health,expected,String(type));
+  // The ended observer says nothing about the profile: the phone may read it again.
+  if(expected==='ready')assert.equal(f.store.db.prepare('SELECT count(*) n FROM unit_device_exclusions WHERE device_id=?').get(phone).n,0);
+ }
+});
+
 // 12-05 14:00: Redmi lost a search to APP_MAIN_PROCESS_MISMATCH, was repaired at
 // 14:07 and stayed barred from it; the search failed unrun at 14:57.
 test('a phone repaired after its App ended may retry that item once; a second loss bars it',async t=>{

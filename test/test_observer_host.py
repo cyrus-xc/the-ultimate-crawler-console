@@ -80,5 +80,19 @@ class PackageCheckTests(unittest.TestCase):
             self.check([None,None,None,None])
         self.assertEqual(error_event(caught.exception,'attachment')['code'],'APP_NOT_READY')
 
+class InvalidOperationError(Exception):
+    """Frida's error for a script or session that has been destroyed."""
+
+class ErrorEventTest(unittest.TestCase):
+    # 12-06 11:19: this came back as CAPTURE_FAILED and the Redmi sat out unrepaired.
+    def test_a_destroyed_frida_script_is_an_observer_that_ended(self):
+        event=error_event(InvalidOperationError('script has been destroyed'),'capture')
+        self.assertEqual((event['code'],event['diagnostics']['exception_type'],event['diagnostics']['stage']),
+                         ('OBSERVER_DETACHED','InvalidOperationError','capture'))
+
+    def test_an_unnamed_failure_stays_a_capture_failure(self):
+        self.assertEqual(error_event(ValueError('boom'),'capture')['code'],'CAPTURE_FAILED')
+        self.assertEqual(error_event(RuntimeError('INVALID_CAPTURE_INPUT'),'capture')['code'],'INVALID_CAPTURE_INPUT')
+
 if __name__=='__main__':
     unittest.main()
