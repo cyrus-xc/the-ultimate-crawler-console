@@ -193,6 +193,33 @@ test('half-way up the profile is not the top: the title bar 关注 is never tapp
  assert.equal(phone.log.filter(e=>e[0]==='unhandled').length,0);
 });
 
+// XHS draws a header image or video above some profiles (a celebrity's): the
+// name sits under the top quarter. 12-05: 王宁's own profile failed
+// PROFILE_UNCONFIRMED (follow #91) with his name, IP line and Notes tab on screen.
+function headerProfile(f,dy=600){
+ const H=3060;
+ return clone(load('profile')).map(n=>box(n)[1]>=250?move(n,dy):n).filter(n=>box(n)[1]<H).map(n=>{
+  const r=box(n);let m=r[3]<=H?n:{...n,bounds:`[${r[0]},${r[1]}][${r[2]},${H}]`,center:[n.center[0],(r[1]+H)>>1],height:H-r[1]};
+  if(f?.state.followed&&m.text==='关注'&&m.bounds===`[285,${1352+dy}][391,${1427+dy}]`)m={...m,text:'已关注'};
+  return m;
+ });
+}
+test('a header image pushes the name below the top quarter: still the profile (follow #91, 12-05)',async()=>{
+ const nodes=headerProfile();
+ const tab=Math.min(...nodes.filter(n=>/^(?:已选定)?笔记$/.test(lbl(n))).map(n=>box(n)[1]));
+ const names=nodes.filter(n=>lbl(n)===NICK&&box(n)[1]<tab);
+ assert.ok(names.length&&names.every(n=>box(n)[1]>3060*.25),'the header name is under the top quarter');
+ assert.equal(p.isProfile(nodes),true);
+ assert.equal(p.profileName(nodes,NICK),true);
+ // An author name on a note card under the tabs is not the header name.
+ const cardOnly=[...nodes.filter(n=>!names.includes(n)),node(NICK,[100,tab+400,400,tab+460])];
+ assert.equal(p.profileName(cardOnly,NICK),false);
+ const phone=profileWorld({screens:{profile:headerProfile},taps:[
+  {from:'profile',when:n=>n.bounds==='[45,1929][630,2049]',do:f=>{f.state.followTaps=(f.state.followTaps||0)+1;f.state.followed=true;}}]});
+ assert.deepEqual(await social(phone).s.run('/follow',{nickname:NICK,read_notes:0}),{state:'followed',notes_read:0,red_id:'5567975693'});
+ assert.equal(phone.state.followTaps,1);
+});
+
 test('an already followed user is not tapped again',async()=>{
  const phone=profileWorld();phone.state.followed=true;
  const {s}=social(phone);

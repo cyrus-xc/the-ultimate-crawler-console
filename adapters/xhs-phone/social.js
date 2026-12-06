@@ -56,9 +56,18 @@ const isHome=nodes=>tabBar(nodes)&&nodes.some(n=>TAB[0].test(n['content-desc']||
 // A verified account (e.g. an actor, seen 12-05 on the Redmi) shows its title
 // (演员) where others show their rednote ID; every profile shows its IP line.
 const PROFILE_IP=/^IP(?:属地)?[：:]\s*\S+$/;
-const isProfile=nodes=>nodes.some(n=>RED_ID.test(label(n))||PROFILE_IP.test(label(n)))&&nodes.some(n=>/^(?:已选定)?笔记$|^Notes(?: selected)?$/i.test(label(n)));
+const PROFILE_TAB=/^(?:已选定)?笔记$|^Notes(?: selected)?$/i;
+const isProfile=nodes=>nodes.some(n=>RED_ID.test(label(n))||PROFILE_IP.test(label(n)))&&nodes.some(n=>PROFILE_TAB.test(label(n)));
 const profileRedId=nodes=>{for(const n of nodes){const m=label(n).match(RED_ID);if(m)return m[1];}return null;};
-const profileName=(nodes,nickname)=>{const {height}=viewport(nodes);return nodes.some(n=>sameName(label(n),nickname)&&rect(n)[1]<height*.25);};
+// The nickname in the profile header: above the 笔记/Notes tab row (note cards
+// under it carry author names too), or in the top quarter when no tab shows.
+// A header image or video pushes the name below the top quarter (12-05: 王宁,
+// follow #91 failed PROFILE_UNCONFIRMED on his own profile).
+const profileName=(nodes,nickname)=>{
+ const tabs=nodes.filter(n=>PROFILE_TAB.test(label(n))&&rect(n));
+ const limit=tabs.length?Math.min(...tabs.map(n=>rect(n)[1])):viewport(nodes).height*.25;
+ return nodes.some(n=>sameName(label(n),nickname)&&rect(n)&&rect(n)[1]<limit);
+};
 const isNote=nodes=>isNoteUi(nodes)||nodes.some(n=>n['content-desc']==='评论框');
 // The inbox's three header buttons; the Redmi's English build names them in
 // English (dumped 12-05) and its tab reads "MessagesUnread" while one is unread.
@@ -848,4 +857,4 @@ async function runPhoneActivity({store,gateway,deviceId,transportFactory,searchI
  }
 }
 module.exports={XhsSocial,runPhoneActivity,validate,normalize,ROUTES,OWNER,
- parsers:{textDiff,noteText,topicRows,topicViews,onProfile,userRows,profileControls,followState,noteCards,inboxThreads,chatMessages,inChat,sendButton,pickerTiles,editorFields,parseXhsTime,isProfile,isNote,isInbox,isChat,isEditor,isPicker,isHome}};
+ parsers:{textDiff,noteText,topicRows,topicViews,onProfile,profileName,userRows,profileControls,followState,noteCards,inboxThreads,chatMessages,inChat,sendButton,pickerTiles,editorFields,parseXhsTime,isProfile,isNote,isInbox,isChat,isEditor,isPicker,isHome}};
