@@ -540,3 +540,36 @@ test('a row from before the rolling hour keeps its last window count',t=>{
  f.store.db.prepare("UPDATE device_pacing SET hour_times=NULL,hour_start=?,hour_count=12 WHERE device_id=?").run(afternoon,WEB);
  f.at(afternoon+30*MIN);assert.equal(f.pacer.state(WEB).state,'hourly_cap');
 });
+
+test('web keeps the last 10 of its day for campaign work; the cap itself holds for everyone',t=>{
+ const WEB='web:xhs:default';
+ const f=pacing(t,afternoon,{devices:{[WEB]:{reserve:{campaign:{daily:10}}}}});f.at(afternoon+MIN);
+ const live=loadProfile('human_v1').web.devices[WEB].reserve.campaign.daily;
+ assert.equal(live,10,'the live config keeps 10 web reads a day for campaign work');
+ f.store.db.prepare('UPDATE device_pacing SET count=89 WHERE device_id=?').run(WEB);f.pacer.row(WEB);
+ f.store.db.prepare('UPDATE device_pacing SET count=89 WHERE device_id=?').run(WEB);
+ assert.equal(f.pacer.excludes(WEB,'profile.get'),false,'89 of 100: anyone');
+ f.store.db.prepare('UPDATE device_pacing SET count=90 WHERE device_id=?').run(WEB);
+ assert.equal(f.pacer.excludes(WEB,'profile.get'),true,'90 of 100: the rest is kept');
+ assert.equal(f.pacer.excludes(WEB,'link.resolve',undefined,{priority:'background'}),true);
+ assert.equal(f.pacer.excludes(WEB,'link.resolve',undefined,{priority:'campaign'}),false,'campaign work uses the reserve');
+ assert.equal(f.pacer.reserved(REDMI),false,'phones keep no reserve');
+ f.store.db.prepare('UPDATE device_pacing SET count=100 WHERE device_id=?').run(WEB);
+ assert.equal(f.pacer.state(WEB).state,'daily_cap','the day cap still stops campaign work too');
+});
+test('the worker hands the reserved web to campaign work and leaves older food reads waiting',t=>{
+ const {pacedAccepts}=require('../service/worker');
+ const WEB='web:xhs:default';
+ const f=pacing(t,afternoon,{devices:{[WEB]:{reserve:{campaign:{daily:10}}}}});f.at(afternoon+MIN);
+ f.store.register({id:WEB,kind:'web',capabilities:[{platform:'xiaohongshu',operation:'post.detail'}]});
+ f.pacer.row(WEB);f.store.db.prepare('UPDATE device_pacing SET count=95 WHERE device_id=?').run(WEB);
+ const submit=(k,extra={})=>f.store.submit({schema_version:'crawler.request.v1',idempotency_key:k,platform:'xiaohongshu',operation:'post.detail',effort:'full',targets:[{post_id:k}],routing:{kinds:['web']},...extra});
+ const food=submit('food');f.at(afternoon+2*MIN);
+ const campaign=submit('campaign',{priority:'campaign'});
+ const accepts=pacedAccepts(f.pacer);
+ const c=f.store.claim({deviceIds:[WEB],accepts});
+ assert.equal(c.request_id,campaign.id);
+ f.store.commit(c,{done:true});
+ assert.equal(f.store.claim({deviceIds:[WEB],accepts}),null,'the food read waits for tomorrow or another device');
+ assert.equal(f.store.request(food.id).state==='succeeded',false);
+});

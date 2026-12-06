@@ -228,7 +228,9 @@ class Store {
     return this.tx(()=>{
       this.expireInside();
       if(deviceIds!==null && !deviceIds.length)return null;
-      const rows=this.db.prepare("SELECT * FROM requests WHERE state IN ('queued','running','waiting_resources') ORDER BY last_dispatch,created,rowid").all();
+      // Campaign work first, background last; turns within a rank (12-06: Miyaki's
+      // link reads waited behind food and backfill reads and were cancelled).
+      const rows=this.db.prepare("SELECT * FROM requests WHERE state IN ('queued','running','waiting_resources') ORDER BY CASE json_extract(payload,'$.priority') WHEN 'campaign' THEN 0 WHEN 'background' THEN 2 ELSE 1 END,last_dispatch,created,rowid").all();
       for(const row of rows) {
         const r=this.request(row.id),p=r.payload;
         const units=this.db.prepare(`SELECT u.*,(SELECT json_group_array(device_id) FROM unit_device_exclusions WHERE unit_id=u.id) excluded

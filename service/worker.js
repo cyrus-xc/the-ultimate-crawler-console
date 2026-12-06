@@ -2,6 +2,13 @@
 const {resumePlan}=require('./resume');
 // Adapters must resolve/reject only after their child processes and input writers
 // have stopped. An unresolved adapter remains quarantined, never silently freed.
+// The pacer's per-device filter for a request: probation, exclusions and per-op
+// caps, and the day's campaign reserve that only campaign work may use.
+function pacedAccepts(pacer){
+  if(!pacer?.excludes)return null;
+  const pinned=(id,p)=>p.routing?.device_ids?.length===1&&p.routing.device_ids[0]===id;
+  return (id,p)=>!pacer.excludes(id,p.operation,undefined,{pinned:pinned(id,p),priority:p.priority||'normal'});
+}
 class LocalWorker {
   constructor(store,adapters,{heartbeatMs=5000,stopTimeoutMs=10000,pacer=null}={}) {
     this.store=store;this.adapters=adapters;this.pacer=pacer;this.heartbeatMs=heartbeatMs;this.stopTimeoutMs=stopTimeoutMs;this.active=new Map();this.stoppers=new Map();this.closing=false;
@@ -13,7 +20,7 @@ class LocalWorker {
     const modes=this.store.modes;
     const deviceIds=[...this.adapters.keys()].filter(id=>(!this.pacer||this.pacer.ready(id))&&(!modes||modes.takesQueue(id)));
     const pinned=(id,p)=>p.routing?.device_ids?.length===1&&p.routing.device_ids[0]===id;
-    const accepts=this.pacer?.excludes?(id,p)=>!this.pacer.excludes(id,p.operation,undefined,{pinned:pinned(id,p)}):null;
+    const accepts=pacedAccepts(this.pacer);
     while((claim=this.store.claim({deviceIds,accepts}))) {
       this.pacer?.started(claim.device_id,claim.payload.operation);
       const adapter=this.adapters.get(claim.device_id);
@@ -99,4 +106,4 @@ class LocalWorker {
   }
   async close(){this.closing=true;for(const stop of this.stoppers.values())stop(Object.assign(Error('STOP_REQUESTED'),{code:'STOP_REQUESTED'}));await Promise.all(this.active.values());}
 }
-module.exports={LocalWorker};
+module.exports={LocalWorker,pacedAccepts};

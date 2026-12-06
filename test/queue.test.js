@@ -194,3 +194,19 @@ test('dispatch prefers the phone that worked least today, phones before web',()=
  now+=25*3600000;submit('p5');assert.equal(store.claim().device_id,'android:a','yesterday no longer counts');
  store.close();
 });
+
+test('a request may carry priority campaign, normal or background; absent stays absent',()=>{
+  for(const priority of ['campaign','normal','background'])assert.equal(normalize(input({priority})).priority,priority);
+  assert.equal('priority' in normalize(input()),false,'an older submission keeps its digest');
+  for(const priority of ['high','urgent',1,null])assert.throws(()=>normalize(input({priority})),{code:'INVALID_PRIORITY'});
+});
+test('campaign work is claimed before older normal work, and normal before background',t=>{
+  // 12-06: Miyaki's link reads waited behind food and backfill reads and were cancelled.
+  let now=1;const s=setup(t,{now:()=>now});phone(s,1);
+  const bg=s.submit(input({idempotency_key:'bg',priority:'background',targets:[{post_id:'b'}]}));now++;
+  const normal=s.submit(input({idempotency_key:'normal',targets:[{post_id:'n'}]}));now++;
+  const campaign=s.submit(input({idempotency_key:'campaign',priority:'campaign',targets:[{post_id:'c'}]}));now++;
+  const order=[];
+  for(let i=0;i<3;i++){const c=s.claim();order.push(c.request_id);s.commit(c,{done:true});now++;}
+  assert.deepEqual(order,[campaign.id,normal.id,bg.id]);
+});

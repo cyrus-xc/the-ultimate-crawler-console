@@ -1,6 +1,7 @@
 'use strict';
 const {createHash} = require('node:crypto');
 const VERSION = 'crawler.request.v1';
+const PRIORITIES = ['campaign', 'normal', 'background'];
 const OPERATIONS = ['search.posts', 'profile.get', 'profile.posts', 'post.detail', 'post.comments', 'place.search', 'place.posts', 'link.resolve'];
 const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
 const canonical = x => JSON.stringify(sort(x));
@@ -16,7 +17,11 @@ function keys(value, allowed) {
 function integer(n, min, max) { if (!Number.isSafeInteger(n) || n < min || n > max) throw problem('INVALID_LIMIT'); return n; }
 function identifier(x) { return typeof x === 'string' && x.length > 0 && x.length <= 512 && !/[\x00-\x1f]/.test(x); }
 function normalize(input) {
-  keys(input, ['schema_version','idempotency_key','platform','operation','effort','targets','params','limits','routing','cache','context','continuation']);
+  keys(input, ['schema_version','idempotency_key','platform','operation','effort','targets','params','limits','routing','cache','context','continuation','priority']);
+  // priority (12-06): campaign work goes first and may use the day's reserve;
+  // background work (catalog refresh, backfill) goes last. Absent means normal
+  // and stays absent, so earlier submissions keep their idempotency digest.
+  if (input.priority !== undefined && !PRIORITIES.includes(input.priority)) throw problem('INVALID_PRIORITY');
   if (input.schema_version !== VERSION || !identifier(input.idempotency_key)) throw problem('INVALID_REQUEST');
   if (!['xiaohongshu','douyin'].includes(input.platform) || !OPERATIONS.includes(input.operation)) throw problem('UNSUPPORTED_OPERATION');
   if (!['full','half','auto'].includes(input.effort || 'auto')) throw problem('INVALID_EFFORT');

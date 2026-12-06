@@ -85,6 +85,15 @@ class Pacer {
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
   return !!(kind==='android'?this.profile.android:this.profile.web)?.devices?.[id]?.exclude_ops?.includes(op);
  }
+ // The last part of a device's day kept for campaign work
+ // (devices.<id>.reserve.campaign.daily): other requests stop at daily_cap
+ // minus the reserve. Web only resolves xhslink short links, so a campaign
+ // read must still find it with room late in the day (12-06).
+ reserve(id){
+  const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
+  return (kind==='android'?this.profile.android:this.profile.web)?.devices?.[id]?.reserve?.campaign?.daily||0;
+ }
+ reserved(id,now=this.now()){const n=this.reserve(id);return n>0&&this.row(id,now).count>=this.settings(id).daily_cap-n;}
  probation(id,now=this.now()){
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
   const p=(kind==='android'?this.profile.android:this.profile.web)?.probation?.[id];
@@ -94,7 +103,8 @@ class Pacer {
  // verifications came during searches).
  // A request routed to this one device (an operator's test of the fix) is
  // not held back by the device's exclude_ops; probation still applies.
- excludes(id,op,now=this.now(),{pinned=false}={}){
+ excludes(id,op,now=this.now(),{pinned=false,priority='normal'}={}){
+  if(priority!=='campaign'&&this.reserved(id,now))return true;
   if(this.probation(id,now)?.exclude_ops?.includes(op)||(!pinned&&this.deviceExcludes(id,op)))return true;
   const cap=this.opCap(id,op);if(!cap)return false;
   if(now<(this.opNext(id)[op]||0))return true;
