@@ -341,7 +341,8 @@ class Store {
         else if(!device.quarantined&&profilePageMiss(error,claim.payload.platform,claim.payload.operation,device.kind)){
           this.db.prepare('INSERT OR IGNORE INTO unit_device_exclusions VALUES (?,?)').run(claim.unit_id,claim.device_id);
           error={...error,scope:'operation'};
-        }else this.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(claim.device_id);
+        }else if(error.code==='CRAWLER_TIMEOUT'&&device.kind==='web'&&!this.previousTimeout(claim))error={...error,scope:'operation'};
+        else this.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(claim.device_id);
       }
       if(error.scope==='platform'){
         const d=this.db.prepare('SELECT faults FROM devices WHERE id=?').get(claim.device_id);
@@ -349,6 +350,31 @@ class Store {
       }
       this.db.prepare('UPDATE units SET state=?,error=? WHERE id=?').run(error.scope==='item'?'failed':'queued',canonical(error),claim.unit_id);
       this.finish(claim,'failed',error);this.event(claim.request_id,'unit.failed',{unit_id:claim.unit_id,device_id:claim.device_id,code:error.code,...(error.diagnostics?{diagnostics:error.diagnostics}:{})});this.settle(claim.request_id);
+    });
+  }
+  // A web read that ran out of time (CRAWLER_TIMEOUT: a slow page, not a
+  // platform signal; overlays and captchas have their own codes) goes back to
+  // the queue once; two in a row on the device take it out. 12-06 10:46: one
+  // slow post.detail left the web unavailable until an operator resumed it,
+  // and campaign link reads resolve only on web.
+  previousTimeout(claim){
+    const prev=this.db.prepare(`SELECT state,json_extract(error,'$.code') code FROM attempts
+      WHERE device_id=? AND id<>? AND finished IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(claim.device_id,claim.attempt_id);
+    return !!prev&&prev.state==='failed'&&prev.code==='CRAWLER_TIMEOUT';
+  }
+  // A web left unavailable by one lone timeout before that rule (its last
+  // attempt a timeout, the one before not) is back in service at start.
+  restoreLoneTimeout(){
+    return this.tx(()=>{
+      const restored=[];
+      for(const d of this.db.prepare("SELECT id FROM devices WHERE kind='web' AND health='unavailable' AND quarantined=0 AND NOT EXISTS (SELECT 1 FROM json_each(faults))").all()){
+        const [last,before]=this.db.prepare("SELECT state,json_extract(error,'$.code') code FROM attempts WHERE device_id=? AND finished IS NOT NULL ORDER BY rowid DESC LIMIT 2").all(d.id);
+        const timeout=a=>a?.state==='failed'&&a.code==='CRAWLER_TIMEOUT';
+        if(!timeout(last)||timeout(before)||this.db.prepare('SELECT 1 FROM leases WHERE device_id=?').get(d.id))continue;
+        this.db.prepare("UPDATE devices SET health='ready' WHERE id=?").run(d.id);
+        this.event(null,'device.recovered',{device_id:d.id,reason:'CRAWLER_TIMEOUT',lone:true});restored.push(d.id);
+      }
+      return restored;
     });
   }
   // The phone's previous finished search also lost its filter controls, on
