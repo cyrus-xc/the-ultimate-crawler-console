@@ -3,6 +3,9 @@ const {DevicePause}=require('../../android/android_adb');
 const {writeAndroidClipboard}=require('../../android/android_clipboard');
 const {UiLocator,SORT_ANCHORS}=require('../../android/ui_locator');
 const RESET_LABELS=['重置','Reset','Clear'];
+const QUICK_ROW=['综合','最新','附近','Top','Latest','Nearby'];
+// The tab bar of a results page: 全部 with 用户 on the same line.
+const resultTabs=nodes=>nodes.some(a=>['全部','All'].includes(label(a))&&a.center&&nodes.some(b=>['用户','Users'].includes(label(b))&&b.center&&Math.abs(a.center[1]-b.center[1])<40));
 const panelOpen=nodes=>nodes.some(n=>SORT_ANCHORS.includes(label(n))||RESET_LABELS.includes(label(n)));
 const SORT_LABELS={general:'综合',time_descending:'最新',popularity_descending:'最多点赞',comment_descending:'最多评论',collect_descending:'最多收藏'};
 const label=n=>String(n?.text||n?.['content-desc']||'').trim();
@@ -223,8 +226,21 @@ class XhsNavigation {
     const wanted=SORT_LABELS[value];if(!wanted)failed('UNSUPPORTED_SORT');
     let nodes=await this.ui();
     if(nodes.some(n=>SORT_ANCHORS.includes(label(n)))){await this.shell('input','keyevent','4');await this.adb.wait(350);nodes=await this.ui();}
-    let quick;try{quick=this.locator.locate('filter.quick_general',nodes);}catch(e){this.controlMiss('filter.quick_general',e,nodes);failed('QUICK_FILTER_RESET_UNAVAILABLE');}
-    if(quick.node.selected!=='true'){await this.tap(quick.node);await this.adb.wait(350);nodes=await this.ui();}
+    // XHS draws the shortcut row (综合 最新 附近) a moment after the results, and
+    // for some keywords not at all: OPPO 12-07 15:24, 上海美食避雷 had its tabs and
+    // cards, no row. Nothing is preselected then; the sheet behind 全部 still
+    // resets and sorts, and the response has to carry the sort either way.
+    let quick=null;
+    for(let look=0;!quick;look++){
+      try{quick=this.locator.locate('filter.quick_general',nodes);}
+      catch(e){
+        const rowless=e.code==='UI_CONTROL_NOT_FOUND'&&resultTabs(nodes)&&!nodes.some(n=>QUICK_ROW.includes(label(n)));
+        if(rowless&&look>=4)break;
+        if(!rowless&&(e.code!=='UI_CONTROL_NOT_FOUND'||look>=4)){this.controlMiss('filter.quick_general',e,nodes);failed('QUICK_FILTER_RESET_UNAVAILABLE');}
+        await this.adb.wait(500);nodes=await this.ui();
+      }
+    }
+    if(quick&&quick.node.selected!=='true'){await this.tap(quick.node);await this.adb.wait(350);nodes=await this.ui();}
     const expanded=nodes.some(n=>SORT_ANCHORS.includes(label(n)));
     if(!expanded){
       let opener;try{opener=this.locator.locate('sort.open',nodes);}catch(e){this.controlMiss('sort.open',e,nodes);failed('SORT_CONTROL_UNAVAILABLE');}

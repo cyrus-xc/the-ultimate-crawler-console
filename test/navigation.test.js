@@ -320,3 +320,42 @@ test('a missing search filter control is recorded with what the screen showed',a
   assert.equal(state.incidents[1].kind,'ui_blocked');assert.equal(state.incidents[1].panel,true);
  });
 }
+
+// OPPO 12-07 15:24, 上海美食避雷: the results had their tabs and cards but no
+// shortcut row (综合 最新 附近), and the search failed before the sheet behind
+// 全部 was tried. Positions are from that control_miss.
+{
+ const at=(text,x,y,extra={})=>({text,class:'android.widget.TextView',center:[x,y],width:120,height:60,...extra});
+ const row=()=>[at('综合',142,579,{selected:'true'}),at('最新',336,579),at('附近',530,579)];
+ const phone=(rowAfter=Infinity,extra=[])=>{
+  const state={sheet:false,reads:0,taps:[],incidents:[]};
+  const adb={wait:async()=>{},logIncident:e=>state.incidents.push(e),
+   ui:async()=>{state.reads++;return [at('全部',120,414,{selected:'true'}),at('用户',390,414),at('商品',600,414),at('图片',810,414),at('笔记标题',364,2399),...extra,
+    ...(state.reads>rowAfter?row():[]),...(state.sheet?[at('综合',200,1000),at('最新',500,1000),at('最多点赞',800,1000),at('重置',300,1400)]:[])];},
+   tap:async n=>{state.taps.push(n.text?n.text+'@'+n.center[1]:'below');if(n.text==='全部')state.sheet=true;else if(!n.text)state.sheet=false;}};
+  return {state,nav:new XhsNavigation(adb,{guard:()=>{},random:()=>.5})};
+ };
+ test('results without the shortcut row are still reset and sorted through the sheet',async()=>{
+  const {state,nav}=phone();
+  await nav.sort('time_descending');
+  assert.deepEqual(state.taps,['全部@414','重置@1400','最新@1000','below']);assert.equal(state.incidents.length,0);
+  assert.throws(()=>nav.confirmSortResponse('general'),{code:'SORT_RESPONSE_MISMATCH'},'the response still has to carry the sort');
+ });
+ test('a shortcut row drawn after the results is waited for',async()=>{
+  const {state,nav}=phone(2);
+  const seen=[];const locate=nav.locator.locate.bind(nav.locator);
+  nav.locator.locate=(role,nodes)=>{const found=locate(role,nodes);seen.push(role);return found;};
+  await nav.sort('general');
+  assert.equal(seen[0],'filter.quick_general');assert.deepEqual(state.taps,['全部@414','重置@1400','综合@1000','below']);
+ });
+ test('a shortcut row that shows without 综合 still stops the search',async()=>{
+  const {state,nav}=phone(Infinity,[at('最新',336,579)]);
+  await assert.rejects(nav.sort('general'),{code:'QUICK_FILTER_RESET_UNAVAILABLE'});
+  assert.equal(state.taps.length,0);assert.equal(state.incidents.length,1);
+ });
+ test('a page without the results tabs is not taken for results that lack the row',async()=>{
+  const incidents=[];let taps=0;
+  const nav=new XhsNavigation({ui:async()=>[at('全部',120,414),at('用户',390,900)],tap:async()=>taps++,wait:async()=>{},logIncident:e=>incidents.push(e)},{guard:()=>{}});
+  await assert.rejects(nav.sort('general'),{code:'QUICK_FILTER_RESET_UNAVAILABLE'});assert.equal(taps,0);assert.equal(incidents.length,1);
+ });
+}

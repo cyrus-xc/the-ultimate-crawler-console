@@ -24,6 +24,13 @@ test('pagination reads App pages sequentially and checkpoints actual cursors',as
  const f=fixture(t,{...base,params:{max_items:10}});f.replies[0].response.data.has_more=true;f.replies[0].response.data.cursor='actual1';f.replies.push({response:{data:{items:[{id:id(3)}],has_more:false,cursor:'actual2'}}});
  f.worker.dispatch();await Promise.all(f.worker.active.values());const r=f.store.request(f.request.id);assert.equal(r.state,'succeeded');assert.equal(r.units[0].checkpoint.cursor.cursor,'actual2');assert.equal(f.events.filter(x=>x==='swipe').length,1);assert.equal(f.captures[1].values.query.page,undefined);
 });
+// Redmi 12-07 15:18: page 3 was cut off at 55 s while the phone was still scrolling
+// at reading pace; good pages took 36-54 s.
+test('a later page gets a window that outlasts the scrolling, the first page keeps its own',async t=>{
+ const f=fixture(t,{...base,params:{max_items:10}});f.replies[0].response.data.has_more=true;f.replies[0].response.data.cursor='actual1';f.replies.push({response:{data:{items:[{id:id(3)}],has_more:false,cursor:'actual2'}}});
+ f.worker.dispatch();await Promise.all(f.worker.active.values());assert.equal(f.store.request(f.request.id).state,'succeeded');
+ assert.deepEqual(f.captures.map(c=>c.timeoutSeconds),[45,150]);
+});
 test('login failure records platform health and still drains runtime',async t=>{
  const f=fixture(t);f.replies[0]=Object.assign(Error('login'),{code:'LOGIN_OR_VERIFICATION_REQUIRED'});f.worker.dispatch();await Promise.all(f.worker.active.values());
  assert.equal(f.store.devices()[0].faults.xiaohongshu,'LOGIN_OR_VERIFICATION_REQUIRED');assert.deepEqual(f.events.slice(-3),['drain','close','drain']);

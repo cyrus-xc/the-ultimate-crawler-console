@@ -85,6 +85,11 @@ function makeTransport({gateway,store,claim,context,cleanup=false,drainOnStop=fa
  };
  adb.clipboardPort=device.clipboard_port;return adb;
 }
+// A later page is scrolled to at reading pace: good pages took 36-54 s on 12-06
+// and 12-07, and the 45 s window (55 s with its grace) cut off the slower ones as
+// pages that never loaded. nextPage's own limits (12 scrolls, or two that move
+// nothing) end a page that does not come; the window only has to outlast them.
+const LATER_PAGE_SECONDS=150;
 class PhoneConsumer {
  constructor({store,gateway,deviceId,python,contractPath,binary,sha256,selectorRoot,verifiedOperations=[],runtimeFactory,navFactory,capture,observerFactory,transportFactory=makeTransport,timeoutSeconds=45,searchInput='clipboard',clipboardBrowser=null,stateFile=null,random=Math.random,now=()=>Date.now(),onProfileVisit=null}={}){
   if(!store||!gateway||!deviceId)throw failure('INVALID_PHONE_CONSUMER_CONFIG');
@@ -182,8 +187,8 @@ class PhoneConsumer {
     }
     await nav.openProfile(claim.target.user_id);visit.path=visit.path||'link';visit.openedAt=this.now();
    };
-   const capture=async(native,values,trigger)=>{
-    const read=()=>this.capture({python:this.python,contractPath:this.contractPath,...session,operation:native,values,privateMedia:Boolean(context.discovery),trigger:control=>context.input(()=>trigger(control)),guard:context.guard,signal:context.signal,timeoutSeconds:this.timeoutSeconds});
+   const capture=async(native,values,trigger,timeoutSeconds=this.timeoutSeconds)=>{
+    const read=()=>this.capture({python:this.python,contractPath:this.contractPath,...session,operation:native,values,privateMedia:Boolean(context.discovery),trigger:control=>context.input(()=>trigger(control)),guard:context.guard,signal:context.signal,timeoutSeconds});
     try{return await read();}catch(error){
      // Attachment failed before perform_action: no UI input or response could
      // have occurred. A single ordinary App restart gives Frida a fresh PID.
@@ -259,7 +264,7 @@ class PhoneConsumer {
     try{
      if(page===0&&operation==='profile.posts'&&initialProfilePage)result=initialProfilePage;
      else if(page===0&&initialCommentPage)result=initialCommentPage;
-     else result=await capture(NATIVE[operation],values,trigger);
+     else result=await capture(NATIVE[operation],values,trigger,page>0?Math.max(this.timeoutSeconds,LATER_PAGE_SECONDS):undefined);
     }
     catch(error){
      // The capture window closing on a later page is that page's response never
