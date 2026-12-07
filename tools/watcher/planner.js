@@ -10,6 +10,7 @@
 //  - approvals: "approve P3" / "reject F12" replies in the Feishu chat, read
 //    only from FEISHU_APPROVER_OPEN_ID (needs the app's group-message read scope)
 const fs=require('node:fs'),path=require('node:path'),{execFile}=require('node:child_process');
+const {loadPlan}=require('../../service/web_activity');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const localDay=ms=>Math.floor((ms+OFFSET)/DAY)*DAY-OFFSET;
@@ -22,23 +23,29 @@ const ACCOUNTS=[WEB,'android:7e9c701e','android:c7dee0b3'];
 // creators we want to reach are followed by a phone, which messages them 1-3
 // days later. The web account follows only very large creators, as a fan would.
 const DM_ACCOUNTS=new Set(['android:7e9c701e','android:c7dee0b3']);
+// So does a phone that may not message yet ("kinds" in config/activity.json),
+// from its own "fan_follow_min" on.
 const FAN_FOLLOW_MIN=1e6;
+// A DM whose own account never managed to follow the creator is given up after this many tries.
+const DM_FOLLOW_TRIES=3;
 // Monthly topic read: a phone types each seed as a #tag in the note editor and
 // reads the suggestions with their view counts (never publishes). The top 30
 // with 1M+ views become the crawl tags (xhs-analysis reads latest.json).
 const TOPICS_EVERY=30*DAY,TOPIC_MIN_VIEWS=1e6,TOPIC_KEEP=30;
 // Waiting follows kept per account (its daily average + a little).
-const BUFFER={[WEB]:7,'android:7e9c701e':5,'android:c7dee0b3':5};
+const BUFFER={[WEB]:7,'android:7e9c701e':5,'android:c7dee0b3':3};
 const hash=key=>{let h=2166136261;for(const c of key){h^=c.charCodeAt(0);h=Math.imul(h,16777619);}return (h>>>0)/4294967296;};
 // A creator's note title to mention in the opening message: a food note first.
 const noteTitle=c=>{const notes=c.recent_notes||[];const n=notes.find(x=>x.food&&x.title)||notes.find(x=>x.title);return n?.title||null;};
 
 class Planner {
- constructor(watcher,{publishRoot=process.env.XHS_PUBLISH_ROOT||path.join(process.env.HOME||'.','xhs-posts'),templatesFile=path.join(__dirname,'..','..','config','dm_templates.json'),topKols=null,seedsFile=path.join(__dirname,'..','..','config','topic_seeds.json')}={}){
-  this.w=watcher;this.publishRoot=publishRoot;this.templatesFile=templatesFile;this.seedsFile=seedsFile;this.topKols=topKols;
+ constructor(watcher,{publishRoot=process.env.XHS_PUBLISH_ROOT||path.join(process.env.HOME||'.','xhs-posts'),templatesFile=path.join(__dirname,'..','..','config','dm_templates.json'),topKols=null,seedsFile=path.join(__dirname,'..','..','config','topic_seeds.json'),plan=loadPlan()}={}){
+  this.w=watcher;this.plan=plan;this.publishRoot=publishRoot;this.templatesFile=templatesFile;this.seedsFile=seedsFile;this.topKols=topKols;
   const s=watcher.state;s.plan=s.plan||{days:{},drafted:{},feishuCursor:null};
  }
  get state(){return this.w.state.plan;}
+ messages(id){const k=this.plan.devices?.[id]?.kinds;return DM_ACCOUNTS.has(id)&&(!Array.isArray(k)||k.includes('dm'));}
+ fanMin(id){return this.plan.devices?.[id]?.fan_follow_min??FAN_FOLLOW_MIN;}
  async api(method,route,body){
   const svc=this.w.service();if(!svc)throw Object.assign(Error('SERVICE_UNCONFIGURED'),{code:'SERVICE_UNCONFIGURED'});
   const res=await this.w.fetchImpl(svc.url.replace(/\/$/,'')+route,{method,headers:{Authorization:'Bearer '+svc.token,'Content-Type':'application/json'},
@@ -114,7 +121,7 @@ class Planner {
   const messaged=new Set(acts.filter(a=>a.kind==='dm'&&!['failed','expired','rejected'].includes(a.state)).map(a=>a.payload.user_id));
   const byUid=new Map((await this.pool()).map(c=>[c.uid,c]));
   const out=[];
-  for(const a of acts.filter(x=>x.kind==='follow'&&x.state==='done'&&DM_ACCOUNTS.has(x.device_id)&&now-x.done_at<3*DAY&&!messaged.has(x.payload.user_id))){
+  for(const a of acts.filter(x=>x.kind==='follow'&&x.state==='done'&&this.messages(x.device_id)&&now-x.done_at<3*DAY&&!messaged.has(x.payload.user_id))){
    const c=byUid.get(a.payload.user_id),title=c&&noteTitle(c);
    // Different wording per creator, and not the same template twice in a row on one account.
    const recent=acts.filter(x=>x.kind==='dm'&&x.device_id===a.device_id).slice(0,10).map(x=>x.payload.template_id);
@@ -129,6 +136,20 @@ class Planner {
   }
   return out;
  }
+ // Approved opening messages whose own account has not followed the creator:
+ // they cannot go out until it does (D27, D34, D35 waited from 12-01). A follow
+ // that is waiting, or that a person rejected, is left alone.
+ async dmsWithoutFollow(errors){
+  let acts=[];
+  try{acts=(await this.api('GET','/v1/activities?kind=follow,dm&limit=500')).activities;}catch(e){errors.push(e.code);return [];}
+  return acts.filter(d=>d.kind==='dm'&&d.state==='approved'&&!d.payload.reply&&this.messages(d.device_id)).sort((a,b)=>a.id-b.id).filter(d=>{
+   const own=acts.filter(f=>f.kind==='follow'&&f.device_id===d.device_id&&f.payload.user_id===d.payload.user_id);
+   if(own.some(f=>!['failed','expired'].includes(f.state)))return false;
+   if(own.filter(f=>f.state==='failed').length<DM_FOLLOW_TRIES)return true;
+   errors.push('DM_FOLLOW_FAILED D'+d.id);return false;
+  // The follower count tells the creator from namesakes (F45, F47: USER_AMBIGUOUS).
+  }).map(d=>({dm:d,followers:acts.find(f=>f.kind==='follow'&&f.payload.user_id===d.payload.user_id&&f.payload.followers>0)?.payload.followers}));
+ }
  async daily(now){
   const day=localDay(now),key=String(day);
   if(now-day<PLAN_AT||this.state.days[key])return null;
@@ -139,13 +160,20 @@ class Planner {
   try{waiting=(await this.api('GET','/v1/activities?state=proposed,approved&kind=follow&limit=200')).activities;}catch(e){errors.push(e.code);}
   const need=new Map(ACCOUNTS.map(id=>[id,Math.max(0,BUFFER[id]-waiting.filter(a=>a.device_id===id).length)]));
   const pool=await this.pool();
+  for(const {dm:d,followers} of await this.dmsWithoutFollow(errors)){
+   const id=d.device_id,i=pool.findIndex(c=>c.uid===d.payload.user_id),fans=(i<0?null:pool.splice(i,1)[0].followers)||followers;
+   try{
+    const a=await this.api('POST','/v1/activities',{kind:'follow',device_id:id,payload:{user_id:d.payload.user_id,nickname:d.payload.nickname,...(fans?{followers:fans}:{})},note:'before D'+d.id});
+    if(a.state==='proposed'&&a.created>=day){follows.push(a);need.set(id,Math.max(0,(need.get(id)||0)-1));}
+   }catch(e){errors.push(e.code);}
+  }
   // Round-robin over the accounts, starting with a different one every day.
   const order=[...ACCOUNTS].sort((x,y)=>hash(x+day)-hash(y+day)),slots=[];
   for(let k=0;k<Math.max(...need.values());k++)for(const id of order)if(need.get(id)>k)slots.push(id);
   for(const id of slots){
    for(let i=0;i<pool.length;){
     const c=pool[i];
-    if(!DM_ACCOUNTS.has(id)&&(c.followers||0)<FAN_FOLLOW_MIN){i++;continue;}
+    if(!this.messages(id)&&(c.followers||0)<this.fanMin(id)){i++;continue;}
     pool.splice(i,1);
     try{
      const a=await this.api('POST','/v1/activities',{kind:'follow',device_id:id,payload:{user_id:c.uid,nickname:c.nickname,followers:c.followers},note:c.project});

@@ -324,3 +324,31 @@ test('the execution clock does not run while a requeued unit waits for a free de
  assert.equal(JSON.parse(store.db.prepare('SELECT error FROM units WHERE id=?').get(second.unit_id).error).code,'EXECUTION_DEADLINE');
  assert.equal(store.request(request.id).state,'failed');
 });
+
+// 12-07 11:11 and 11:21: the XHS App ended twice on the Redmi within ten minutes.
+test('a phone whose App ended three times in a day rests until 05:00 the next morning',async t=>{
+ const at=s=>Date.parse(s+'+08:00');
+ for(const [ends,rests] of [[['2026-12-08T10:00','2026-12-08T11:00','2026-12-08T12:00'],true],[['2026-12-08T11:00','2026-12-08T12:00'],false],
+  [['2026-12-08T03:00','2026-12-08T04:00','2026-12-08T12:00'],false]]){
+  const f=setup(t),error={code:'OBSERVER_DETACHED',scope:'device'},last=at(ends.at(-1));
+  f.store.tx(()=>{
+   f.store.finish(f.claim,'failed',error);
+   f.store.db.prepare("UPDATE units SET state='queued',error=? WHERE id=?").run(JSON.stringify(error),f.claim.unit_id);
+   f.store.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(phone);
+   f.store.event(f.claim.request_id,'unit.failed',{device_id:phone,unit_id:f.claim.unit_id,code:error.code});
+   f.store.settle(f.claim.request_id);
+  });
+  f.store.db.prepare('UPDATE events SET created=?').run(last);
+  f.store.db.prepare('UPDATE attempts SET finished=?').run(last);
+  let now=last+11*60000;f.store.now=()=>now;
+  const repair=repairService(t,f,async()=>true),device=()=>f.store.devices().find(d=>d.id===phone);
+  const real=f.store.appEnds.bind(f.store);assert.equal(real(phone,0),1);
+  f.store.appEnds=(id,since)=>ends.filter(e=>at(e)>=since).length;
+  assert.equal(!repair.uiMissDue(device()),rests,ends.join());
+  if(!rests)continue;
+  now+=60000;assert.equal(repair.uiMissDue(device()),null);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM events WHERE type='device.day_rest'").get().n,1,'announced once');
+  now=at('2026-12-09T04:59');assert.equal(repair.uiMissDue(device()),null);
+  now=at('2026-12-09T05:01');assert.ok(repair.uiMissDue(device()),'back the next morning');
+ }
+});

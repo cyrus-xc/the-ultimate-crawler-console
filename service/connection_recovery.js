@@ -19,6 +19,11 @@ const UI_REPAIR_CHECK_MS=30000;
 // A phone that fails again right after each repair would cycle all day (each
 // failure is a new incident); six automatic restores a day, then an operator.
 const UI_REPAIRS_PER_DAY=6;
+// The XHS App ending under us three times in one day: the phone rests until
+// the next day, which starts at 05:00 in Shanghai, after its last late hours
+// (user's rule, 12-07, when the Redmi lost it twice within ten minutes).
+const APP_ENDS_PER_DAY=3,DAY=86400000,DAY_START=5*3600000-8*3600000;
+const phoneDay=now=>Math.floor((now-DAY_START)/DAY)*DAY+DAY_START;
 
 class ConnectionRecovery {
  constructor(store,gateway,inventory,{hasDisplay=()=>false,pollMs=1000,retryMs=60000,waitMs=800,attempts=24,sleep=delay,verifyIdle=serial=>verifyPhoneIdle(serial,{adbPath:gateway.adbPath})}={}){
@@ -160,6 +165,12 @@ class ConnectionRecovery {
   this.uiChecked.set(device.id,now);
   const failure=this.store.profileFailureForRepair(device.id);
   if(!failure)return null;
+  const day=phoneDay(now);
+  if(failure.ended&&this.store.appEnds(device.id,day)>=APP_ENDS_PER_DAY){
+   if(!this.store.db.prepare("SELECT 1 FROM events WHERE type='device.day_rest' AND json_extract(payload,'$.device_id')=? AND created>=?").get(device.id,day))
+    this.store.event(null,'device.day_rest',{device_id:device.id,code:failure.code,until:day+DAY});
+   return null;
+  }
   const restored=this.store.db.prepare(`SELECT count(*) n FROM events WHERE type='device.connection_verified' AND json_extract(payload,'$.device_id')=?
    AND json_extract(payload,'$.auto')='ui_miss' AND json_extract(payload,'$.healthy')=1 AND created>=?`).get(device.id,now-86400000).n;
   if(restored>=UI_REPAIRS_PER_DAY)return null;

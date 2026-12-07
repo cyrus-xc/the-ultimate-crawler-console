@@ -507,6 +507,11 @@ class Store {
     if(row?.state!=='failed' || row.finished===null || row.code!==error?.code || !(repairableUiMiss(error,row.platform,row.kind)||laterPage))return null;
     return {seq:row.seq,unit_id:row.unit_id,code:row.code,ended:APP_ENDED_CODES.has(uiCode(error))};
   }
+  // How often the App ended under this phone's work since `since`.
+  appEnds(id,since){
+    return this.db.prepare("SELECT error FROM attempts WHERE device_id=? AND state='failed' AND finished>=?").all(id,since)
+      .filter(a=>APP_ENDED_CODES.has(uiCode(parse(a.error)))).length;
+  }
   restoreProfileFailure(lease,seq){
     return this.tx(()=>{
       this.assertLease(lease,{owner:'local:connection-repair',externalOnly:true});

@@ -10,7 +10,10 @@ const {WebActivity}=require('../service/web_activity');
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR;
 const web='web:xhs:default',phone='android:c7dee0b3';
 const uid=n=>String(n).padStart(24,'a').slice(-24).replace(/[^a-f0-9]/g,'b');
-function fixture(t,{replies=[],phoneActivity=true}={}){
+const PLAN={devices:{[web]:{follow:{avg:5,min:2,max:8},active:[['12:00','13:30'],['19:00','24:00']]},
+ [phone]:{follow:{avg:3,min:0,max:5},dm:{avg:3,min:0,max:5},active:[['08:00','09:30'],['12:00','13:30'],['20:00','23:30']]}},
+ gap_min:[20,120],dm_after_days:[1,3],post_every_days:[3,7],inbox_every_min:[40,120]};
+function fixture(t,{replies=[],phoneActivity=true,plan=PLAN}={}){
  // 20:30 local: inside both accounts' active hours.
  let now=localDay(Date.UTC(2026,10,20,6))+20.5*HOUR;
  const store=new Store(':memory:',{now:()=>now});
@@ -24,7 +27,7 @@ function fixture(t,{replies=[],phoneActivity=true}={}){
   if(route==='/inbox')return {threads:replies.map(r=>({nickname:r.nickname,unread:true,last_text:r.text}))};
   if(route==='/thread'){const r=replies.find(x=>x.nickname===body.nickname);return {messages:[{dir:'out',text:'hi'},{dir:'in',text:r.text}]};}
   return route==='/browse'?{scrolls:1,opened:0}:{state:'ok'};}});
- const activity=new WebActivity(store,new Map([[web,adapter(web)],[phone,adapter(phone)]]),{pacer,random:()=>.5,phoneActivity});
+ const activity=new WebActivity(store,new Map([[web,adapter(web)],[phone,adapter(phone)]]),{pacer,random:()=>.5,phoneActivity,plan});
  t.after(async()=>{await activity.close();store.close();});
  return {store,pacer,activity,calls,advance:ms=>{now+=ms;},now:()=>now,set:v=>{now=v;}};
 }
@@ -178,4 +181,34 @@ test('a phone without text input (no clipboard helper) gets no DM, post or topic
  for(const [kind,payload] of [['dm',{user_id:uid(11),nickname:'k',message:'你好'}],['post',{title:'t',content:'c',images:['/x/a.jpg']}],['topics',{seeds:['上海美食'],image:'/x/a.jpg'}]])
   assert.throws(()=>f.activity.propose(kind,phone,payload),{code:'ACTIVITY_UNSUPPORTED'},kind);
  assert.ok(f.activity.propose('follow',phone,{user_id:uid(12),nickname:'k'}).id);
+});
+
+test('an account limited to follows takes no DM, post or topic read, and runs none approved earlier',async t=>{
+ const plan={...PLAN,devices:{...PLAN.devices,[phone]:{...PLAN.devices[phone],kinds:['follow'],follow:{avg:1.5,min:1,max:2}}}};
+ const f=fixture(t,{plan});
+ for(const [kind,payload] of [['dm',{user_id:uid(1),nickname:'k',message:'你好'}],['post',{title:'t',content:'c',images:['/tmp/a.jpg']}],['topics',{seeds:['上海美食'],image:'/tmp/a.jpg'}]])
+  assert.throws(()=>f.activity.propose(kind,phone,payload),{code:'ACTIVITY_DEVICE_REQUIRED'},kind);
+ // One approved before the limit was set.
+ f.store.db.prepare("INSERT INTO activities(kind,device_id,payload,state,created) VALUES ('post',?,?,'approved',?)").run(phone,JSON.stringify({title:'t',content:'c',images:['/tmp/a.jpg']}),f.now());
+ assert.equal(f.activity.due(phone,f.now(),{phone:true}),null);
+ const a=f.activity.propose('follow',phone,{user_id:uid(2),nickname:'k2'});f.activity.decide(a.id,true);
+ assert.equal(f.activity.due(phone,f.now(),{phone:true}).activity.id,a.id);
+ for(let d=0;d<60;d++)assert.ok([1,2].includes(f.activity.target(phone,'follow',localDay(f.now())+d*DAY)));
+});
+
+test('the real config keeps the OPPO to follows, one or two a day',()=>{
+ const {loadPlan}=require('../service/web_activity');const oppo=loadPlan().devices['android:c7dee0b3'];
+ assert.deepEqual([oppo.kinds,oppo.follow.min,oppo.follow.max],[['follow'],1,2]);
+});
+
+test('a creator another account followed can be followed again only by the account whose approved DM waits for it',async t=>{
+ const f=fixture(t),done=id=>f.store.db.prepare("UPDATE activities SET state='done',done_at=? WHERE id=?").run(f.now(),id);
+ const w=f.activity.propose('follow',web,{user_id:uid(3),nickname:'k3'});done(w.id);
+ assert.equal(f.activity.propose('follow',phone,{user_id:uid(3),nickname:'k3'}).id,w.id,'one account per creator');
+ const dm=f.activity.propose('dm',phone,{user_id:uid(3),nickname:'k3',message:'你好呀'});
+ assert.equal(f.activity.propose('follow',phone,{user_id:uid(3),nickname:'k3'}).id,w.id,'not for a DM nobody approved');
+ f.activity.decide(dm.id,true);
+ const own=f.activity.propose('follow',phone,{user_id:uid(3),nickname:'k3'});
+ assert.equal(own.device_id,phone);assert.notEqual(own.id,w.id);
+ assert.equal(f.activity.propose('follow',phone,{user_id:uid(3),nickname:'k3'}).id,own.id,'once');
 });

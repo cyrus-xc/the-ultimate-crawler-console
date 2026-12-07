@@ -60,6 +60,9 @@ class WebActivity {
  now(){return this.store.now();}
  // phoneActivity: true (every phone) or a Set of phone ids (e.g. a new account waits).
  capable(d){const on=this.phoneActivity;return !!this.adapters.get(d.id)?.activity&&(d.kind==='web'||d.kind==='android'&&(on===true||on instanceof Set&&on.has(d.id)));}
+ // "kinds" in config/activity.json: the only activities an account runs (a new
+ // account starts with follows). Without it, all.
+ allows(id,kind){const k=this.settingsFor(id)?.kinds;return !Array.isArray(k)||k.includes(kind);}
  device(id){
   const d=this.store.devices().find(x=>x.id===id);
   if(!d||!['web','android'].includes(d.kind)||!this.capable(d))throw problem('ACTIVITY_DEVICE_REQUIRED',404);
@@ -70,6 +73,7 @@ class WebActivity {
   kind=ALIAS[kind]||kind;
   if(!KINDS.has(kind))throw problem('ACTIVITY_KIND_INVALID',400);
   const d=this.device(deviceId);
+  if(!this.allows(d.id,kind))throw problem('ACTIVITY_DEVICE_REQUIRED',404);
   // A phone that cannot type Chinese text (no clipboard helper) cannot send
   // a message, write a post or read topics; refuse now, not at send time.
   if(['dm','post','topics'].includes(kind)&&d.kind==='android'&&this.adapters.get(d.id)?.textInput===false)throw problem('ACTIVITY_UNSUPPORTED',400);
@@ -87,7 +91,11 @@ class WebActivity {
   }
   if(kind==='follow'){
    if(!/^[a-f0-9]{24}$/i.test(payload?.user_id||''))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
-   const seen=this.store.db.prepare(`SELECT id FROM activities WHERE kind='follow' AND json_extract(payload,'$.user_id')=? AND state NOT IN ('failed','expired')`).get(payload.user_id);
+   // One account per creator. Only an approved DM that waits for this account's
+   // own follow lets it follow too (D27, D34, D35: approved 12-01 for the Redmi,
+   // followed by the web account, so they could never go out).
+   const dm=this.store.db.prepare(`SELECT 1 FROM activities WHERE kind='dm' AND device_id=? AND state='approved' AND json_extract(payload,'$.reply') IS NULL AND json_extract(payload,'$.user_id')=?`).get(deviceId,payload.user_id);
+   const seen=this.store.db.prepare(`SELECT id FROM activities WHERE kind='follow' AND json_extract(payload,'$.user_id')=? AND state NOT IN ('failed','expired') AND (device_id=? OR ?=0) ORDER BY id DESC`).get(payload.user_id,deviceId,dm?1:0);
    if(seen)return this.get(seen.id);
   }
   if(kind==='topics'){
@@ -221,7 +229,7 @@ class WebActivity {
   // A dry run (editor filled, nothing published) is not a post: it neither
   // counts nor spaces the real ones.
   const done=(kind,since)=>this.store.db.prepare(`SELECT count(*) n,max(done_at) last,max(id) lastId FROM activities WHERE kind=? AND device_id=? AND state='done' AND done_at>=? AND ${REAL}`).get(kind,deviceId,since);
-  const first=(kind,extra='')=>this.store.db.prepare(`SELECT id FROM activities WHERE kind=? AND device_id=? AND state='approved' ${extra} ORDER BY id LIMIT 1`).get(kind,deviceId);
+  const first=(kind,extra='')=>!this.allows(deviceId,kind)?undefined:this.store.db.prepare(`SELECT id FROM activities WHERE kind=? AND device_id=? AND state='approved' ${extra} ORDER BY id LIMIT 1`).get(kind,deviceId);
   // A failed try spaces the next one too: never several tries back to back.
   const spaced=kind=>{const d=this.store.db.prepare(`SELECT max(done_at) last,max(id) lastId FROM activities WHERE kind=? AND device_id=? AND state IN ('done','failed') AND done_at>=? AND ${REAL}`).get(kind,deviceId,now-DAY);return !d.last||now-d.last>=this.gapAfter(d.lastId);};
   const active=this.active(deviceId,now);
@@ -243,7 +251,7 @@ class WebActivity {
   // tools/posts writes it as an ISO time with offset; SQLite ranks any text
   // above any number, so the SQL comparison never let a post go (12-02 21:00).
   const at=v=>{const t=v==null?0:typeof v==='number'?v:Date.parse(v);return Number.isFinite(t)?t:Infinity;};
-  const approvedPost=real=>this.store.db.prepare(`SELECT id,json_extract(payload,'$.not_before') nb FROM activities WHERE kind='post' AND device_id=? AND state='approved' AND ${real?REAL:'NOT '+REAL} ORDER BY id`).all(deviceId).find(r=>at(r.nb)<=now);
+  const approvedPost=real=>!this.allows(deviceId,'post')?undefined:this.store.db.prepare(`SELECT id,json_extract(payload,'$.not_before') nb FROM activities WHERE kind='post' AND device_id=? AND state='approved' AND ${real?REAL:'NOT '+REAL} ORDER BY id`).all(deviceId).find(r=>at(r.nb)<=now);
   // A dry run only rehearses: it goes in the active hours without waiting the days between posts.
   if(active){const dry=approvedPost(false);if(dry)return {kind:'post',activity:this.get(dry.id)};}
   // A post every 3-7 days (drawn per post), inside the active hours.
@@ -254,7 +262,7 @@ class WebActivity {
    if(p)return {kind:'post',activity:this.get(p.id)};
   }
   // Opening messages 1-3 days (drawn per creator) after the follow.
-  if(active&&done('dm',day).n<this.target(deviceId,'dm',day)&&spaced('dm')){
+  if(active&&this.allows(deviceId,'dm')&&done('dm',day).n<this.target(deviceId,'dm',day)&&spaced('dm')){
    const [d0,d1]=this.plan.dm_after_days||[1,3];
    for(const row of this.store.db.prepare(`SELECT id FROM activities WHERE kind='dm' AND device_id=? AND state='approved' AND json_extract(payload,'$.reply') IS NULL ORDER BY id`).all(deviceId)){
     const m=this.get(row.id),uid=m.payload.user_id;
@@ -434,4 +442,4 @@ class WebActivity {
   await Promise.allSettled([...this.running.values()].map(r=>r.task));
  }
 }
-module.exports={WebActivity,OWNER,NO_RESPONSE_MS,REPLY_CLASSES};
+module.exports={WebActivity,loadPlan,OWNER,NO_RESPONSE_MS,REPLY_CLASSES};

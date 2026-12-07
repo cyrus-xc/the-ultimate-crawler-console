@@ -6,7 +6,7 @@ const {Planner}=require('../tools/watcher/planner');
 
 const HOUR=3600000,OFFSET=8*HOUR;
 const day=Date.parse('2026-11-20T00:00:00+08:00');
-function fixture(t,{approver=null,draft='{"title":"上海一人食小馆","content":"今天去了…","tags":["上海美食"]}',templates=null}={}){
+function fixture(t,{approver=null,draft='{"title":"上海一人食小馆","content":"今天去了…","tags":["上海美食"]}',templates=null,plan={devices:{}}}={}){
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'planner-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
  const decide=path.join(root,'analysis','runtime','kol-runs','food-run','artifacts','decide');fs.mkdirSync(decide,{recursive:true});
  const rows=Array.from({length:9},(_,i)=>({uid:String(i).repeat(24).slice(0,24).replace(/[^0-9]/g,'a'),nickname:'k'+i,followers:[30000,2e6,80000,60000,120000,70000,90000,55000,65000][i],city_mentioned:i%2===0,
@@ -28,7 +28,7 @@ function fixture(t,{approver=null,draft='{"title":"上海一人食小馆","conte
  const w={state:{},analysisRoot:path.join(root,'analysis'),fetchImpl,now:()=>now,service:()=>({url:'http://svc',token:'t'}),
   ask:async()=>draft,feishu:async text=>{sent.push(text);return true;},feishuToken:async()=>'tok',journal:()=>{},
   env:()=>({FEISHU_CHAT_ID:'c',...(approver?{FEISHU_APPROVER_OPEN_ID:approver}:{})})};
- const planner=new Planner(w,{publishRoot:path.join(root,'posts'),templatesFile:tfile});
+ const planner=new Planner(w,{publishRoot:path.join(root,'posts'),templatesFile:tfile,plan});
  return {planner,posted,sent,decided,setNow:v=>{now=v;},setMessages:m=>{messages=m;},setWaiting:w=>{waiting=w;},setActs:a=>{acts=a;}};
 }
 
@@ -152,4 +152,27 @@ test('our outreach state goes to ROCK-HOUSE once a day after the plan time',asyn
  assert.deepEqual(await f.planner.syncOutreach(day+10*HOUR),{creators:3});
  assert.equal(await f.planner.syncOutreach(day+15*HOUR),null,'once a day');
  assert.equal(calls,1);
+});
+
+// D27, D34, D35: approved 12-01 for the Redmi while only the web account had followed.
+test('an approved DM whose own account never followed gets that follow first; a waiting, rejected or thrice failed one does not',async t=>{
+ const f=fixture(t),redmi='android:7e9c701e',u=n=>n.repeat(24);
+ const dm=(id,n)=>({id,kind:'dm',device_id:redmi,state:'approved',payload:{user_id:u(n),nickname:'n'+n,message:'hi'}});
+ const follow=(id,n,state,device_id=redmi)=>({id,kind:'follow',device_id,state,done_at:0,payload:{user_id:u(n)}});
+ f.setActs([dm(27,'a'),{...follow(14,'a','done','web:xhs:default'),payload:{user_id:u('a'),followers:417140}},follow(45,'a','failed'),dm(28,'b'),follow(50,'b','done'),
+  dm(29,'c'),follow(51,'c','rejected'),dm(30,'d'),follow(52,'d','failed'),follow(53,'d','failed'),follow(54,'d','failed')]);
+ await f.planner.daily(day+10*HOUR);
+ const first=f.posted[0];
+ assert.deepEqual([first.kind,first.device_id,first.payload.user_id,first.payload.followers,first.note],['follow',redmi,u('a'),417140,'before D27']);
+ assert.equal(f.posted.filter(p=>/^before D/.test(p.note||'')).length,1);
+ assert.ok(f.posted.filter(p=>p.kind==='follow'&&p.device_id===redmi).length<=5,'inside the usual number of waiting follows');
+ assert.match(f.sent[0],/DM_FOLLOW_FAILED D30/);
+});
+
+test('a phone that may not message yet follows only large creators and gets no DM drafts',async t=>{
+ const oppo='android:c7dee0b3',f=fixture(t,{templates:[{id:'g',text:'你好'}],plan:{devices:{[oppo]:{kinds:['follow'],fan_follow_min:100000}}}});
+ f.setActs([{id:1,kind:'follow',device_id:oppo,state:'done',done_at:day+9*HOUR,payload:{user_id:'a'.repeat(24),nickname:'x'}}]);
+ await f.planner.daily(day+10*HOUR);
+ const mine=f.posted.filter(p=>p.device_id===oppo);
+ assert.ok(mine.length&&mine.every(p=>p.kind==='follow'&&p.payload.followers>=100000),JSON.stringify(mine));
 });
