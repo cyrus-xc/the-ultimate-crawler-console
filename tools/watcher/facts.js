@@ -73,14 +73,16 @@ function incidentFacts(incident,seq,inputs,ctx={}){
   deep_links_max_10min:s.open_link_max_10min,
   item_gap_median_s:median(gapsS),longest_pause_min:longestGapMin,
   items_today:ctx.countToday??null,daily_cap:ctx.dailyCap??null,
-  overlay_seen:incident.overlay||null,screen_is_result_list:resultPage,
+  overlay_seen:incident.overlay||null,screen_is_result_list:resultPage,filter_sheet_open:!!incident.panel,
  };
  const candidates=[];
  const add=(id,evidence)=>candidates.push({id,evidence,review:REVIEW[id]});
  if(code==='XHS_NOTICE')add('notice_only','a notice the phone dismissed; work went on');
  else if(code==='LOGIN_REQUIRED'&&facts.failed_30min===0)add('session_expiry',`logged out with ${facts.items_30min} items and no failure in the 30 min before`);
  else if(!facts.platform_signal&&!['UI_BLOCKED','UI_BLOCKED_BY_OVERLAY'].includes(code))add('our_ui_miss',GLOSSARY[code]||code);
- if(code==='UI_BLOCKED'&&!facts.overlay_seen&&facts.screen_is_result_list)
+ // Our own filter sheet over the results takes the scrolls (12-07); the list did not stall.
+ if(code==='UI_BLOCKED'&&facts.filter_sheet_open)add('our_ui_miss','our own search filter sheet was still open over the results, so the scrolls never reached the list');
+ else if(code==='UI_BLOCKED'&&!facts.overlay_seen&&facts.screen_is_result_list)
   add('stalled_pages',`no overlay was seen and the screen was the ordinary result list: the list stopped loading (${stalls} stalled page(s) in 30 min)`);
  else if(stalls)add('stalled_pages',`${stalls} search/profile page(s) stopped loading in the 30 min before`);
  const ruleMin=ctx.searchGapMin??4;
@@ -135,7 +137,7 @@ function parseAnswer(text,result){
 }
 // What the screen was, when the code can tell: the model copied a post title
 // off an ordinary result list as "the screen" (12-05 18:38 replay).
-const codeScreen=(facts)=>facts.screen_is_result_list&&!facts.overlay_seen?'the ordinary search result list, no overlay':null;
+const codeScreen=(facts)=>facts.filter_sheet_open?'the search filter sheet, open over the results':facts.screen_is_result_list&&!facts.overlay_seen?'the ordinary search result list, no overlay':null;
 // The code's own pick when the model is down or answers out of bounds.
 function fallback(result){
  const c=result.candidates[0];

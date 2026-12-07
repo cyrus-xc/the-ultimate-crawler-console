@@ -2,7 +2,8 @@
 const {DevicePause}=require('../../android/android_adb');
 const {writeAndroidClipboard}=require('../../android/android_clipboard');
 const {UiLocator,SORT_ANCHORS}=require('../../android/ui_locator');
-const panelOpen=nodes=>nodes.some(n=>SORT_ANCHORS.includes(label(n))||['重置','Reset','Clear'].includes(label(n)));
+const RESET_LABELS=['重置','Reset','Clear'];
+const panelOpen=nodes=>nodes.some(n=>SORT_ANCHORS.includes(label(n))||RESET_LABELS.includes(label(n)));
 const SORT_LABELS={general:'综合',time_descending:'最新',popularity_descending:'最多点赞',comment_descending:'最多评论',collect_descending:'最多收藏'};
 const label=n=>String(n?.text||n?.['content-desc']||'').trim();
 // Observed profile cards expose one clickable accessibility description, not
@@ -131,7 +132,7 @@ class XhsNavigation {
     const loading=nodes.some(n=>/ProgressBar/.test(n.class||'')||/^(?:加载中|正在加载|Loading)/i.test(label(n)));
     const end=nodes.map(label).find(t=>/没有更多|到底了|THE END|No more/i.test(t))||null;
     const lists=nodes.filter(n=>n.scrollable==='true').slice(0,5).map(n=>({c:String(n.class||'').split('.').pop(),id:n['resource-id']||'',h:n.height||null}));
-    this.adb.logIncident?.({kind:'ui_blocked',overlay,loading,end,lists,labels:nodes.map(label).filter(Boolean).slice(0,40)});
+    this.adb.logIncident?.({kind:'ui_blocked',overlay,panel:panelOpen(nodes),loading,end,lists,labels:nodes.map(label).filter(Boolean).slice(0,40)});
     failed(overlay?'UI_BLOCKED_BY_OVERLAY':'PHONE_PAGE_RESPONSE_UNOBSERVED');
   }
   async shell(...args){return this.action(()=>this.adb.shell(...args));}
@@ -244,6 +245,28 @@ class XhsNavigation {
     await this.adb.wait(350);
     // Selection is not proof that the response honors sorting; capture matching
     // validates the actual request's sort as well.
+    await this.closeSortPanel();
+  }
+  // The filter sheet stays open after a choice and covers the results down to
+  // its Reset row. A scroll that starts on it never reaches the list, and one
+  // that starts below only closes it: of the 20 phone searches that went for
+  // page 2 from 12-02 to 12-07, the 9 whose first or second scroll started below
+  // it went on and the other 11 stopped at page 1. Close it as a person does,
+  // with one tap on the dimmed results under it.
+  async closeSortPanel(){
+    let nodes=await this.ui();
+    if(!panelOpen(nodes))return;
+    // It may be sliding away by itself, and a tap on the bare list opens a note.
+    await this.adb.wait(Math.round(between(this.random,500,1100)));nodes=await this.ui();
+    if(!panelOpen(nodes))return;
+    const bottom=n=>n.center?n.center[1]+(n.height||0)/2:0,right=n=>n.center?n.center[0]+(n.width||0)/2:0;
+    const edge=Math.max(0,...nodes.filter(n=>RESET_LABELS.includes(label(n))).map(bottom)),height=Math.max(...nodes.map(bottom)),width=Math.max(...nodes.map(right));
+    if(edge&&height-edge>height*.15){
+      const r=this.random;
+      await this.tap({center:[Math.round(width*between(r,.35,.65)),Math.round(edge+(height-edge)*between(r,.4,.65))]});
+      for(let look=0;look<4;look++){await this.adb.wait(400);nodes=await this.ui();if(!panelOpen(nodes))return;}
+    }
+    this.controlMiss('sort.close',{code:'SORT_PANEL_STILL_OPEN'},nodes);
   }
   confirmSortResponse(actualSort){
     const canonical=actualSort===''?'general':actualSort;

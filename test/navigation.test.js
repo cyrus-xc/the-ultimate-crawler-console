@@ -32,7 +32,7 @@ test('lost device lease prevents input',async()=>{
 test('latest shortcut is bypassed in favor of chronological menu sort',async()=>{
  const shortcut=node('最新');shortcut.center=[20,10];const menu=node('最新');menu.center=[20,80];
  const anchor=node('最多点赞');anchor.center=[80,80];
- const reset=node('重置');reset.center=[50,120];const views=[[node('全部'),shortcut,quickGeneral()],[menu,anchor,reset,quickGeneral()],[menu,anchor,reset,quickGeneral()]];const taps=[];
+ const reset=node('重置');reset.center=[50,120];const closed=[node('全部'),shortcut,quickGeneral()];const views=[closed,[menu,anchor,reset,quickGeneral()],[menu,anchor,reset,quickGeneral()],closed];const taps=[];
  const nav=new XhsNavigation({ui:async()=>views.shift(),tap:async n=>taps.push(n),wait:async()=>{}},{guard:()=>{}});
  await nav.sort('time_descending');assert.equal(taps[0].text,'全部');assert.equal(taps[1],reset);assert.equal(taps[2],menu);
 });
@@ -257,7 +257,7 @@ test('a missing search filter control is recorded with what the screen showed',a
   {class:'android.widget.ImageView',clickable:'true',center:[1410,579],width:60,height:120,text:''},at('咖啡日记',364,2399)];
  const panel=()=>[...results(),at('综合',200,1000),at('最新',500,1000),at('最多点赞',800,1000),at('重置',300,1400)];
  test('a sort panel that slides in slowly is waited for',async()=>{
-  const views=[results(),results(),results(),panel(),panel()];const taps=[];
+  const views=[results(),results(),results(),panel(),panel(),results()];const taps=[];
   const nav=new XhsNavigation({ui:async()=>views.shift(),tap:async n=>taps.push(n.text+'@'+n.center[1]),wait:async()=>{}},{guard:()=>{}});
   await nav.sort('general');
   assert.deepEqual(taps,['全部@414','重置@1400','综合@1000']);
@@ -269,5 +269,54 @@ test('a missing search filter control is recorded with what the screen showed',a
   const icon=incidents[0].nodes.find(n=>n.c==='ImageView');
   assert.deepEqual([icon.x,icon.y,icon.w,icon.h,icon.click],[1410,579,60,120,true]);
   assert.equal(incidents[0].nodes.some(n=>n.t==='咖啡日记'),true,'labels anywhere are still kept');
+ });
+}
+
+// Redmi and OPPO 12-07 11:02-11:04: the filter sheet stays open after a sort is
+// picked. Scrolls that began on it (Redmi y 1681-1708, its Reset row at 1777)
+// never reached the results: page 2 "did not load". Positions are the Redmi's.
+{
+ const at=(text,x,y,extra={})=>({text,class:'android.widget.TextView',package:'com.xingin.xhs',center:[x,y],width:120,height:80,...extra});
+ const SHEET_BOTTOM=1842;
+ const phone=({autoClose=false,stuck=false}={})=>{
+  const state={sheet:false,scrolled:0,taps:[],notesOpened:0,incidents:[]};
+  const screen=()=>[at('All',68,302),at('Users',250,302),at('Top',120,420,{selected:'true'}),at('Latest',300,420),
+   {class:'androidx.recyclerview.widget.RecyclerView',scrollable:'true',package:'com.xingin.xhs',center:[540,1300],width:1080,height:2200},
+   at('note '+state.scrolled,300,900),at('note '+(state.scrolled+1),300,2100),
+   ...(state.sheet?[at('Sort by',120,420),at('Top',150,494),at('Latest',406,494),at('Most liked',660,494),at('Most saved',406,600),at('Reset',287,1777),at('Image',406,760)]:[])];
+  const adb={ui:async()=>screen(),wait:async()=>{},logIncident:e=>state.incidents.push(e),
+   tap:async n=>{
+    const [x,y]=n.center;assert.ok(Number.isInteger(x)&&Number.isInteger(y),'whole pixels only');state.taps.push([n.text||'',x,y]);
+    if(!state.sheet){if(n.text==='All')state.sheet=true;else if(y>500)state.notesOpened++;return;}
+    if(y>SHEET_BOTTOM){if(!stuck)state.sheet=false;}else if(autoClose&&y<700)state.sheet=false;},
+   shell:async(...a)=>{
+    if(a[1]!=='swipe')return;
+    const y0=Number(a[3]);
+    if(state.sheet){if(y0>SHEET_BOTTOM&&!stuck)state.sheet=false;return;}
+    state.scrolled++;}};
+  // random .1: every scroll starts at y 1716, on the sheet.
+  return {state,nav:new XhsNavigation(adb,{guard:()=>{},random:()=>.1})};
+ };
+ test('the filter sheet is closed after a sort is picked, so scrolling reaches the results',async()=>{
+  const {state,nav}=phone();
+  await nav.sort('time_descending');
+  assert.deepEqual(state.taps.slice(0,3).map(t=>t[0]),['All','Reset','Latest']);
+  assert.equal(state.sheet,false);assert.equal(state.taps.length,4,'one tap closes it');
+  assert.ok(state.taps[3][2]>SHEET_BOTTOM+100&&state.taps[3][2]<2300,'on the dimmed results well below the sheet');
+  await nav.nextPage(()=>state.scrolled>=4);
+  assert.equal(state.scrolled,4);assert.equal(state.notesOpened,0);assert.equal(state.incidents.length,0);
+ });
+ test('a sheet that closed by itself is not tapped: that tap would open a note',async()=>{
+  const {state,nav}=phone({autoClose:true});
+  await nav.sort('time_descending');
+  assert.equal(state.taps.length,3);assert.equal(state.notesOpened,0);
+ });
+ test('a sheet that will not close is recorded, and a blocked page says the sheet was open',async()=>{
+  const {state,nav}=phone({stuck:true});
+  await nav.sort('time_descending');
+  assert.equal(state.taps.length,4,'no repeated tapping');
+  assert.equal(state.incidents[0].kind,'control_miss');assert.equal(state.incidents[0].role,'sort.close');assert.equal(state.incidents[0].reason,'SORT_PANEL_STILL_OPEN');
+  await assert.rejects(nav.nextPage(()=>false),{code:'PHONE_PAGE_RESPONSE_UNOBSERVED'});
+  assert.equal(state.incidents[1].kind,'ui_blocked');assert.equal(state.incidents[1].panel,true);
  });
 }

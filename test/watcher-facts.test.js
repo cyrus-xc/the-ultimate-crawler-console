@@ -24,6 +24,12 @@ test('a stalled result list with close searches yields stalled pages and a searc
  assert.ok(fast.candidates.some(c=>c.id==='fast_gestures'),'40 swipes 1.5 s apart are fast');
 });
 
+test('our own filter sheet left open over the results is our miss, not a stalled list',()=>{
+ const r=incidentFacts({...stalled,panel:true},{items:[{t:-43,op:'search.posts',secs:43,state:'failed',code:'SEARCH_NEXT_PAGE_UNAVAILABLE'}],gaps_s:[]},swipes(3),{searchGapMin:4});
+ assert.deepEqual(r.candidates.map(c=>c.id),['our_ui_miss']);assert.equal(r.candidates[0].review,null);assert.equal(r.confidence,'high');
+ assert.equal(require('../tools/watcher/facts').codeScreen(r.facts),'the search filter sheet, open over the results');
+});
+
 test('notices, session expiry and our own UI misses are named as such, with no value to change',()=>{
  for(const [code,id] of [['XHS_NOTICE','notice_only'],['LOGIN_REQUIRED','session_expiry'],['QUICK_FILTER_RESET_UNAVAILABLE','our_ui_miss']]){
   const r=incidentFacts({code},{items:[{t:-60,op:'profile.posts',state:'succeeded'}],gaps_s:[]},[],{});

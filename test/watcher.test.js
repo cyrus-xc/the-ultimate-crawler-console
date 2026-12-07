@@ -28,10 +28,10 @@ test('a stopped phone list keeps what the screen showed: spinner, list end, scro
  const log=createInputLog(path.join(f.runtime,'input-log'),{now:f.now});
  // Logged after the watcher starts: it reads only what is new since then.
  const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
- log('android:p',{kind:'ui_blocked',overlay:null,loading:true,end:null,lists:[{c:'RecyclerView',id:'com.xingin.xhs:id/list',h:1900}],labels:['Top','Latest']});
+ log('android:p',{kind:'ui_blocked',overlay:null,panel:false,loading:true,end:null,lists:[{c:'RecyclerView',id:'com.xingin.xhs:id/list',h:1900}],labels:['Top','Latest']});
  await w.cycle();
  const incident=JSON.parse(fs.readFileSync(path.join(f.runtime,'watcher','incidents.jsonl'),'utf8').trim());
- assert.equal(incident.code,'UI_BLOCKED');assert.equal(incident.loading,true);assert.equal(incident.end,null);
+ assert.equal(incident.code,'UI_BLOCKED');assert.equal(incident.panel,false);assert.equal(incident.loading,true);assert.equal(incident.end,null);
  assert.deepEqual(incident.lists,[{c:'RecyclerView',id:'com.xingin.xhs:id/list',h:1900}]);
 });
 
