@@ -396,7 +396,7 @@ test('a later search page that never loads fails only the keyword: earlier resul
 });
 
 // The OPPO 12-08 06:10: 8 of the 22 notes in a campaign creator's list carried another
-// id. Read as notes, two of them opened as a different note, and the creator stayed
+// id. The note opened for two of them did not have that id, and the creator stayed
 // unfinished; 24 earlier lists since 12-06 went out as results.
 test('a list with altered note ids is no result: another device reads it, and the pacer rests this phone',async t=>{
  const REAL='6b124397000000000d0042fa',ALTERED='6b124397000000020d00c7c0',OLD='694009de48f0e30001ad4b47';
