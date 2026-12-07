@@ -394,3 +394,30 @@ test('a later search page that never loads fails only the keyword: earlier resul
  assert.equal(f.store.devices().find(d=>d.id==='p').health,'ready','the phone is not taken out of service');
  assert.ok(f.store.results(f.request.id).length>=1,'the first page is kept');
 });
+
+// The OPPO 12-08 06:10: 8 of the 22 notes in a campaign creator's list carried another
+// id. Read as notes, two of them opened as a different note, and the creator stayed
+// unfinished; 24 earlier lists since 12-06 went out as results.
+test('a list with altered note ids is no result: another device reads it, and the pacer rests this phone',async t=>{
+ const REAL='6b124397000000000d0042fa',ALTERED='6b124397000000020d00c7c0',OLD='694009de48f0e30001ad4b47';
+ const {alteredNoteIds}=require('../adapters/xhs-phone/projection');
+ assert.deepEqual(alteredNoteIds([{id:REAL},{id:ALTERED},{id:OLD},{id:null},{}]),[ALTERED]);
+ const pages={'search.posts':[{...base},[{response:{data:{items:[{id:REAL},{id:ALTERED}],has_more:false}}}]],
+  'profile.posts':[{...base,operation:'profile.posts',targets:[{user_id:id(2)}]},[{response:{data:{notes:[REAL,ALTERED].map(n=>({id:n,user:{userid:id(2)}})),has_more:false}}}]]};
+ for(const [operation,[input,replies]] of Object.entries(pages)){
+  const f=fixture(t,input),finished=[];f.replies.splice(0,1,...replies);
+  f.worker.pacer={ready:()=>true,started:()=>{},finished:(device,code)=>finished.push([device,code])};
+  f.worker.dispatch();await Promise.all(f.worker.active.values());
+  assert.deepEqual(f.store.results(f.request.id),[],operation+': nothing of the list is kept');
+  const [phone]=f.store.devices();assert.deepEqual(phone.faults,{},'nothing for an operator to clear');assert.equal(phone.health,'ready');
+  assert.deepEqual(finished,[['p','XHS_NOTE_IDS_ALTERED']]);
+  assert.equal(f.store.request(f.request.id).units[0].state,'queued');
+  f.store.register({id:'q',kind:'android',serial:'Q',capabilities:[{platform:'xiaohongshu',operation}]});
+  assert.equal(f.store.claim()?.device_id,'q','the same phone does not get it again');
+ }
+ const {loadProfile}=require('../service/pacer');
+ assert.ok(loadProfile('human_v1').brake.codes.includes('XHS_NOTE_IDS_ALTERED'));
+ const facts=require('../tools/watcher/facts').incidentFacts({code:'XHS_NOTE_IDS_ALTERED'},{items:[],gaps_s:[]},[],{}).facts;
+ assert.equal(facts.platform_signal,true);assert.match(facts.meaning,/altered note ids/);
+ assert.ok(require('../tools/watcher/watcher').DETECTION.has('XHS_NOTE_IDS_ALTERED'));
+});

@@ -64,4 +64,9 @@ function envelope(result,operation,target){
  }
  return {success:true,provider:'native_phone',transport:'native_phone',observed_at,data};
 }
-module.exports={first,note,card,comment,items,envelope,redact,listObservation};
+// XHS gives a phone it distrusts lists in which up to 8 of ~20 notes carry another
+// id: zeros in the middle of a real one, 00000002 in these (Redmi 12-03 23:27-23:55,
+// the OPPO in 25 of its 112 profile lists since 12-06). It is a platform signal: the
+// ids are not notes, and nothing here turns them back into the real ones.
+const alteredNoteIds=feeds=>(feeds||[]).map(f=>String(f?.id||'')).filter(id=>/^[0-9a-f]{8}0000000[1-9a-f][0-9a-f]{8}$/.test(id));
+module.exports={first,note,card,comment,items,envelope,redact,listObservation,alteredNoteIds};

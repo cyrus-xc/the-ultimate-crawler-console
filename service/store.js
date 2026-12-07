@@ -361,6 +361,12 @@ class Store {
         }
         else this.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(claim.device_id);
       }
+      // Altered note ids: the list goes to another device. The pacer's brake rests
+      // this phone; there is nothing on it for an operator to clear, so no fault.
+      if(error.code==='XHS_NOTE_IDS_ALTERED'&&error.scope==='platform'){
+        this.db.prepare('INSERT OR IGNORE INTO unit_device_exclusions VALUES (?,?)').run(claim.unit_id,claim.device_id);
+        error={...error,scope:'operation'};
+      }
       if(error.scope==='platform'){
         const d=this.db.prepare('SELECT faults FROM devices WHERE id=?').get(claim.device_id);
         this.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(canonical({...parse(d.faults),[claim.payload.platform]:error.code}),claim.device_id);

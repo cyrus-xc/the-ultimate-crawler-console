@@ -5,7 +5,7 @@ const {UiLocator}=require('../../android/ui_locator');
 const {PhoneRuntime}=require('./runtime');
 const {XhsNavigation,SORT_LABELS}=require('./navigation');
 const {ObserverHost}=require('./capture');
-const {envelope,first}=require('./projection');
+const {envelope,first,alteredNoteIds}=require('./projection');
 const {digest}=require('../../service/contract');
 const VERSION='xhs_ui_response_v1';
 // A pause this long between profile reads starts a new session: new habits.
@@ -309,6 +309,9 @@ class PhoneConsumer {
     }
     const {value,captures}=combinedEnvelope(result,operation,claim.target);value.phase='result';lastCursor=observedCursor(captures.at(-1));
     const records=value.data.raw.feeds||value.data.raw.comments?.list||[];
+    // Before the commit: a list with altered ids is no result. Another device reads it.
+    const altered=alteredNoteIds(value.data.raw.feeds).length;
+    if(altered){const error=failure('XHS_NOTE_IDS_ALTERED','platform');error.altered={altered,notes:records.length};throw error;}
     // Disconnected observations are preserved above, but cannot prove that
     // this sequential walk reached a date or anchor on its forward path.
     const progressRecords=[result,...(result.related_pages||[])].flatMap(r=>{const v=envelope(r,operation,claim.target);return v.data.raw.feeds||v.data.raw.comments?.list||[];});
@@ -378,7 +381,7 @@ class PhoneConsumer {
    if(error.scope==='platform')try{
     const nodes=await Promise.race([adb.ui(),new Promise((_,reject)=>setTimeout(()=>reject(new Error('UI_TIMEOUT')),8000))]);
     const screen={ui_labels:nodes.map(n=>String(n.text||n['content-desc']||'').trim()).filter(Boolean).slice(0,30),ui_packages:[...new Set(nodes.map(n=>n.package).filter(Boolean))]};
-    error.diagnostics={...(error.diagnostics||{}),...screen};adb.logIncident({kind:'platform_signal',code:error.code,...screen});
+    error.diagnostics={...(error.diagnostics||{}),...screen};adb.logIncident({kind:'platform_signal',code:error.code,...(error.altered||{}),...screen});
    }catch{}
    throw error;}
   finally{

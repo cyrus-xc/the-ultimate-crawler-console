@@ -14,6 +14,7 @@ const GLOSSARY={
  LOGIN_OR_VERIFICATION_REQUIRED:'XHS asked to log in or verify: a platform signal, or an expired session.',
  LOGIN_REQUIRED:'The account was logged out (session expired or revoked).',
  XHS_ACCESS_RESTRICTED:'XHS restricted access to a page or the account: a platform signal.',
+ XHS_NOTE_IDS_ALTERED:'XHS sent this phone a list with altered note ids: a platform signal that it distrusts the account or device. The list was not used, and the phone rests.',
  CRAWLER_ACCESS_RESTRICTED:'XHS restricted access: a platform signal.',
  ACCESS_RESTRICTED:'XHS restricted access: a platform signal.',
  PHONE_CAPTCHA:'A captcha appeared on the phone: a platform signal.',
@@ -29,7 +30,7 @@ const GLOSSARY={
  OBSERVER_DETACHED:'Our screen observer stopped: our side.',
 };
 const PLATFORM_SIGNALS=new Set(['VERIFICATION_REQUIRED','CRAWLER_VERIFICATION_REQUIRED','LOGIN_OR_VERIFICATION_REQUIRED',
- 'XHS_ACCESS_RESTRICTED','CRAWLER_ACCESS_RESTRICTED','ACCESS_RESTRICTED','PHONE_CAPTCHA']);
+ 'XHS_ACCESS_RESTRICTED','XHS_NOTE_IDS_ALTERED','CRAWLER_ACCESS_RESTRICTED','ACCESS_RESTRICTED','PHONE_CAPTCHA']);
 const STALL_CODES=new Set(['SEARCH_NEXT_PAGE_UNAVAILABLE','PHONE_PAGE_RESPONSE_UNOBSERVED']);
 const SEARCH_OPS=new Set(['search.posts','place.search']);
 // Labels of an ordinary search result page (tabs), in both XHS builds.
