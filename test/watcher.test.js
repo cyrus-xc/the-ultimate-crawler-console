@@ -279,3 +279,73 @@ test('a post-cover sweep that stops completing is reported once, and once when i
  assert.equal(texts().filter(x=>/completing again/.test(x)).length,1);
  assert.equal(texts().filter(x=>/shows its cover again/.test(x)).length,1);
 });
+
+function campaignCheck(t){
+ const f=setup(t);
+ const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,now:f.now,fetchImpl:f.fetchImpl});
+ const texts=()=>f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content||'{}').text||'');
+ const dir=path.join(f.analysis,'runtime','campaign-posts');fs.mkdirSync(dir,{recursive:true});
+ const write=(campaign={},extra={})=>fs.writeFileSync(path.join(dir,'invariant.json'),JSON.stringify({schema:'campaign_posts_v1',checked_at:new Date(f.now()).toISOString(),
+  last_ok_at:new Date(f.now()).toISOString(),error:null,grace_hours:2,campaigns:[{campaign_id:'c1',name:'Miyaki',posts:[],missing:[],discovery:{problem:null},...campaign}],...extra}));
+ return {f,w,texts,write,run:()=>w.campaignPosts(f.now())};
+}
+const creatorPost=(id,creator,extra={})=>({post_id:id,note_id:'note-'+id,creator,title:'会反复去吃的日料',url:'https://www.xiaohongshu.com/discovery/item/'+id,published_at:'2026-12-06T02:00:00.000Z',...extra});
+
+test('a new campaign post is announced once, without a question; posts known at the first check are not',async t=>{
+ const {f,w,texts,write,run}=campaignCheck(t);
+ await run();assert.equal(texts().length,0,'no check yet: nothing to say');
+ write({posts:[creatorPost('p0','old')]});await run();assert.equal(texts().length,0,'already on the screen');
+ write({posts:[creatorPost('p0','old'),creatorPost('p1','ChiChi')]});await run();await run();
+ assert.deepEqual(texts(),['New campaign post: ChiChi, who joined the Miyaki campaign, posted "会反复去吃的日料" (12-06 10:00).\nhttps://www.xiaohongshu.com/discovery/item/p1']);
+ assert.ok(!/\?|approve|confirm|<at/i.test(texts()[0]));
+ // A restarted watcher reads the saved state.
+ w.save();const again=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,now:f.now,fetchImpl:f.fetchImpl});
+ await again.campaignPosts(f.now());assert.equal(texts().length,1);
+ write({posts:[creatorPost('p0','old'),creatorPost('p1','ChiChi'),creatorPost('p2','Flora'),creatorPost('p3','悠然乐语')]});await again.campaignPosts(f.now());
+ assert.equal(texts().length,2);assert.match(texts()[1],/^New campaign posts: creators who joined the Miyaki campaign posted 2 notes\.\n- Flora: .*\n- 悠然乐语: /);
+});
+
+test('a short link opened later, or the note registered again, is not a second post',async t=>{
+ const {texts,write,run}=campaignCheck(t);
+ write();await run();
+ write({posts:[creatorPost('p1','ChiChi',{note_id:null})]});await run();assert.equal(texts().length,1);
+ write({posts:[creatorPost('p1','ChiChi')]});await run();
+ write({posts:[creatorPost('p9','ChiChi',{note_id:'note-p1'})]});await run();assert.equal(texts().length,1);
+});
+
+test('a post Feishu did not take is announced by the next cycle',async t=>{
+ const {w,texts,write,run}=campaignCheck(t);
+ write();await run();write({posts:[creatorPost('p1','ChiChi')]});
+ const send=w.feishu;w.feishu=async()=>false;await run();w.feishu=send;
+ assert.equal(texts().length,0);await run();assert.equal(texts().length,1);
+});
+
+test('a found post missing from ROCK-HOUSE is reported once after the grace period, and once when none is left',async t=>{
+ const {texts,write,run}=campaignCheck(t);
+ const row=(id,overdue,reason='REGISTRATION_PENDING')=>({note_id:id,creator:'ChiChi',title:'日料',reason,overdue});
+ write({missing:[row('n1',false)]});await run();assert.equal(texts().length,0);
+ write({missing:[row('n1',true)]});await run();await run();
+ assert.equal(texts().length,1);assert.match(texts()[0],/1 found post\(s\) still not registered after 2 h\n- Miyaki: ChiChi "日料" - accepted, but not written to ROCK-HOUSE yet \[REGISTRATION_PENDING\]/);
+ write({missing:[row('n1',true),row('n2',true,'POI_CONFLICT')]});await run();
+ assert.equal(texts().length,2);assert.match(texts()[1],/: 1 found post.*\n.*another store/);assert.ok(!/REGISTRATION_PENDING/.test(texts()[1]),'only the new one');
+ write({missing:[row('n2',true,'POI_CONFLICT')]});await run();assert.equal(texts().length,2);
+ write();await run();await run();assert.equal(texts().length,3);assert.match(texts()[2],/no found post is waiting/);
+});
+
+test('a campaign whose post search keeps failing is reported once, also while ROCK-HOUSE is down, and once when it works again',async t=>{
+ const {f,texts,write,run}=campaignCheck(t);
+ const discovery={problem:'DISCOVERY_FAILING',failures:2,code:'REFERENCE_IMAGES_REQUIRED',last_ok_at:'2026-11-23T21:16:00.000Z'};
+ write({discovery},{last_ok_at:new Date(f.now()-30*60e3).toISOString(),error:'ROCKHOUSE_UNREACHABLE'});await run();await run();
+ assert.equal(texts().length,1);assert.match(texts()[0],/Campaign post search stopped \(person needed\): Miyaki\. .*failed 2 times in a row \(REFERENCE_IMAGES_REQUIRED\); last success .*11-24 05:16/);
+ write({discovery:{...discovery,failures:3}});await run();assert.equal(texts().length,1);
+ write();await run();await run();assert.equal(texts().length,2);assert.match(texts()[1],/works again: Miyaki/);
+});
+
+test('a campaign post check that stops is reported once, and once when it completes again',async t=>{
+ const {f,texts,write,run}=campaignCheck(t);
+ write();await run();f.at(f.now()+59*60e3);await run();assert.equal(texts().length,0);
+ f.at(f.now()+60e3);await run();await run();
+ assert.equal(texts().length,1);assert.match(texts()[0],/Campaign post check has not completed since/);
+ write({posts:[creatorPost('p1','ChiChi')]});await run();
+ assert.equal(texts().length,3);assert.match(texts()[1],/completing again/);assert.match(texts()[2],/ChiChi/);
+});

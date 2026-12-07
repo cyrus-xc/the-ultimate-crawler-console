@@ -31,6 +31,10 @@ const COVER_REASONS={POST_URL_NOT_A_NOTE:'the registered link is not a note (for
  CRAWL_BUDGET_SPENT:'waiting for a crawler read of the note (today\'s read budget is used)',LIFECYCLE_PENDING:'the campaign is changing state',
  PLATFORM_NOT_READ:'covers are read for Xiaohongshu posts only',COVER_NOT_STORED:'ROCK-HOUSE did not store the picture'};
 const coverReason=code=>COVER_REASONS[code]||(/^CRAWL_/.test(code||'')?'the crawler read of the note failed':/^COVER_/.test(code||'')?'the cover image could not be fetched':'ROCK-HOUSE refused the cover');
+const HELD_REASONS={REGISTRATION_PENDING:'accepted, but not written to ROCK-HOUSE yet',ACCEPTANCE_PENDING:'found, but the next post search has not registered it yet',
+ ACTUAL_NOTE_URL_REQUIRED:'no share link could be read from the post yet',BEFORE_VISIT:'published before the recorded visit; check the visit date',
+ POI_CONFLICT:'its location tag is another store; a person must check it in the Watch review',EXCLUDED_VENUE_CONFLICT:'it names an excluded branch; a person must check it in the Watch review',
+ RELEVANCE_REVIEW_REQUIRED:'it names the venue but its content does not fit; a person must check it in the Watch review'};
 function explainAlert(code){
  const [kind,detail='']=code.split(':');
  return ({SELF_FIX_LIMIT:`stopped: the automatic fix (code rule: rest + reconnect) was already used ${FIX_PER_DAY}/${FIX_PER_DAY} times today; last error ${detail}. It stays stopped until a person looks or tomorrow.`,
@@ -385,12 +389,67 @@ class Watcher {
    if(await this.feishu('ROCK-HOUSE post covers: every listed post shows its cover again.'))s.alerted=null;
   }
  }
+ // ---- campaign posts (owner 2026-12-07) ----
+ // xhs-analysis tools/campaign_posts_check.py (timer, every 10 min) compares the
+ // posts the Campaign Watch found with the ROCK-HOUSE list. Posts are registered
+ // without asking; people only hear that a creator posted. They hear once about a
+ // post still not registered after the grace period, about a campaign whose post
+ // search keeps failing, and about a check that stopped, and once when it is over.
+ async campaignPosts(now){
+  let inv;try{inv=JSON.parse(fs.readFileSync(path.join(this.analysisRoot,'runtime','campaign-posts','invariant.json'),'utf8'));}catch{return;}
+  if(inv?.schema!=='campaign_posts_v1')return;
+  const s=(this.state.campaignPosts??={}),campaigns=inv.campaigns||[];
+  // The searches are read from the local task store, so a ROCK-HOUSE outage does not hide them.
+  const failing=(s.failing??={});
+  for(const c of campaigns){
+   const d=c.discovery||{};
+   if(d.problem&&!failing[c.campaign_id]){
+    const why=d.problem==='DISCOVERY_FAILING'?`failed ${d.failures} times in a row${d.code?` (${d.code})`:''}`:'has not finished on schedule';
+    if(await this.feishu(`Campaign post search stopped (person needed): ${c.name}. The search for new creator posts ${why}; last success ${d.last_ok_at?stamp(Date.parse(d.last_ok_at)):'never'}. New posts of this campaign are not being found.`))failing[c.campaign_id]=now;
+   }else if(!d.problem&&failing[c.campaign_id]){
+    if(await this.feishu(`Campaign post search works again: ${c.name}.`))delete failing[c.campaign_id];
+   }
+  }
+  const lastOk=Date.parse(inv.last_ok_at||'');
+  if(!Number.isFinite(lastOk)||now-lastOk>=HOUR){
+   if(!s.stale&&await this.feishu(`Campaign post check has not completed since ${Number.isFinite(lastOk)?stamp(lastOk):'its start'}`+
+    (inv.error?` (last error ${inv.error})`:'')+'. New campaign posts are not announced until it does; check campaign-posts-check.timer on the analysis host.'))s.stale=true;
+   if(s.stale)return;
+  }else if(s.stale&&await this.feishu('Campaign post check is completing again.'))s.stale=false;
+  // A post is known by its note; a link nobody has opened yet, by its ROCK-HOUSE id.
+  const ids=p=>[p.post_id,p.note_id].filter(Boolean);
+  if(!s.seen){s.seen=Object.fromEntries(campaigns.flatMap(c=>(c.posts||[]).flatMap(ids)).map(id=>[id,now]));}
+  for(const c of campaigns){
+   const fresh=(c.posts||[]).filter(p=>ids(p).length&&!ids(p).some(id=>s.seen[id]));
+   const when=p=>p.published_at?` (${stamp(Date.parse(p.published_at)).slice(5,16)})`:'';
+   const who=p=>p.creator||'A creator',title=p=>p.title?` "${p.title}"`:' a note';
+   for(let i=0;i<fresh.length;i+=15){
+    const part=fresh.slice(i,i+15);
+    const text=part.length===1?`New campaign post: ${who(part[0])}, who joined the ${c.name} campaign, posted${title(part[0])}${when(part[0])}.\n${part[0].url||''}`.trim()
+     :`New campaign posts: creators who joined the ${c.name} campaign posted ${part.length} notes.\n`+part.map(p=>`- ${who(p)}:${title(p)}${when(p)} ${p.url||''}`.trimEnd()).join('\n');
+    if(!await this.feishu(text))break;
+    for(const id of part.flatMap(ids))s.seen[id]=now;
+   }
+   // The same post keeps both its names, so a link opened later is not a new post.
+   for(const p of c.posts||[])if(ids(p).some(id=>s.seen[id]))for(const id of ids(p))s.seen[id]??=now;
+  }
+  const late=(s.late??={}),missing=new Map(campaigns.flatMap(c=>(c.missing||[]).map(m=>[m.note_id,{...m,campaign:c.name}])));
+  const fresh=[...missing.values()].filter(m=>m.overdue&&!late[m.note_id]);
+  if(fresh.length){
+   const lines=fresh.slice(0,15).map(m=>`- ${m.campaign}: ${m.creator||'unknown creator'}${m.title?` "${m.title}"`:''} - ${HELD_REASONS[m.reason]||'not registered'} [${m.reason}]`);
+   if(fresh.length>15)lines.push(`- and ${fresh.length-15} more`);
+   if(await this.feishu(`Campaign post not on ROCK-HOUSE: ${fresh.length} found post(s) still not registered after ${inv.grace_hours||2} h\n${lines.join('\n')}`))for(const m of fresh)late[m.note_id]=now;
+  }
+  const open=Object.keys(late);
+  if(open.length&&!open.some(id=>missing.has(id))&&await this.feishu('Campaign posts: no found post is waiting for ROCK-HOUSE any more.'))s.late={};
+ }
  async cycle(){
   const now=this.now();
   await this.modelHealth(now);this.save();
   // Save after each step so a stop never repeats a delivered alert or report.
   await this.alerts(now);this.save();
   await this.postCovers(now);this.save();
+  await this.campaignPosts(now);this.save();
   await this.incidents(now);this.save();
   await this.summaries(now);this.save();
   if(this.planner){await this.planner.cycle(now);this.save();}
