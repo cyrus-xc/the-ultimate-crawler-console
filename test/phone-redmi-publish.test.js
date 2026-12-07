@@ -82,3 +82,10 @@ test('the note editor shows paragraph breaks as one newline: pasted text still m
  assert.ok(p.noteText(shown).startsWith(p.noteText(pasted)));
  assert.ok(!p.noteText('大家都怕先开口。\n周三').startsWith(p.noteText('大家都怕先开口显得矫情。\n\n周三')),'a real difference still fails');
 });
+
+// P75 (12-03 21:05): the tap went to [731,2179], inside the big button, with the
+// keyboard over it. Both are on this dump, taken while a tag was being typed.
+test('Redmi: while typing, the publish button is the one in the title bar',()=>{
+ assert.equal(p.publishButton(load('topic_suggest')).bounds,'[797,127][1036,204]');
+ assert.equal(p.publishButton(load('editor')).bounds,'[557,2112][1036,2222]','without the keyboard there is only the big one');
+});

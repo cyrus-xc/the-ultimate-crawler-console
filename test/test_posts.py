@@ -308,7 +308,7 @@ class ServiceClientTest(unittest.TestCase):
             self.assertEqual(headers['Authorization'], 'Bearer tok')
             self.assertEqual(json.loads(body), {'kind': 'post', 'device_id': WEB, 'payload': {'title': 't'}, 'note': 'n'})
             self.assertEqual(c.post_activities()[0]['id'], 1)
-            self.assertIn('state=done,rejected,expired&kind=post', srv.seen[1][1])
+            self.assertIn('state=done,rejected,expired,failed&kind=post', srv.seen[1][1])
         finally:
             srv.close()
         srv = StubServer({('POST', '/v1/activities/propose'): js({'error': {'code': 'ACTIVITY_KIND_INVALID'}}, 400)})

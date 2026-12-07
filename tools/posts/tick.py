@@ -2,7 +2,8 @@
 
 1. reconcile with the service: a done post redraws the next one 3-7 days later;
    a rejected or expired draft frees the account so this pass drafts a fresh one
-   (same slot if it is still ahead, a new slot if it has passed)
+   (same slot if it is still ahead, a new slot if it has passed); a failed post
+   frees it the same way, for a new slot and a new draft, never the same text
 2. retry proposals that failed to reach the service (same draft, no new text)
 3. draft + propose for every account whose draft time has come
 """
@@ -43,6 +44,12 @@ def reconcile(schedule, activities):
             if mine or (s.get('activity_id') and s.get('activity_id') == a.get('id')):
                 schedule.release(acc, reason=state)
                 changes.append((acc, state))
+        elif state == 'failed' and s.get('activity_id') == a.get('id'):
+            # P61 failed 12-02 and held the Redmi's schedule until 12-08. Only the
+            # activity the schedule waits for counts: a draft can be proposed
+            # again under a new id (P61, P73 and P75 carried the same one).
+            schedule.release(acc, reason=state)
+            changes.append((acc, state))
     return changes
 
 

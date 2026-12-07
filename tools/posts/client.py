@@ -67,6 +67,6 @@ class Client:
         return self.call('POST', '/v1/activities/propose', {'kind': 'post', 'device_id': device_id,
                                                             'payload': payload, 'note': note})
 
-    def post_activities(self, states=('done', 'rejected', 'expired'), limit=200):
+    def post_activities(self, states=('done', 'rejected', 'expired', 'failed'), limit=200):
         route = f"/v1/activities?state={','.join(states)}&kind=post&limit={limit}"
         return self.call('GET', route).get('activities', [])

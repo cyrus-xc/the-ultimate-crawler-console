@@ -269,6 +269,11 @@ function topicRows(nodes){
  }
  return out;
 }
+// While a text field has the keyboard, the editor shows a second, small 发笔记 in
+// its title bar, and the big one at the bottom lies under the keyboard: P75
+// (12-03) tapped the big one, typed a key instead and published nothing. The
+// topmost one is never covered.
+const publishButton=nodes=>nodes.filter(n=>PUBLISH_BUTTON.test(label(n))&&clickable(n)&&rect(n)).sort((a,b)=>rect(a)[1]-rect(b)[1])[0]||null;
 const editorFields=nodes=>{const edits=nodes.filter(n=>/EditText$/.test(n.class||'')).sort((a,b)=>rect(a)[1]-rect(b)[1]);return {title:edits[0]||null,content:edits[1]||null};};
 const editorText=(node,hint)=>{const v=String(node?.text||'');return (Array.isArray(hint)?hint:[hint]).includes(v)?'':v;};
 const normalizeText=s=>String(s||'').replace(/\r/g,'').replace(/[ \t]+\n/g,'\n').trim();
@@ -710,7 +715,7 @@ class XhsSocial {
    await this.pause(600,1500);nodes=await this.ui();
    // Pick the exact topic suggestion when XHS offers it; otherwise a space
    // ends the tag as plain text.
-   const exact=nodes.filter(n=>label(n)===tag&&/TextView$/.test(n.class||'')).map(n=>enclosing(nodes,n)).filter(r=>r&&textsIn(nodes,rect(r)).some(t=>/浏览$/.test(label(t))));
+   const exact=nodes.filter(n=>label(n)===tag&&/TextView$/.test(n.class||'')).map(n=>enclosing(nodes,n)).filter(r=>r&&textsIn(nodes,rect(r)).some(t=>topicViews(label(t))!==null));
    if(exact.length)await this.tap(exact[0],600,1400);
    else{
     // A space only into the focused text field, never onto a focused button.
@@ -735,19 +740,30 @@ class XhsSocial {
   }
   await this.returnHome();
  }
+ // Is the note on our own 我 tab? null when that page could not be read.
+ async noteOnMe(title,nodes){
+  const me=nodes.find(n=>/^(?:我|Me)$/.test(n['content-desc']||'')&&clickable(n));
+  if(me)await this.tap(me,1200,2500);
+  const mine=await this.ui();
+  if(mine.some(n=>{const t=discoveryTitle(n);return label(n)!==t&&(t===title||(t.includes('…')&&title.startsWith(t.split('…')[0])&&t.split('…')[0].length>=4));}))return true;
+  return isProfile(mine)?false:null;
+ }
+ // What the screen showed, kept for the next diagnosis (P75 left none).
+ publishMiss(code,nodes){this.adb.logIncident?.({kind:'activity_ui_miss',code,labels:(nodes||[]).map(label).filter(Boolean).slice(0,30)});}
+ // After the one tap on 发笔记: 'published' (the note is on the 我 tab), 'editor'
+ // (the last look still showed the editor) or 'unknown'. Never taps again.
  async confirmPublished(title){
+  let nodes;
   for(let attempt=0;attempt<8;attempt++){
    await this.pause(2500,6000);
-   const nodes=await this.ui();this.actionRisk(nodes);
+   nodes=await this.ui();this.actionRisk(nodes);
    if(isEditor(nodes))continue;
-   if(!tabBar(nodes)){await this.back();continue;}
-   const me=nodes.find(n=>/^(?:我|Me)$/.test(n['content-desc']||'')&&clickable(n));
-   if(me)await this.tap(me,1200,2500);
-   const mine=await this.ui();
-   const card=mine.find(n=>{const t=discoveryTitle(n);return label(n)!==t&&(t===title||(t.includes('…')&&title.startsWith(t.split('…')[0])&&t.split('…')[0].length>=4));});
-   if(card)return true;
+   if(!tabBar(nodes)){this.publishMiss('PUBLISH_SCREEN_UNKNOWN',nodes);await this.back();continue;}
+   if(await this.noteOnMe(title,nodes))return 'published';
   }
-  return false;
+  const editor=isEditor(nodes);
+  this.publishMiss(editor?'PUBLISH_NOT_SENT':'PUBLISH_UNCONFIRMED',nodes);
+  return editor?'editor':'unknown';
  }
  async publish({title,content,tags=[],images,dry_run=false}){
   if(!this.textInput)fail('PHONE_TEXT_INPUT_UNSUPPORTED');
@@ -757,15 +773,27 @@ class XhsSocial {
   try{
    await this.pickImages(images.length);
    await this.pause(2000,6000);
-   const nodes=await this.fillEditor({title,content,tags});
-   const buttons=nodes.filter(n=>PUBLISH_BUTTON.test(label(n))&&clickable(n)).sort((a,b)=>area(rect(b))-area(rect(a)));
-   if(!buttons.length)fail('PUBLISH_CONTROL_UNAVAILABLE');
-   if(dry_run){this.trace.push('dry_run_ready');return {state:'ready'};}
+   await this.fillEditor({title,content,tags});
    await this.pause(2500,8000);
-   await this.tap(buttons[0],2000,4000);
+   // Read again right before the tap: when the keyboard closes, 存草稿 takes the
+   // place of the small 发笔记. A dry run goes exactly this far.
+   const nodes=await this.ui(),button=publishButton(nodes);
+   if(!isEditor(nodes)||!button)fail('PUBLISH_CONTROL_UNAVAILABLE');
+   if(editorText(editorFields(nodes).title,TITLE_HINTS)!==title)fail('PUBLISH_TITLE_MISMATCH');
+   if(dry_run){this.trace.push('dry_run_ready');return {state:'ready'};}
+   await this.tap(button,2000,4000);
    published=true;this.trace.push('publish_tap');
-   if(!await this.confirmPublished(title))fail('PUBLISH_UNCONFIRMED','item','the note may have been published; do not retry blindly');
-   return {state:'published'};
+   const seen=await this.confirmPublished(title);
+   if(seen==='published')return {state:'published'};
+   if(seen==='editor'){
+    // The editor never closed, so the tap did nothing. Leave it without saving
+    // (the next activity ran on top of P75's editor) and look at our own notes.
+    await this.discard();
+    const mine=await this.noteOnMe(title,await this.ui());
+    if(mine)return {state:'published'};
+    if(mine===false){published=false;fail('PUBLISH_NOT_SENT','item','the editor stayed open after the publish tap; nothing was published and the editor was closed');}
+   }
+   fail('PUBLISH_UNCONFIRMED','item','the note may have been published; do not retry blindly');
   }finally{
    if(!published){await this.discard().catch(()=>{});await this.removeImages(remote).catch(()=>{});}
   }
@@ -857,4 +885,4 @@ async function runPhoneActivity({store,gateway,deviceId,transportFactory,searchI
  }
 }
 module.exports={XhsSocial,runPhoneActivity,validate,normalize,ROUTES,OWNER,
- parsers:{textDiff,noteText,topicRows,topicViews,onProfile,profileName,userRows,profileControls,followState,noteCards,inboxThreads,chatMessages,inChat,sendButton,pickerTiles,editorFields,parseXhsTime,isProfile,isNote,isInbox,isChat,isEditor,isPicker,isHome}};
+ parsers:{textDiff,noteText,publishButton,topicRows,topicViews,onProfile,profileName,userRows,profileControls,followState,noteCards,inboxThreads,chatMessages,inChat,sendButton,pickerTiles,editorFields,parseXhsTime,isProfile,isNote,isInbox,isChat,isEditor,isPicker,isHome}};

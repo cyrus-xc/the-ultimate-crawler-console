@@ -394,6 +394,9 @@ function images(t,count=2){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'phone-social-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  return Array.from({length:count},(_,i)=>{const f=path.join(dir,`p${i}.jpg`);fs.writeFileSync(f,Buffer.alloc(2048,i));return f;});
 }
+// With the cursor in a field the keyboard is up: 发笔记 also shows small in the
+// title bar and the big one lies under the keyboard (real dump, both builds).
+const SMALL='[1131,179][1380,284]',BIG='[624,2809][1380,2959]';
 function editorScreen(f){
  const base=f.state.suggest?'editor_topic_suggest':'editor';
  return clone(load(base)).map(n=>{
@@ -403,11 +406,12 @@ function editorScreen(f){
   return {...n,focused,text:value||(field==='title'?'添加标题':'添加正文')};
  });
 }
-function publishWorld({published=true,order}={}){
+function publishWorld({published=true,order,stuck=false}={}){
  const touched=new Map();
  const phone=new FakePhone('home',{state:{title:'',content:''},screens:{home:'home_feed',sheet:'publish_sheet',album:'album',album_one:()=>{
    const nodes=clone(load('album'));nodes.push(node('1',[363,489,453,579],{selected:'true'}));return nodes;},
-  album_selected:'album_selected',edit:'image_edit',editor:editorScreen,confirm:'publish_exit_confirm',
+  album_selected:'album_selected',edit:'image_edit',editor:f=>{const nodes=editorScreen(f);
+   return f.focus&&!nodes.some(n=>n.bounds===SMALL)?[...nodes,{...nodes.find(n=>lbl(n)==='发笔记'),bounds:SMALL,center:[1255,231]}]:nodes;},confirm:'publish_exit_confirm',
   me:()=>published?[...clone(load('me')),node('',[18,1687,711,2933],{class:'android.widget.FrameLayout',clickable:'true','content-desc':'笔记,周末的甜品小记,来自小红薯6AFF255D,0赞，',text:''})]:clone(load('me'))},
  taps:[
   {from:'home',when:n=>n['content-desc']==='发布',to:'sheet'},
@@ -419,7 +423,8 @@ function publishWorld({published=true,order}={}){
   {from:'confirm',when:n=>lbl(n)==='退出',do:f=>{f.stack=[];f.current='home';}},
   {from:'edit',when:n=>lbl(n)==='下一步',to:'editor'},
   {from:'editor',when:n=>lbl(n)==='上海美食'||n.bounds==='[0,1228][1440,1364]',do:f=>{f.state.content+=' ';f.state.suggest=false;}},
-  {from:'editor',when:n=>lbl(n)==='发笔记',do:f=>{f.state.publishTaps=(f.state.publishTaps||0)+1;f.stack=[];f.current='home';}},
+  // Under the keyboard the tap types a key; the editor stays (P75, 12-03).
+  {from:'editor',when:n=>lbl(n)==='发笔记',do:(f,n)=>{f.state.publishTaps=(f.state.publishTaps||0)+1;if(stuck||f.focus&&n.bounds===BIG)return;f.stack=[];f.current='home';}},
   {from:'home',when:n=>n['content-desc']==='我',to:'me'},
  ]});
  phone.onPaste=text=>{
@@ -608,4 +613,23 @@ test('on MIUI (date_modified empty) the album order follows date_added: the firs
  const remote=await s.pushImages(files);
  assert.deepEqual(remote.map(f=>f.slice(-6)),['_1.jpg','_2.jpg','_3.jpg']);
  assert.ok(addedAt.get(remote[0])>addedAt.get(remote[1])&&addedAt.get(remote[1])>addedAt.get(remote[2]),'image 1 is the newest');
+});
+
+test('publish taps the 发笔记 above the keyboard, never the big one under it (P75, 12-03)',async t=>{
+ const phone=publishWorld();const tapped=[];
+ const {s}=social(phone);const tap=s.adb.tap.bind(s.adb);s.adb.tap=async n=>{if(lbl(n)==='发笔记')tapped.push(n.bounds);return tap(n);};
+ assert.deepEqual(await s.run('/publish',{...POST,images:images(t)}),{state:'published'});
+ assert.deepEqual(tapped,[SMALL]);
+});
+
+test('an editor that stays open after the tap is closed without saving: PUBLISH_NOT_SENT, photos removed, no second tap',async t=>{
+ const phone=publishWorld({published:false,stuck:true});const seen=[];
+ const {s}=social(phone);s.adb.logIncident=e=>seen.push(e);
+ await assert.rejects(s.run('/publish',{...POST,images:images(t)}),e=>e.code==='PUBLISH_NOT_SENT'&&e.scope==='item');
+ assert.equal(phone.state.publishTaps,1);
+ assert.equal(phone.log.filter(e=>e[0]==='rm').length,2,'photos removed');
+ assert.ok(['home','me'].includes(phone.current),'the editor is gone');
+ assert.ok(!phone.log.some(e=>e[0]==='tap'&&/存草稿/.test(e[2])));
+ const miss=seen.find(e=>e.code==='PUBLISH_NOT_SENT');
+ assert.ok(miss&&miss.labels.includes(POST.title),'the last screen is kept');
 });

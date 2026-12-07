@@ -45,6 +45,23 @@ def ms(dt):
 
 
 class ReconcileTest(unittest.TestCase):
+    def test_failed_post_frees_the_account_for_a_new_slot_only_once(self):
+        # P61 failed 12-02; the Redmi drafted nothing until 12-08.
+        with tempfile.TemporaryDirectory() as d:
+            s, clock = schedule_for(d)
+            slot = s.next_at(WEB)
+            s.mark_drafted(WEB, 'd1', 61)
+            clock.at = slot + timedelta(minutes=5)
+            failed = {'id': 61, 'device_id': WEB, 'state': 'failed', 'payload': {'draft_id': 'd1'}}
+            self.assertEqual(reconcile(s, [failed]), [(WEB, 'failed')])
+            self.assertGreater(s.next_at(WEB), clock.at)
+            self.assertIsNone(s.state[WEB]['drafted_id'])
+            self.assertEqual(reconcile(s, [failed]), [])
+            # The same draft proposed again under a new id: the old failure does not free it.
+            s.mark_drafted(WEB, 'd1', 111)
+            self.assertEqual(reconcile(s, [failed]), [])
+            self.assertEqual(s.state[WEB]['activity_id'], 111)
+
     def test_rejected_own_draft_redrafts_now_in_the_same_slot(self):
         with tempfile.TemporaryDirectory() as d:
             s, clock = schedule_for(d)
