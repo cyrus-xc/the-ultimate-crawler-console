@@ -182,6 +182,25 @@ test('disconnected old and anchor observations do not stop the forward profile w
  }
 });
 
+// Redmi 12-07 18:05-18:12: seven campaign walks read every post back to the date
+// in native_request.since, stopped, and said native_page_limit.
+test('a walk that ends at native_request.since says so, read by read or page by page',async t=>{
+ for(const manual of [false,true]){
+  const f=fixture(t,{...base,operation:'profile.posts',targets:[{user_id:id(2)}],params:{native_request:{kind:'profile',since:1700000000000}},limits:{max_pages:5},...(manual?{continuation:{mode:'manual'}}:{})});
+  const card=(n,time,top=false)=>({id:id(n),time,is_top:top,user:{userid:id(2)}});
+  // A pinned old post does not end the walk; the first unpinned one before the date does.
+  f.replies.splice(0,1,{response:{data:{userid:id(2)}}},{captured_at_ms:1000,operation:'user_posted',request:{query:[]},response:{data:{cursor:'c1',notes:[card(7,1500000000,true),card(1,1800000000),card(3,1600000000),card(4,1590000000)],has_more:true}}},
+   ...(manual?[7,1].map(n=>({response:{data:[{note_list:[{id:id(n),desc:'body',user:{userid:id(2)}}]}]}})):[]));
+  f.worker.dispatch();
+  if(manual)for(let n=0;n<150;n++){for(const d of f.store.request(f.request.id).decisions.filter(d=>d.action===null))f.store.decide(f.request.id,d.id,'continue');if(!f.worker.active.size)break;await new Promise(r=>setTimeout(r,5));}
+  await Promise.all(f.worker.active.values());const request=f.store.request(f.request.id),rows=f.store.results(request.id);
+  assert.equal(request.state,'succeeded');assert.equal(f.captures.filter(c=>c.operation==='user_posted').length,1,'no page beyond the date');
+  const page=rows.find(r=>r.payload.phase==='result'&&r.payload.data.raw.feeds?.length).payload;
+  assert.equal(page.data.stop_reason,'since_reached');assert.equal(page.data.end_observed,false);assert.equal(page.data.raw.feeds.length,4,'the whole page is kept');
+  assert.deepEqual(f.captures.filter(c=>c.operation==='image_detail').map(c=>c.values.note_id),manual?[id(7),id(1)]:[]);
+ }
+});
+
 const noProfileResponse=()=>Object.assign(Error('CAPTURE_TIMEOUT'),{code:'CAPTURE_TIMEOUT',diagnostics:{events:{cronet_observer_ready:1,observer_ready:1},observed_requests:[]}});
 test('silent warm profile header retries once only after UI confirms profile',async t=>{
  const f=fixture(t,{...base,operation:'profile.posts',targets:[{user_id:id(2)}],params:{max_items:1,native_request:{kind:'profile'}}});

@@ -317,7 +317,12 @@ class PhoneConsumer {
     // Replay packets remain evidence/candidates, but only the matched page
     // and its contiguous successors consume the forward collection budget.
     pages+=1+(result.related_pages||[]).length;noGrowth=newIds.length?0:noGrowth+1;
-    const beforeSince=params.published_after&&progressRecords.some(r=>r.noteCard?.interactInfo?.sticky===false&&epoch(r.noteCard.time)!==null&&epoch(r.noteCard.time)<Date.parse(params.published_after));
+    // Either way of giving the date ends the walk, and the page has to say so. A
+    // walk with native_request.since stopped there but reported native_page_limit:
+    // the Watch held all 7 creators the Redmi read on 12-07 18:05-18:12 for
+    // incomplete and re-read them at every run.
+    const since=params.published_after?Date.parse(params.published_after):epoch(params.native_request?.since);
+    const beforeSince=since&&progressRecords.some(r=>r.noteCard?.interactInfo?.sticky===false&&epoch(r.noteCard.time)!==null&&epoch(r.noteCard.time)<since);
     const anchorReached=operation==='profile.posts'&&progressRecords.some(r=>anchors.has(String(r.id)));
     if(!value.data.end_observed){
      if(anchorReached)value.data.stop_reason='anchor_reached';
@@ -335,7 +340,7 @@ class PhoneConsumer {
     if(operation==='profile.posts'&&claim.payload.continuation?.mode==='manual'){
      for(const id of ids){
       if(progressCards.has(id)&&anchors.has(id))break read;
-      const card=progressCards.get(id),since=params.published_after?Date.parse(params.published_after):epoch(params.native_request?.since);
+      const card=progressCards.get(id);
       if(since&&card?.interactInfo?.sticky===false&&epoch(card.time)!==null&&epoch(card.time)<since)break read;
       if(detailSeen.has(id)||skipDetails.has(id))continue;
       let detail;
