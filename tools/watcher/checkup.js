@@ -78,7 +78,7 @@ function gather(db,{now,from,units=null,food=[]}){
   // The phones have their own real-time alerts; the web accounts had none.
   if(d.kind==='web'&&(d.quarantined||d.health!=='ready')&&!(last?.at>now-HOUR))
    findings.push({key:'web:'+d.id,must:true,lasting:true,kind:'web_down',what:`the ${nameOf(d.id)} account is ${d.quarantined?'stopped':d.health} and has read nothing for over an hour`+(last?.code?` (last error ${last.code})`:'')});
-  if(d.health==='ready'&&!d.quarantined&&d.id!=='web:douyin:default'&&own.length&&!own.some(r=>r.at>now-DAY)&&rows.filter(r=>r.at>now-DAY).length>=20)
+  if(d.health==='ready'&&!d.quarantined&&d.kind!=='headless'&&d.id!=='web:douyin:default'&&own.length&&!own.some(r=>r.at>now-DAY)&&rows.filter(r=>r.at>now-DAY).length>=20)
    findings.push({key:'idle:'+d.id,kind:'no_reads',what:`${nameOf(d.id)} is ready but has read nothing for 24 hours while the others worked`,numbers:{reads_by_others_24h:rows.filter(r=>r.at>now-DAY).length}});
  }
  // Our own failures that keep coming back. A platform signal has its own alert.

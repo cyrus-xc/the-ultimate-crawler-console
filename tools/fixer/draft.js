@@ -9,8 +9,10 @@
 // Exam of 12-08 on past bugs, graded by tests the model never saw: 2 of 7
 // right, and 7 of 9 once it had to review its own change (REVIEW below). With
 // nothing but the production record of four real failures: 2 right drafts, one
-// wrong one that passed every check here, and one honest give_up. So a draft is
-// never applied unread.
+// wrong one that passed every check here, and one honest give_up. A fifth gave a
+// wrong draft until the review asked to hold the cause against every fact of the
+// record; then it gave up with the right reason. So a draft is never applied
+// unread.
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),{spawnSync}=require('node:child_process');
 const {GLOSSARY,PLATFORM_SIGNALS}=require('../watcher/facts');
 const {uiCode}=require('../../service/store');
@@ -32,10 +34,11 @@ Rules: never change or delete an existing test; no catch-all that hides the fail
 Call finish only when the tests you ran pass. You have ${TURNS} steps in all, and a review of your change comes after the first finish: aim to call it by step ${TURNS-LEFT[0]}.`;
 const HURRY=left=>`${left} steps are left. If the fix is made and its test passes, call finish now. If the cause is still not shown, call give_up and say what is missing. Open nothing new.`;
 const REVIEW=suite=>`Before this change is accepted, review it as a second engineer would. Check each point with the tools, do not answer from memory:
-1. Follow the failed operation from the recorded failure to its successful end with your change in place. After the check you fixed, which checks come next, and would each of them pass on the same screen or data? Fix every one that would not.
-2. The same wrong assumption elsewhere: grep for the other places that use the function, label, role or field you changed or worked around.
-3. Missing, empty or unreadable input: the code must then do nothing or fail clearly, never act as if all were well.
-4. The whole test suite: ${suite}
+1. The cause against the record. Go through every fact in it: how long the failed read took, the last inputs and their times, what the same operation did just before and after, how often it works. Each must follow from your cause (a limit of 40 s does not explain a failure after 31 s; a wrong button does not explain why the same step usually works). If one does not fit, or a slow page, an animation or a stalled connection explains the record as well, the cause is not shown: call give_up and say what would decide it.
+2. Follow the failed operation from the recorded failure to its successful end with your change in place. After the check you fixed, which checks come next, and would each of them pass on the same screen or data? Fix every one that would not.
+3. The same wrong assumption elsewhere: grep for the other places that use the function, label, role or field you changed or worked around.
+4. Missing, empty or unreadable input: the code must then do nothing or fail clearly, never act as if all were well.
+5. The whole test suite: ${suite}
 Change what is needed, run the tests, and call finish again.`;
 const S={type:'string'},I={type:'integer'};
 const tool=(name,description,properties,required)=>({type:'function',function:{name,description,parameters:{type:'object',properties,required}}});
