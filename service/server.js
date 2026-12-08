@@ -118,11 +118,11 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         const hasBody=Number(req.headers['content-length']||0)>0||!!req.headers['transfer-encoding'];
         const input=hasBody?await body(req):{};
         if(!input||typeof input!=='object'||Array.isArray(input))throw problem('INVALID_REQUEST',400);
-        const allowed=new Set(['platform','clear_faults','unquarantine','by','reason']);
+        const allowed=new Set(['platform','clear_faults','unquarantine','confirmed','by','reason']);
         if(Object.keys(input).some(k=>!allowed.has(k)))throw problem('INVALID_REQUEST',400);
         if(input.clear_faults!==undefined&&typeof input.clear_faults!=='boolean')throw problem('INVALID_REQUEST',400);
         if(input.unquarantine!==undefined&&typeof input.unquarantine!=='boolean')throw problem('INVALID_REQUEST',400);
-        const result=store.guardedRecover(id,{platform:input.platform??null,clearFaults:input.clear_faults??true,unquarantine:input.unquarantine??true,by:typeof input.by==='string'?input.by:'api',reason:typeof input.reason==='string'?input.reason:'manual_recover'});
+        const result=store.guardedRecover(id,{platform:input.platform??null,clearFaults:input.clear_faults??true,unquarantine:input.unquarantine??true,confirmed:input.confirmed===true,by:typeof input.by==='string'?input.by:'api',reason:typeof input.reason==='string'?input.reason:'manual_recover'});
         gateway?.recoveryFaults?.delete(id);
         return send(200,result);
       }

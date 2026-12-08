@@ -186,11 +186,20 @@ test('POST /v1/devices/:id/recover enforces lease guard, clears faults/quarantin
   assert.equal(store.devices()[0].quarantined, 1);
   assert.equal(store.devices()[0].faults.xiaohongshu, 'CRAWLER_VERIFICATION_REQUIRED');
 
+  // The platform's own signal is never cleared without a person (no confirmation, or a fake one)
+  for (const body of [{by: 'kol_sourcing', clear_faults: true}, {by: 'kol_sourcing', confirmed: 'yes'}]) {
+    const refused = await fetch(url + '/v1/devices/' + encodeURIComponent('web:xhs:default') + '/recover', {method: 'POST', headers, body: JSON.stringify(body)});
+    assert.equal(refused.status, 409);
+    assert.equal((await refused.json()).error.code, 'HUMAN_CONFIRMATION_REQUIRED');
+    assert.equal(store.devices()[0].quarantined, 1, 'nothing changed');
+    assert.equal(store.devices()[0].faults.xiaohongshu, 'CRAWLER_VERIFICATION_REQUIRED');
+  }
+
   // Recover via HTTP API
   const okRes = await fetch(url + '/v1/devices/' + encodeURIComponent('web:xhs:default') + '/recover', {
     method: 'POST',
     headers,
-    body: JSON.stringify({by: 'xhs-agent', reason: 'operator_verified_login'}),
+    body: JSON.stringify({by: 'xhs-agent', reason: 'operator_verified_login', confirmed: true}),
   });
   assert.equal(okRes.status, 200);
   const recovered = await okRes.json();
@@ -205,6 +214,13 @@ test('POST /v1/devices/:id/recover enforces lease guard, clears faults/quarantin
   assert.equal(evs[0].payload.by, 'xhs-agent');
   assert.equal(evs[0].payload.reason, 'operator_verified_login');
   assert.deepEqual(evs[0].payload.cleared_faults, ['xiaohongshu']);
+  assert.equal(evs[0].payload.confirmation, 'operator');
+
+  // Without such a signal an isolated device comes back as before, no confirmation needed
+  store.quarantine('web:xhs:default', 'MANUAL_TEST');
+  const plain = await fetch(url + '/v1/devices/' + encodeURIComponent('web:xhs:default') + '/recover', {method: 'POST', headers, body: JSON.stringify({by: 'workbench', clear_faults: true, unquarantine: true})});
+  assert.equal(plain.status, 200);
+  assert.equal(store.devices()[0].quarantined, 0);
   assert.ok(req.id);
 });
 

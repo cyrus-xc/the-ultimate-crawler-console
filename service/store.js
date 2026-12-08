@@ -683,7 +683,10 @@ class Store {
     }
     return {scope,now:this.now(),queue:{total_pending,total_running,by_state,by_platform,by_priority,units_by_priority},leases:{active:leases.length,items:leases},devices:deviceSummary};
   }
-  guardedRecover(id,{platform=null,clearFaults=true,unquarantine=true,by='operator',reason='manual_recover'}={}) {
+  // A fault is the platform's own signal (login, verification, restriction): only
+  // a person who looked clears one, as on the other two routes. Without a fault
+  // the device comes back as before.
+  guardedRecover(id,{platform=null,clearFaults=true,unquarantine=true,confirmed=false,by='operator',reason='manual_recover'}={}) {
     if(!identifier(id))throw problem('INVALID_DEVICE_ID',400);
     if(platform!==null&&!PLATFORMS.includes(platform))throw problem('INVALID_PLATFORM',400);
     return this.tx(()=>{
@@ -695,10 +698,11 @@ class Store {
       const prevFaults=parse(d.faults)||{},nextFaults={...prevFaults},cleared=[];
       if(platform){if(Object.hasOwn(nextFaults,platform)){cleared.push(platform);delete nextFaults[platform];}}
       else if(clearFaults){cleared.push(...Object.keys(nextFaults));for(const k of Object.keys(nextFaults))delete nextFaults[k];}
+      if(cleared.length&&confirmed!==true)throw problem('HUMAN_CONFIRMATION_REQUIRED',409);
       const nextQuarantined=unquarantine?0:d.quarantined;
       this.db.prepare("UPDATE devices SET health='ready',quarantined=?,faults=? WHERE id=?").run(nextQuarantined,canonical(nextFaults),id);
       this.event(null,'device.recovered',{device_id:id,platform,by:String(by||'operator').slice(0,80),reason:String(reason||'manual_recover').slice(0,120),
-        previous_health:d.health,previous_quarantined:!!d.quarantined,cleared_faults:cleared});
+        previous_health:d.health,previous_quarantined:!!d.quarantined,cleared_faults:cleared,...(cleared.length?{confirmation:'operator'}:{})});
       return {recovered:true,device:this.devices().find(x=>x.id===id)};
     });
   }
