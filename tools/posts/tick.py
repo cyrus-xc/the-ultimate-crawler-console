@@ -1,6 +1,7 @@
 """One scheduler pass (run hourly by deploy/systemd/crawler-posts-tick.timer).
 
-1. reconcile with the service: a done post redraws the next one 3-7 days later;
+1. reconcile with the service: a done post redraws the next one 3-7 days later,
+   and so does one that was sent but not seen afterwards (PUBLISH_UNCONFIRMED);
    a rejected or expired draft frees the account so this pass drafts a fresh one
    (same slot if it is still ahead, a new slot if it has passed); a failed post
    frees it the same way, for a new slot and a new draft, never the same text
@@ -22,6 +23,13 @@ CLOSED = ('rejected', 'expired')
 CANNOT_POST = ('ACTIVITY_DEVICE_REQUIRED', 'ACTIVITY_UNSUPPORTED')
 
 
+def maybe_posted(a):
+    """The publish button was tapped and only our look at the note failed: the note
+    may be up (P112, 12-08, was), so the days between posts count from it."""
+    r = a.get('result')
+    return a.get('state') == 'failed' and isinstance(r, dict) and r.get('code') == 'PUBLISH_UNCONFIRMED'
+
+
 def reconcile(schedule, activities):
     """Apply service-side outcomes to the schedule. Returns [(account, what)]."""
     changes = []
@@ -33,12 +41,12 @@ def reconcile(schedule, activities):
             continue
         acc, state = a['device_id'], a.get('state')
         s = schedule.state.get(acc, {})
-        if state == 'done' and a.get('done_at'):
+        if (state == 'done' or maybe_posted(a)) and a.get('done_at'):
             at = datetime.fromtimestamp(a['done_at'] / 1000, TZ)
             last = s.get('last_post_at')
             if not last or datetime.fromisoformat(last) < at:
                 schedule.record_post(acc, at)
-                changes.append((acc, 'posted'))
+                changes.append((acc, 'posted' if state == 'done' else 'maybe posted'))
         elif state in CLOSED:
             mine = s.get('drafted_id') and (a.get('payload') or {}).get('draft_id') == s.get('drafted_id')
             if mine or (s.get('activity_id') and s.get('activity_id') == a.get('id')):

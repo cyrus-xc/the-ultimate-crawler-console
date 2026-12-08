@@ -11,7 +11,11 @@ const SORT_LABELS={general:'综合',time_descending:'最新',popularity_descendi
 const label=n=>String(n?.text||n?.['content-desc']||'').trim();
 // Observed profile cards expose one clickable accessibility description, not
 // necessarily an independent title node. Parse its bounded native structure.
-function discoveryTitle(node){const value=label(node);const match=value.match(/^(?:视频|图文|笔记|图片),([\s\S]+),来自[\s\S]+,[\d.,万亿]+赞[，,]?$/);return match?match[1].trim():value;}
+// The English App (Redmi) writes "Note, <title>, from <author>, 0 likes", and
+// ", 0 views" after it on our own page: P112 (12-08) was up, read as missing.
+const CARD_ZH=/^(?:视频|图文|笔记|图片),([\s\S]+),来自[\s\S]+,[\d.,万亿]+赞[，,]?$/;
+const CARD_EN=/^(?:Video|Note|Image|Photo|Post), ([\s\S]+), from [\s\S]+, [\d.,kKmMbB万亿]+ likes?(?:, [\d.,kKmMbB万亿]+ views?)?[，,]?$/;
+function discoveryTitle(node){const value=label(node);const match=value.match(CARD_ZH)||value.match(CARD_EN);return match?match[1].trim():value;}
 const failed=code=>{throw new DevicePause(code,code);};
 function choose(nodes,predicate,code){const found=nodes.filter(predicate);if(found.length!==1)failed(code);return found[0];}
 function isProfileUi(nodes){

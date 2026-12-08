@@ -64,7 +64,7 @@ test('what must be told is told even when the model says no, and its end is told
  const f=setup(t,{units:()=>[{...GOOD[0],active:down?'failed':'active'}]});
  f.act({kind:'post',who:'a title',state:'failed',code:'PUBLISH_UNCONFIRMED'});
  await f.check();
- assert.equal(f.sent.length,1);assert.match(f.sent[0],/the crawler itself is not running/);assert.match(f.sent[0],/1 post\(s\) on OPPO failed with PUBLISH_UNCONFIRMED/);
+ assert.equal(f.sent.length,1);assert.match(f.sent[0],/the crawler itself is not running/);assert.match(f.sent[0],/a post on OPPO was sent, but the crawler could not see it afterwards: a title\. It may be online/);assert.ok(!/failed with PUBLISH/.test(f.sent[0]));
  f.later(3*HOUR);await f.check();assert.equal(f.sent.length,1,'told once while it lasts');
  down=false;f.later(3*HOUR);await f.check();
  assert.equal(f.sent.length,2);assert.match(f.sent[1],/Over: the crawler itself is not running/);

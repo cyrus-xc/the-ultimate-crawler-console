@@ -101,8 +101,10 @@ function gather(db,{now,from,units=null,food=[]}){
   if(seen.has(k))continue;seen.add(k);
   const like=acts.filter(b=>b.kind===a.kind&&b.device===a.device),group=a.kind==='post'?[a]:missed.filter(b=>b.kind===a.kind&&b.device===a.device&&b.code===a.code);
   const who=group.map(b=>b.who).filter(Boolean).slice(0,5).join(', ');
-  findings.push({key:'activity:'+k,ref:group.at(-1).id,kind:a.state==='expired'?'approved_but_not_sent':a.kind+'_failed',must:a.kind==='post',device:a.device,op:a.kind,code:a.code,count:like.filter(b=>b.code===a.code&&b.state===a.state).length,
-   what:a.state==='expired'?`${group.length} approved ${a.kind}(s) on ${nameOf(a.device)} were not sent in time and expired${who?': '+who:''}`:`${group.length} ${a.kind}(s) on ${nameOf(a.device)} failed with ${a.code}${who?': '+who:''}`,
+  // Sent, but not seen on our own page afterwards: it may be up, so "failed" would invite a second one.
+  const unseen=a.kind==='post'&&a.code==='PUBLISH_UNCONFIRMED';
+  findings.push({key:'activity:'+k,ref:group.at(-1).id,kind:a.state==='expired'?'approved_but_not_sent':unseen?'post_sent_but_not_seen':a.kind+'_failed',must:a.kind==='post',device:a.device,op:a.kind,code:a.code,count:like.filter(b=>b.code===a.code&&b.state===a.state).length,
+   what:unseen?`a post on ${nameOf(a.device)} was sent, but the crawler could not see it afterwards${who?': '+who:''}. It may be online: look at the account's own notes before anything is posted again`:a.state==='expired'?`${group.length} approved ${a.kind}(s) on ${nameOf(a.device)} were not sent in time and expired${who?': '+who:''}`:`${group.length} ${a.kind}(s) on ${nameOf(a.device)} failed with ${a.code}${who?': '+who:''}`,
    numbers:{same_result_30_days:like.filter(b=>b.code===a.code&&b.state===a.state).length,worked_30_days:like.filter(b=>b.state==='done').length}});
  }
  const waiting=db.prepare("SELECT count(*) n,min(queued_at) oldest FROM requests WHERE state IN ('queued','waiting_resources')").get();

@@ -86,6 +86,8 @@ const CLOSE_DESC=/^(?:关闭|closure)$/;
 const NEXT=/^(?:下一步|Next)$/;
 const nextWith=count=>new RegExp('^(?:下一步\\('+count+'\\)|Next \\('+count+'\\))$');
 const PUBLISH_BUTTON=/^(?:发笔记|Post notes)$/;
+// The App's own word after publishing from an account without a name (P112, 12-08).
+const POSTED=/^Posted\. /;
 const TITLE_HINTS=['添加标题','Add a title'],CONTENT_HINTS=['添加正文','Add text'];
 const isPublishSheet=nodes=>nodes.some(n=>ALBUM_ENTRY.test(label(n)));
 const isPicker=nodes=>nodes.some(n=>/^(?:草稿箱|Drafts)$/.test(label(n)))&&nodes.some(n=>PHOTOS_TAB.test(label(n)))&&nodes.some(n=>CLOSE_DESC.test(n['content-desc']||''));
@@ -750,17 +752,23 @@ class XhsSocial {
  }
  // What the screen showed, kept for the next diagnosis (P75 left none).
  publishMiss(code,nodes){this.adb.logIncident?.({kind:'activity_ui_miss',code,labels:(nodes||[]).map(label).filter(Boolean).slice(0,30)});}
- // After the one tap on 发笔记: 'published' (the note is on the 我 tab), 'editor'
- // (the last look still showed the editor) or 'unknown'. Never taps again.
+ // After the one tap on 发笔记: 'published' (the note is on the 我 tab, or the App
+ // said "Posted."), 'editor' (the last look still showed the editor) or
+ // 'unknown'. Never taps again.
  async confirmPublished(title){
-  let nodes;
+  let nodes,posted=false;
   for(let attempt=0;attempt<8;attempt++){
    await this.pause(2500,6000);
    nodes=await this.ui();this.actionRisk(nodes);
    if(isEditor(nodes))continue;
-   if(!tabBar(nodes)){this.publishMiss('PUBLISH_SCREEN_UNKNOWN',nodes);await this.back();continue;}
-   if(await this.noteOnMe(title,nodes))return 'published';
+   if(!tabBar(nodes)){
+    if(nodes.some(n=>POSTED.test(label(n)))){posted=true;this.trace.push('app_said_posted');}
+    else this.publishMiss('PUBLISH_SCREEN_UNKNOWN',nodes);
+    await this.back();continue;
+   }
+   if(await this.noteOnMe(title,nodes)||posted)return 'published';
   }
+  if(posted)return 'published';
   const editor=isEditor(nodes);
   this.publishMiss(editor?'PUBLISH_NOT_SENT':'PUBLISH_UNCONFIRMED',nodes);
   return editor?'editor':'unknown';

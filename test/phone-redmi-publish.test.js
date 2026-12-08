@@ -89,3 +89,42 @@ test('Redmi: while typing, the publish button is the one in the title bar',()=>{
  assert.equal(p.publishButton(load('topic_suggest')).bounds,'[797,127][1036,204]');
  assert.equal(p.publishButton(load('editor')).bounds,'[557,2112][1036,2222]','without the keyboard there is only the big one');
 });
+
+// P112 (12-08 22:04): the note went up, the App said "Posted. Complete your
+// profile.", and our own page showed it as the English card below. It was
+// recorded as PUBLISH_UNCONFIRMED. pub_me_posted.json is that page.
+const TITLE='老朋友的群，安静得像下班后的工位';
+const mePage=()=>JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures','xhs-phone-redmi','pub_me_posted.json'),'utf8'));
+function afterPublish({posted=true,listed=true}={}){
+ const at=(text,y)=>({text,'content-desc':'',class:'android.widget.TextView',clickable:'false',bounds:`[60,${y}][1020,${y+80}]`,center:[540,y+40],width:960,height:80});
+ const screens={posted:[posted?'Posted. Complete your profile.':'Something else','Add a name to get more views on your notes','0/24','Save'].map((x,i)=>at(x,400+i*120)),
+  home:load('home'),me:mePage().filter(n=>listed||!lbl(n).startsWith('Note, '))};
+ let on='posted';const taps=[],keys=[],misses=[];
+ const adb={serial:'7e9c701e',clipboardPort:38617,ui:async()=>screens[on],
+  tap:async n=>{taps.push(lbl(n));if(lbl(n)==='Me')on='me';},
+  shell:async(...a)=>{validateCommand(['shell',...a.map(String)],{clipboard_port:38617});if(a[0]==='input'&&a[1]==='keyevent'){keys.push(a[2]);if(on==='posted')on='home';}return '';},
+  command:async()=>'',wait:async()=>{},logIncident:e=>misses.push(e.code)};
+ return {s:new XhsSocial(adb,{random:()=>.3,sleep:async()=>{},now:()=>Date.now()}),taps,keys,misses};
+}
+test('Redmi: a published note is found on our own page by its English card (P112)',async()=>{
+ const f=afterPublish({posted:false});
+ assert.equal(await f.s.confirmPublished(TITLE),'published');
+ assert.deepEqual([f.taps,f.keys],[['Me'],['4']],'one look, one Back');
+ const other=afterPublish({posted:false});
+ assert.equal(await other.s.confirmPublished('另一篇笔记'),'unknown','another note on the page proves nothing');
+ const none=afterPublish({posted:false,listed:false});
+ assert.equal(await none.s.confirmPublished(TITLE),'unknown');
+});
+test('Redmi: "Posted. Complete your profile." is the App saying it is up (P112)',async()=>{
+ const f=afterPublish({listed:false});
+ assert.equal(await f.s.confirmPublished(TITLE),'published','even when our page does not list it yet');
+ assert.deepEqual([f.taps,f.keys,f.misses],[['Me'],['4'],[]],'nothing on that screen is tapped, and it is no unknown screen');
+});
+test('card titles: the English cards of the Redmi and the Chinese ones',()=>{
+ const {discoveryTitle}=require('../adapters/xhs-phone/navigation'),t=x=>discoveryTitle({'content-desc':x});
+ assert.equal(t('Note, 老朋友的群，安静得像下班后的工位, from 小红薯6AFF255D, 0 likes, 0 views'),TITLE);
+ assert.equal(t('Video, 茶饮圈卷到飞起 乐乐茶到底在干嘛？！, from 小鬼饿了, 612 likes'),'茶饮圈卷到飞起 乐乐茶到底在干嘛？！');
+ assert.equal(t('Note, A day, from dusk to dawn, from someone, 1 like, 1.2K views'),'A day, from dusk to dawn');
+ assert.equal(t('笔记,周末的甜品小记,来自小红薯6AFF255D,0赞，'),'周末的甜品小记');
+ assert.equal(t('Note, no author here'),'Note, no author here','anything else stays as it is');
+});

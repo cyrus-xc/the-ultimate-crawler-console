@@ -20,6 +20,9 @@ const KINDS=new Set(['follow','dm','post','topics']);
 const ALIAS={publish:'post'};
 // SQL: the activity is not a dry run.
 const REAL="coalesce(json_extract(payload,'$.dry_run'),0)=0";
+// The publish button was tapped and only our look at the note failed: it may be
+// up (P112, 12-08, was), so the next post waits its days as after any post.
+const MAYBE_POSTED="(kind='post' AND state='failed' AND json_extract(result,'$.code')='PUBLISH_UNCONFIRMED')";
 const clock=t=>{const [h,m]=String(t).split(':').map(Number);return (h*60+m)*MIN;};
 function loadPlan(file=path.join(__dirname,'..','config','activity.json')){try{return JSON.parse(fs.readFileSync(file,'utf8'));}catch{return {devices:{}};}}
 const accountFault=/LOGIN|VERIFICATION|ACCOUNT|RELOGIN|RESTRICTED/;
@@ -228,7 +231,7 @@ class WebActivity {
   this.store.db.prepare(`UPDATE activities SET state='approved',decided=?,decided_by='notice' WHERE kind='follow' AND state='proposed' AND auto_at<=?`).run(now,now);
   // A dry run (editor filled, nothing published) is not a post: it neither
   // counts nor spaces the real ones.
-  const done=(kind,since)=>this.store.db.prepare(`SELECT count(*) n,max(done_at) last,max(id) lastId FROM activities WHERE kind=? AND device_id=? AND state='done' AND done_at>=? AND ${REAL}`).get(kind,deviceId,since);
+  const done=(kind,since)=>this.store.db.prepare(`SELECT count(*) n,max(done_at) last,max(id) lastId FROM activities WHERE kind=? AND device_id=? AND (state='done' OR ${MAYBE_POSTED}) AND done_at>=? AND ${REAL}`).get(kind,deviceId,since);
   const first=(kind,extra='')=>!this.allows(deviceId,kind)?undefined:this.store.db.prepare(`SELECT id FROM activities WHERE kind=? AND device_id=? AND state='approved' ${extra} ORDER BY id LIMIT 1`).get(kind,deviceId);
   // A failed try spaces the next one too: never several tries back to back.
   const spaced=kind=>{const d=this.store.db.prepare(`SELECT max(done_at) last,max(id) lastId FROM activities WHERE kind=? AND device_id=? AND state IN ('done','failed') AND done_at>=? AND ${REAL}`).get(kind,deviceId,now-DAY);return !d.last||now-d.last>=this.gapAfter(d.lastId);};

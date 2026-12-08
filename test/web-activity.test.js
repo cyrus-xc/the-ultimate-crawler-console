@@ -216,6 +216,25 @@ test('a dry-run post reaches the phone as a dry run, goes without the days betwe
  assert.equal(activity.due(phone,now,{phone:true})?.activity?.id,Number(real));
 });
 
+// P112 (12-08) was up although our look at it failed; counted as no post, the next
+// one could have gone out the day after.
+test('a post that was sent but not seen afterwards spaces the next one like a post; one that never went out does not',t=>{
+ const now=Date.parse('2026-11-20T13:01:00Z'),DAY=24*HOUR,phone='android:fake',post=JSON.stringify({title:'t',content:'c',tags:[],images:['/tmp/x.jpg']});
+ const next=code=>{
+  const store=new Store(':memory:',{now:()=>now,leaseMs:30000});t.after(()=>store.close());
+  store.register({id:phone,kind:'android',serial:'fake',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
+  store.modes=new DeviceModes(store);
+  const pacer=new Pacer(store,loadProfile('human_v1'),{now:()=>now,random:()=>.5});
+  const activity=new WebActivity(store,new Map([[phone,{activity:async()=>({})}]]),{pacer,random:()=>.5,plan:{devices:{}},phoneActivity:true});
+  store.db.prepare("INSERT INTO activities(kind,device_id,payload,state,created,done_at,result) VALUES('post',?,?,'failed',?,?,?)").run(phone,post,now-2*DAY,now-2*DAY,JSON.stringify({code}));
+  const id=store.db.prepare("INSERT INTO activities(kind,device_id,payload,state,created) VALUES('post',?,?,'approved',?)").run(phone,post,now).lastInsertRowid;
+  const at=time=>activity.due(phone,time,{phone:true})?.activity?.id===Number(id);
+  return [at(now),at(now+6*DAY)];
+ };
+ assert.deepEqual(next('PUBLISH_UNCONFIRMED'),[false,true],'two days after it: not yet; eight days after it: yes');
+ assert.deepEqual(next('PUBLISH_NOT_SENT'),[true,true]);
+});
+
 test('a web post can rehearse; a session that does not answer "dry run, not published" fails it loudly',async t=>{
  let now=Date.parse('2026-11-20T13:01:00Z');
  const store=new Store(':memory:',{now:()=>now,leaseMs:30000});

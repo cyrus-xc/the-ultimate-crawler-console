@@ -62,6 +62,33 @@ class ReconcileTest(unittest.TestCase):
             self.assertEqual(reconcile(s, [failed]), [])
             self.assertEqual(s.state[WEB]['activity_id'], 111)
 
+    def test_a_post_sent_but_not_seen_counts_as_the_last_post(self):
+        # P112 was up (12-08 22:04) although our look at it failed.
+        with tempfile.TemporaryDirectory() as d:
+            s, clock = schedule_for(d)
+            slot = s.next_at(WEB)
+            s.mark_drafted(WEB, 'd1', 112)
+            clock.at = slot + timedelta(minutes=5)
+            a = {'id': 112, 'device_id': WEB, 'state': 'failed', 'done_at': ms(slot), 'payload': {'draft_id': 'd1'},
+                 'result': {'code': 'PUBLISH_UNCONFIRMED', 'detail': 'x'}}
+            self.assertEqual(reconcile(s, [a]), [(WEB, 'maybe posted')])
+            self.assertGreaterEqual((s.next_at(WEB).date() - slot.date()).days, 2)
+            self.assertIsNotNone(s.state[WEB]['last_post_at'])
+            self.assertIsNone(s.state[WEB]['drafted_id'])
+            self.assertEqual(reconcile(s, [a]), [])
+
+    def test_a_released_slot_moves_once_the_unseen_post_is_counted(self):
+        # The scheduler already freed P112 as a plain failure before it knew better.
+        with tempfile.TemporaryDirectory() as d:
+            s, clock = schedule_for(d)
+            slot = s.next_at(WEB)
+            clock.at = slot + timedelta(minutes=5)
+            s.release(WEB, reason='failed')
+            a = {'id': 112, 'device_id': WEB, 'state': 'failed', 'done_at': ms(slot), 'payload': {'draft_id': 'd1'},
+                 'result': {'code': 'PUBLISH_UNCONFIRMED'}}
+            self.assertEqual(reconcile(s, [a]), [(WEB, 'maybe posted')])
+            self.assertGreaterEqual((s.next_at(WEB).date() - slot.date()).days, 2)
+
     def test_rejected_own_draft_redrafts_now_in_the_same_slot(self):
         with tempfile.TemporaryDirectory() as d:
             s, clock = schedule_for(d)
