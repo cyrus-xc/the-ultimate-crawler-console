@@ -1,5 +1,5 @@
 [Unit]
-Description=Crawler watcher (code rules, local model for analysis only, whitelisted self-fix)
+Description=Crawler watcher (the local model decides phone recovery within code limits)
 After=ultimate-crawler.service
 
 [Service]

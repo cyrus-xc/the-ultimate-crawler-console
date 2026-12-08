@@ -156,9 +156,9 @@ test('keyword (item) failures do not count toward three in a row',async t=>{
 
 test('three failures in a row alert instead of fixing',async t=>{
  const f=setup(t);const {w,repairs,messages}=fixWatcher(f);
- for(let i=0;i<3;i++){f.store.db.prepare("UPDATE devices SET health='ready' WHERE id='android:p'").run();failPhone(f,'APP_NOT_READY');}
+ for(let i=0;i<3;i++){f.store.db.prepare("UPDATE devices SET health='ready' WHERE id='android:p'").run();failPhone(f,'PHONE_FIRST_PAGE_UNOBSERVED');}
  f.at(f.now()+10*60000);await w.cycle();
- assert.equal(repairs.length,0);assert.match(messages()[0],/FAILED_IN_ROW_3:APP_NOT_READY/);
+ assert.equal(repairs.length,0);assert.match(messages()[0],/FAILED_IN_ROW_3:PHONE_FIRST_PAGE_UNOBSERVED/);
 });
 
 test('a failed repair alerts, and fixes stop at three per phone per day',async t=>{
@@ -172,9 +172,84 @@ test('a failed repair alerts, and fixes stop at three per phone per day',async t
   failPhone(f2,'PHONE_PAGE_RESPONSE_UNOBSERVED');f2.at(f2.now()+10*60000);await w.cycle();
  }
  assert.equal(repairs.length,3);assert.match(messages().at(-1),/SELF_FIX_LIMIT:PHONE_PAGE_RESPONSE_UNOBSERVED/);
- // Readers see who acted: the code rule fixed it, and why it stopped.
- assert.equal(messages().filter(m=>m.includes('auto-fix (code rule: rest + reconnect, no AI)')).length,3);
+ // Readers see who decided (this model's reply is unusable), and why it stopped.
+ assert.equal(messages().filter(m=>m.includes('auto-fix by the fixed rule (the local model gave no usable answer)')).length,3);
  assert.ok(messages().at(-1).includes('used 3/3 times today'));
+});
+
+// ---- the local model runs the recovery (12-08) ----
+function operated(t,reply){
+ const f=setup(t,{reply}),modes=[],x=fixWatcher(f),inner=x.w.fetchImpl;
+ x.w.fetchImpl=async(url,options)=>{if(url.includes('/v1/devices/mode')){modes.push(JSON.parse(options.body));return {ok:true,json:async()=>({})};}return inner(url,options);};
+ x.w.guard=new (require('../tools/watcher/guard').Guard)(x.w);x.w.state.model={up:true,checked:f.now()+DAY_MS,served:'qwen3.8-flash-next'};
+ return {f,modes,...x,asked:()=>f.calls.filter(c=>c.url.includes('chat/completions')&&c.body.messages[0].content.startsWith('You operate the phones'))};
+}
+const DAY_MS=86400000;
+const lines=(f,name)=>{try{return fs.readFileSync(path.join(f.runtime,'watcher',name),'utf8').trim().split('\n').map(l=>JSON.parse(l));}catch{return [];}};
+
+test('the local model decides that a stopped phone returns, and Feishu names it',async t=>{
+ const {f,w,repairs,messages,modes,asked}=operated(t,'{"action":"reconnect","why":"First stop today, so a one-off.","code_change":"Invented after one failure."}');
+ failPhone(f,'APP_MAIN_PROCESS_MISMATCH');
+ await w.alerts(f.now());assert.equal(asked().length,0,'the 2-5 minute rest comes first');
+ f.at(f.now()+5*60000);await w.alerts(f.now());
+ assert.equal(asked().length,1);assert.equal(repairs.length,1);assert.deepEqual(modes,[]);
+ const facts=JSON.parse(asked()[0].body.messages[1].content);
+ assert.equal(facts.failure,'APP_MAIN_PROCESS_MISMATCH');assert.equal(facts.app_ended_today,1);assert.equal(facts.previous_stop,null);assert.equal(facts.returns_limit,3);
+ const m=messages().at(-1);assert.match(m,/auto-fix by Qwen 3\.8: .* -> back to work \(1\/3 today\)\nWhy: First stop today/);
+ assert.ok(!m.includes('Invented'),'no code request after a first failure');assert.deepEqual(lines(f,'code-requests.jsonl'),[]);
+ assert.equal(lines(f,'operator.jsonl')[0].decision.action,'reconnect');
+});
+
+test('the local model can rest a phone that stopped again: off first, then returned, and the old mode comes back',async t=>{
+ const {f,w,repairs,messages,modes}=operated(t,'{"action":"rest","why":"Stopped again after 0 good reads.","code_change":null}');
+ failPhone(f,'OBSERVER_DETACHED');f.at(f.now()+5*60000);await w.alerts(f.now());
+ assert.equal(modes.length,1);assert.equal(modes[0].mode,'off');assert.ok(modes[0].hours>=.5&&modes[0].hours<=1);
+ assert.equal(repairs.length,1);assert.match(messages().at(-1),/rests \d\d min, then back to work/);
+ const pause=w.guard.state.pauses['android:p'];assert.equal(pause.before.mode,'mixed');assert.deepEqual(pause.codes,['OPERATOR_REST']);
+ f.at(pause.until+1000);await w.guard.resume(f.now());assert.equal(w.guard.state.pauses['android:p'],undefined);
+});
+
+test('an answer outside the allowed actions changes nothing but the old rule: the phone returns',async t=>{
+ const {f,w,repairs,messages,modes}=operated(t,'{"action":"raise_daily_cap","why":"more reads"}');
+ failPhone(f,'OBSERVER_DETACHED');f.at(f.now()+5*60000);await w.alerts(f.now());
+ assert.equal(repairs.length,1);assert.deepEqual(modes,[]);assert.match(messages().at(-1),/by the fixed rule/);
+ assert.equal(lines(f,'operator.jsonl')[0].by,'rule');
+});
+
+test('a failure that keeps coming back becomes one code request a week',async t=>{
+ const {f,w,messages}=operated(t,'{"action":"reconnect","why":"It came back.","code_change":"The search step does not find the filter reset."}');
+ for(let i=0;i<4;i++){
+  f.store.submit(input({idempotency_key:'cr'+i+key,targets:[{post_id:'cr'+i}]}));f.store.finish(f.store.claim(),'succeeded');
+  failPhone(f,'PHONE_PAGE_RESPONSE_UNOBSERVED');f.at(f.now()+5*60000);await w.alerts(f.now());f.at(f.now()+9*3600000);
+ }
+ const asked=lines(f,'code-requests.jsonl');assert.equal(asked.length,1);assert.equal(asked[0].times,3);assert.equal(asked[0].op,'post.detail');
+ assert.equal(messages().filter(m=>m.includes('Our code to look at')).length,1);
+});
+
+test('a platform signal never reaches the operator',async t=>{
+ const {f,w,repairs,asked}=operated(t,'{"action":"reconnect","why":"go on"}');
+ failPhone(f,'VERIFICATION_REQUIRED');f.at(f.now()+10*60000);await w.alerts(f.now());
+ assert.equal(asked().length,0);assert.equal(repairs.length,0);
+});
+
+test('an alert for a person carries the local model\'s reading of our own failure, once',async t=>{
+ const {f,w,repairs,messages,asked}=operated(t,'{"action":"person","why":"3 stops in a row with no good read.","code_change":null}');
+ for(let i=0;i<3;i++){f.store.db.prepare("UPDATE devices SET health='ready' WHERE id='android:p'").run();failPhone(f,'PHONE_FIRST_PAGE_UNOBSERVED');}
+ f.at(f.now()+10*60000);await w.alerts(f.now());await w.alerts(f.now());
+ assert.equal(repairs.length,0);assert.equal(asked().length,1);assert.equal(messages().length,1);
+ assert.match(messages()[0],/person needed.*FAILED_IN_ROW_3.*\nQwen 3\.8: 3 stops in a row/s);
+});
+
+test('an App that ended three times in a day rests the phone until 05:00: no return, no model, one message',async t=>{
+ const {f,w,repairs,messages,asked}=operated(t,'{"action":"reconnect","why":"go on"}');
+ for(let i=0;i<3;i++){
+  f.store.submit(input({idempotency_key:'ae'+i+key,targets:[{post_id:'ae'+i}]}));f.store.finish(f.store.claim(),'succeeded');
+  failPhone(f,i%2?'OBSERVER_DETACHED':'APP_MAIN_PROCESS_MISMATCH');f.at(f.now()+10*60000);await w.alerts(f.now());await w.alerts(f.now());
+ }
+ assert.equal(repairs.length,2,'the third end is not repaired');assert.equal(asked().length,2);
+ assert.equal(messages().filter(m=>m.includes('rests until 05:00')).length,1);
+ assert.ok(!messages().some(m=>m.includes('person needed')));
+ f.at(f.now()+DAY_MS);await w.alerts(f.now());assert.equal(repairs.length,3,'the next day it returns');
 });
 
 test('the shared local model is asked at most six times an hour',async t=>{

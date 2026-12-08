@@ -144,11 +144,18 @@ class Guard {
    'VERDICT: ok or pause\nWHY: one sentence on the pattern\nSUGGEST: one concrete change to how the phone is used (for example longer dwell on each profile, or a search instead of a deep link)',
    JSON.stringify({rule_hits:hits,last_hour:summary,human_baseline:this.rules}),{maxTokens:300});
  }
+ // Off for some minutes, then resume() puts the previous mode back. Also the
+ // operator's "rest" for a phone that stopped again soon after its return.
+ async rest(id,minutes,codes,now,mode=this.mode(id,now)){
+  if(mode.mode==='off'||this.state.pauses[id])return {ok:false,code:'ALREADY_OFF'};
+  const result=await this.setMode({device_id:id,mode:'off',hours:minutes/60});
+  if(result.ok)this.state.pauses[id]={from:now,until:now+minutes*MIN,minutes,codes,before:{mode:mode.mode,projects:mode.projects,topics:mode.topics,until:mode.until}};
+  this.w.save();
+  return {...result,minutes};
+ }
  async pauseFor(id,summary,hits,mode,now){
   const [lo,hi]=this.rules.pause_min,minutes=Math.round(lo+unit(id+':'+Math.floor(now/HOUR))*(hi-lo)),until=now+minutes*MIN;
-  const result=await this.setMode({device_id:id,mode:'off',hours:minutes/60});
-  if(result.ok)this.state.pauses[id]={from:now,until,minutes,codes:hits.map(h=>h.code),before:{mode:mode.mode,projects:mode.projects,topics:mode.topics,until:mode.until}};
-  this.w.save();
+  const result=await this.rest(id,minutes,hits.map(h=>h.code),now,mode);
   const advice=parseAdvice(await this.ask(summary,hits));
   this.record({device:id,hits,summary,paused:result.ok?minutes:0,pause_error:result.ok?null:result.code,advice});
   const head=result.ok?`Crawler guard paused ${id} for ${minutes} min (until ${stamp(until)}).`

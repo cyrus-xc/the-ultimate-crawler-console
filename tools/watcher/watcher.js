@@ -1,11 +1,14 @@
 'use strict';
 // Crawler watcher: one of the agent-work watchers that share the local model
-// (whatever hpc serves, through the proxy). Code rules run every cycle; the model is asked only to explain a
-// detection and to write summaries (never a paid API, at most LLM_PER_HOUR).
-// It never changes settings, pacing or requests. Its one write is a whitelisted
-// self-fix: after a transient phone failure (UI observation miss, App crash,
-// observer detach) and a 2-5 minute rest it asks the service's own guarded
-// connection repair to return the phone, at most FIX_PER_DAY per phone. Every
+// (whatever hpc serves, through the proxy; never a paid API, at most LLM_PER_HOUR).
+// The model runs the phones' recovery (operator.js): after a transient phone
+// failure (UI observation miss, App crash, observer detach) and a 2-5 minute
+// rest it decides whether the phone returns now or rests longer, and names the
+// step of our code that keeps failing. Code computes the facts, sets the limits
+// (FIX_PER_DAY per phone, the day's rest after three App ends), carries the
+// decision out through the service's own guarded routes, and follows the fixed
+// rule (return it) while the model is down. The model also explains detections
+// and writes summaries. Pacing, caps and requests are never changed here. Every
 // other condition (login/verification, disconnection, version mismatch, three
 // failures in a row, a failed or exhausted fix) is a Feishu alert with @All.
 // The guard (guard.js) may also pause a phone when a fixed input-pattern rule
@@ -16,13 +19,16 @@ const fs=require('node:fs'),path=require('node:path');
 const Database=require('better-sqlite3');
 const {incidentFacts,prompt:factPrompt,parseAnswer,fallback,factLine,codeScreen,REVIEW,GLOSSARY}=require('./facts');
 const {loadProfile}=require('../../service/pacer');
+const {appEnds,uiCode,APP_ENDED_CODES}=require('../../service/store');
+const {APP_ENDS_PER_DAY,phoneDay}=require('../../service/connection_recovery');
+const operator=require('./operator');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const localDay=ms=>Math.floor((ms+OFFSET)/DAY)*DAY-OFFSET;
 const stamp=ms=>new Date(ms+OFFSET).toISOString().slice(0,16).replace('T',' ');
 const AGENT='crawler',FIX_PER_DAY=3,LLM_PER_HOUR=6;
-// Feishu readers know the phones by name, and must see who acted: a code
-// rule (rest + reconnect) fixes; the local model only explains.
+// Feishu readers know the phones by name, and must see who decided: the local
+// model, or the fixed rule while it gives no usable answer.
 const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web'};
 const nameOf=id=>NAMES[id]?`${NAMES[id]} (${id})`:id;
 // Why a post still has no cover, in words a partner can act on.
@@ -37,8 +43,8 @@ const HELD_REASONS={REGISTRATION_PENDING:'accepted, but not written to ROCK-HOUS
  RELEVANCE_REVIEW_REQUIRED:'it names the venue but its content does not fit; a person must check it in the Watch review'};
 function explainAlert(code){
  const [kind,detail='']=code.split(':');
- return ({SELF_FIX_LIMIT:`stopped: the automatic fix (code rule: rest + reconnect) was already used ${FIX_PER_DAY}/${FIX_PER_DAY} times today; last error ${detail}. It stays stopped until a person looks or tomorrow.`,
-  SELF_FIX_FAILED:`stopped: the automatic fix (rest + reconnect) did not bring it back (${detail}).`,
+ return ({SELF_FIX_LIMIT:`stopped: the automatic fix was already used ${FIX_PER_DAY}/${FIX_PER_DAY} times today; last error ${detail}. It stays stopped until a person looks or tomorrow.`,
+  SELF_FIX_FAILED:`stopped: the automatic fix did not bring it back (${detail}).`,
   FAILED_IN_ROW_3:`stopped: 3 failures in a row (${detail}); not fixed automatically.`,
   PHONE_NEEDS_REPAIR:`stopped (${detail||'unknown'}); this error is not on the automatic-fix list.`,
   PACING_STOPPED:`resting for the rest of the day after a platform signal (${detail}).`,
@@ -130,7 +136,7 @@ class Watcher {
    return source?.provider==='local'?source:null;   // never a metered source
   }catch{return null;}
  }
- async ask(system,user,{maxTokens=600}={}){
+ async ask(system,user,{maxTokens=600,timeoutMs=300000}={}){
   const source=this.llmSource();if(!source)return null;
   // The model is shared with other agent work; keep this watcher's share small.
   const now=this.now();this.state.llm=this.state.llm.filter(t=>t>now-HOUR);
@@ -141,7 +147,7 @@ class Watcher {
     // Reasoning per sources.json ('none' by default): the qwen3.8 served on 12-04
     // spent 400+ tokens thinking even at 'low', leaving these short budgets empty.
     body:JSON.stringify({model:source.model,temperature:0.2,max_tokens:maxTokens,reasoning_effort:source.reasoning_effort||'none',messages:[{role:'system',content:system},{role:'user',content:user}]}),
-    signal:AbortSignal.timeout(300000)});
+    signal:AbortSignal.timeout(timeoutMs)});
    if(!res.ok)return null;const body=await res.json();
    return String(body.choices?.[0]?.message?.content||'').trim()||null;
   }catch{return null;}
@@ -191,37 +197,75 @@ class Watcher {
   // phone, so it neither counts toward three in a row nor hides a phone fault.
   const rows=this.db.prepare("SELECT rowid seq,state,error,finished FROM attempts WHERE device_id=? AND finished IS NOT NULL AND NOT (state='failed' AND coalesce(json_extract(error,'$.scope'),'')='item') ORDER BY rowid DESC LIMIT 3").all(d.id);
   const last=rows[0];if(!last||last.state!=='failed')return {alert:'PHONE_NEEDS_REPAIR'};
-  let code=null;try{code=JSON.parse(last.error).code;}catch{}
-  if(!SELF_FIX.has(code))return {alert:'PHONE_NEEDS_REPAIR:'+(code||'UNKNOWN')};
-  if(rows.length===3&&rows.every(r=>r.state==='failed'))return {alert:'FAILED_IN_ROW_3:'+code};
+  let code=null,ended=false;try{const e=JSON.parse(last.error);code=e.code;ended=APP_ENDED_CODES.has(uiCode(e));}catch{}
+  // User's rule, 12-07: an App that ended three times rests the phone until
+  // 05:00. The service kept it, but this faster path returned the phone anyway.
+  if(ended&&appEnds(this.db,d.id,phoneDay(now))>=APP_ENDS_PER_DAY)return {dayRest:code};
+  const ask=code&&!DETECTION.has(code)?last.seq:null;   // the model explains our own failures, never a platform signal
+  if(!SELF_FIX.has(code))return {alert:'PHONE_NEEDS_REPAIR:'+(code||'UNKNOWN'),ask};
+  if(rows.length===3&&rows.every(r=>r.state==='failed'))return {alert:'FAILED_IN_ROW_3:'+code,ask};
   const day=localDay(now),fixes=this.state.fixes[d.id]?.day===day?this.state.fixes[d.id]:{day,n:0};
-  if(fixes.lastSeq===last.seq)return {alert:'SELF_FIX_FAILED:'+(fixes.lastResult||code)};
-  if(fixes.n>=FIX_PER_DAY)return {alert:'SELF_FIX_LIMIT:'+code};
+  if(fixes.lastSeq===last.seq)return {alert:'SELF_FIX_FAILED:'+(fixes.lastResult||code),ask};
+  if(fixes.n>=FIX_PER_DAY)return {alert:'SELF_FIX_LIMIT:'+code,ask};
   const rest=2*MIN+(last.seq%181)*1000;   // a 2-5 minute rest, stable per incident
   if(now-last.finished<rest)return {wait:true};
   return {fix:{seq:last.seq,code,fixes}};
  }
- async selfFix(d,plan){
-  const result=await this.repair(d.id),{seq,code,fixes}=plan;
+ // The model's decision for one stopped phone, or null when it gives none.
+ async decide(d,seq,now,options,reconnectsToday=0){
+  const facts=operator.caseFacts(this.db,{device:d.id,seq,now,reconnectsToday,reconnectLimit:FIX_PER_DAY});
+  const {system,user}=operator.prompt(facts,options);
+  const decision=operator.parseDecision(await this.ask(system,user,{maxTokens:400,timeoutMs:60000}),options,facts);
+  this.append('operator.jsonl',JSON.stringify({agent:AGENT,at:now,device:d.id,seq,options,facts,decision,by:decision?this.state.model?.served||'local':'rule'})+'\n');
+  // A failure that keeps coming back needs our code changed, not another
+  // return: the request is kept once a week per failure and operation.
+  if(decision?.code_change){
+   const asked=(this.state.codeRequests??={}),key=facts.failure+':'+facts.during;
+   if(now-(asked[key]??-Infinity)<7*DAY)decision.code_change=null;
+   else{asked[key]=now;this.append('code-requests.jsonl',JSON.stringify({agent:AGENT,at:now,device:d.id,seq,failure:facts.failure,op:facts.during,request:decision.code_change,times:facts.same_failure_before_14_days.times+1})+'\n');}
+  }
+  return decision;
+ }
+ get modelName(){return operator.modelName(this.state.model?.served);}
+ async selfFix(d,plan,now){
+  const {seq,code,fixes}=plan,decision=await this.decide(d,seq,now,this.guard?['reconnect','rest']:['reconnect'],fixes.n);
+  let minutes=0,restError=null;
+  if(decision?.action==='rest'){
+   const [lo,hi]=operator.REST_MIN,r=await this.guard.rest(d.id,lo+seq%(hi-lo+1),['OPERATOR_REST'],now);
+   if(r.ok)minutes=r.minutes;else restError=r.code;
+  }
+  const result=await this.repair(d.id);
   this.state.fixes[d.id]={day:fixes.day,n:fixes.n+1,lastSeq:seq,lastResult:result.ok?'repaired':result.code};
   this.save();
-  const record={agent:AGENT,at:this.now(),device:d.id,self_fix:code,ok:result.ok,result:result.code||'ready',fixes_today:fixes.n+1};
+  const record={agent:AGENT,at:this.now(),device:d.id,self_fix:code,ok:result.ok,result:result.code||'ready',fixes_today:fixes.n+1,
+   decided_by:decision?'model':'rule',action:decision?.action||'reconnect',rest_min:minutes,...(restError?{rest_error:restError}:{})};
   this.append('digests.jsonl',JSON.stringify(record)+'\n');
-  this.journal(`자가 수정 ${result.ok?'성공':'실패'} · ${d.id}`,`- 원인 ${code}, 휴식 후 connection repair 호출\n- 결과 ${record.result}, 오늘 ${record.fixes_today}/${FIX_PER_DAY}회`);
-  await this.feishu(`Crawler auto-fix (code rule: rest + reconnect, no AI): ${nameOf(d.id)} after ${code} -> ${result.ok?'back to work':'still down: '+record.result} (${record.fixes_today}/${FIX_PER_DAY} today)`);
+  this.journal(`자가 수정 ${result.ok?'성공':'실패'} · ${d.id}`,`- 원인 ${code}\n- 판단(${decision?this.modelName:'고정 규칙, 모델 답 없음'}): ${decision?`${decision.action}. ${decision.why}`:'reconnect'}${minutes?` (${minutes}분 휴식)`:''}\n${decision?.code_change?`- 코드 수정 요청: ${decision.code_change}\n`:''}- 결과 ${record.result}, 오늘 ${record.fixes_today}/${FIX_PER_DAY}회`);
+  await this.feishu(`Crawler auto-fix by ${decision?this.modelName:'the fixed rule (the local model gave no usable answer)'}: ${nameOf(d.id)} after ${code} -> `+
+   `${!result.ok?'still down: '+record.result:minutes?`rests ${minutes} min, then back to work`:'back to work'} (${record.fixes_today}/${FIX_PER_DAY} today)`+
+   (decision?`\nWhy: ${decision.why}`:'')+(decision?.code_change?`\nOur code to look at: ${decision.code_change}`:''));
   return result.ok;
+ }
+
+ // Told once a day; the service returns the phone after 05:00.
+ async dayRest(d,code,now){
+  const told=(this.state.dayRest??={}),day=phoneDay(now);
+  if(told[d.id]===day)return;
+  this.journal(`하루 쉼 · ${d.id}`,`- 앱이 오늘 ${APP_ENDS_PER_DAY}번 꺼짐 (마지막 ${code}), 05:00까지 쉼`);
+  if(await this.feishu(`Crawler: ${nameOf(d.id)} rests until 05:00. The XHS App ended ${APP_ENDS_PER_DAY} times under it today (last ${code}), and the rule is to leave the phone alone for the day.`))told[d.id]=day;
  }
 
  // ---- cycle ----
  async alerts(now){
-  const day=localDay(now),wanted={};
+  const day=localDay(now),wanted={},explain={};
   for(const d of this.db.prepare("SELECT id,health,quarantined,faults FROM devices WHERE kind='android'").all()){
    const codes=[];
    if(d.health==='unavailable'&&!d.quarantined){
     let faults={};try{faults=JSON.parse(d.faults||'{}');}catch{}
     const plan=Object.keys(faults).length?{alert:'PHONE_NEEDS_REPAIR:'+Object.values(faults)[0]}:this.fixPlan(d,now);
-    if(plan.alert)codes.push(plan.alert);
-    else if(plan.fix&&!await this.selfFix(d,plan.fix))codes.push('SELF_FIX_FAILED:'+plan.fix.code);
+    if(plan.alert){codes.push(plan.alert);if(plan.ask)explain[d.id]={d,seq:plan.ask};}
+    else if(plan.dayRest)await this.dayRest(d,plan.dayRest,now);
+    else if(plan.fix&&!await this.selfFix(d,plan.fix,now))codes.push('SELF_FIX_FAILED:'+plan.fix.code);
    }
    // Not seen by adb at all (unplugged, off, or USB switched away from file
    // transfer: the OPPO came back as a MIDI device 12-02 23:28 and sat silent
@@ -238,7 +282,9 @@ class Watcher {
   for(const [id,value] of Object.entries(wanted)){
    if(this.state.alerts[id]===value)continue;
    const lines=value.split(',').map(c=>`- ${explainAlert(c)} [${c}]`).join('\n');
-   if(await this.feishu(`Crawler watcher alert (person needed): ${nameOf(id)}\n${lines}`,{all:true}))this.state.alerts[id]=value;
+   const x=explain[id],decision=x?await this.decide(x.d,x.seq,now,['person'],this.state.fixes[id]?.day===day?this.state.fixes[id].n:0):null;
+   const reading=decision?`\n${this.modelName}: ${decision.why}`+(decision.code_change?`\nOur code to look at: ${decision.code_change}`:''):'';
+   if(await this.feishu(`Crawler watcher alert (person needed): ${nameOf(id)}\n${lines}${reading}`,{all:true}))this.state.alerts[id]=value;
   }
   for(const id of Object.keys(this.state.alerts))if(!wanted[id])delete this.state.alerts[id];
  }

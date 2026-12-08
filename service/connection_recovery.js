@@ -191,4 +191,4 @@ class ConnectionRecovery {
   await Promise.allSettled(this.pending.values());
  }
 }
-module.exports={ConnectionRecovery};
+module.exports={ConnectionRecovery,APP_ENDS_PER_DAY,phoneDay};

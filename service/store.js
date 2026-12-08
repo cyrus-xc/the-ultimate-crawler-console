@@ -514,10 +514,7 @@ class Store {
     return {seq:row.seq,unit_id:row.unit_id,code:row.code,ended:APP_ENDED_CODES.has(uiCode(error))};
   }
   // How often the App ended under this phone's work since `since`.
-  appEnds(id,since){
-    return this.db.prepare("SELECT error FROM attempts WHERE device_id=? AND state='failed' AND finished>=?").all(id,since)
-      .filter(a=>APP_ENDED_CODES.has(uiCode(parse(a.error)))).length;
-  }
+  appEnds(id,since){return appEnds(this.db,id,since);}
   restoreProfileFailure(lease,seq){
     return this.tx(()=>{
       this.assertLease(lease,{owner:'local:connection-repair',externalOnly:true});
@@ -553,4 +550,10 @@ class Store {
   results(id,after=0,limit=100){this.request(id);return this.db.prepare('SELECT seq,item_key,payload,attempt_id,unit_id FROM results WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit).map(r=>({...r,payload:parse(r.payload)}));}
   events(id,after=0,limit=100){return this.db.prepare('SELECT seq,type,payload,created FROM events WHERE request_id IS ? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit).map(e=>({...e,payload:parse(e.payload)}));}
 }
-module.exports={Store,TERMINAL,REPAIRABLE_UI_CODES};
+// Also asked by the watcher, over its own read-only connection.
+function appEnds(db,id,since){
+  return db.prepare("SELECT error FROM attempts WHERE device_id=? AND state='failed' AND finished>=?").all(id,since)
+    .filter(a=>APP_ENDED_CODES.has(uiCode(parse(a.error)))).length;
+}
+
+module.exports={Store,TERMINAL,REPAIRABLE_UI_CODES,APP_ENDED_CODES,uiCode,appEnds};
