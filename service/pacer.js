@@ -22,6 +22,7 @@ function loadProfile(name,file=path.join(__dirname,'..','config','pacing.json'))
  return all[name];
 }
 
+const HEADLESS_DEFAULT={gap_s:{median:1,sigma:0.3,min:0.5,max:3},burst:[50,100],break_s:[5,15],daily_cap:5000,start_stagger_s:[0,1]};
 class Pacer {
  constructor(store,profile,{random=Math.random,now=()=>store.now()}={}){
   Object.assign(this,{store,profile,random,now});
@@ -67,7 +68,7 @@ class Pacer {
  }
  settings(id){
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
-  const profile=kind==='android'?this.profile.android:this.profile.web;
+  const profile=kind==='android'?this.profile.android:kind==='headless'?(this.profile.headless||HEADLESS_DEFAULT):this.profile.web;
   // Each account's own day/hour caps (devices), then probation after a
   // platform signal (e.g. OPPO's verification on 12-01): lower caps until a
   // set time, then the device's own settings again.

@@ -5,7 +5,7 @@ const path = require('node:path');
 const {execFileSync} = require('node:child_process');
 const {timingSafeEqual} = require('node:crypto');
 const {Store} = require('./store');
-const {problem,VERSION,OPERATIONS} = require('./contract');
+const {problem,VERSION,OPERATIONS,PLATFORMS} = require('./contract');
 function readBuildInfo(repoRoot=path.resolve(__dirname,'..'),env=process.env){
   const git=args=>{try{return execFileSync('git',args,{cwd:repoRoot,encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:2000}).trim()||null;}catch{return null;}};
   const git_commit=(env.CRAWLER_GIT_COMMIT||'').trim()||git(['rev-parse','--short','HEAD']);
@@ -56,7 +56,50 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
       if(url.pathname==='/health'&&req.method==='GET')return send(200,{status:'ok',schema_version:VERSION,db_user_version:store.db.pragma('user_version',{simple:true}),git_commit:buildInfo?.git_commit??null,branch:buildInfo?.branch??null,started_at:buildInfo?.started_at??null,live_adapters:!!scheduler?.worker?.adapters?.size,scheduler:!!scheduler,device_gateway:!!gateway});
       if(req.headers.origin)throw problem('DIRECT_BROWSER_ACCESS_DENIED',403);
       if(!authenticated(req,token))throw problem('UNAUTHORIZED',401);
-      if(url.pathname==='/v1/capabilities'&&req.method==='GET')return send(200,{operations:OPERATIONS,devices:store.devices().map(d=>({device_id:d.id,capabilities:d.capabilities}))});
+      if(url.pathname==='/v1/capabilities'&&req.method==='GET')return send(200,{platforms:PLATFORMS,operations:OPERATIONS,devices:store.devices().map(d=>({device_id:d.id,capabilities:d.capabilities}))});
+      if(url.pathname==='/v1/capacity'&&req.method==='GET')return send(200,store.capacity({scope}));
+      const diagDeviceRoute=url.pathname.match(/^\/v1\/diagnostics\/devices\/([^/]+)$/);
+      if(diagDeviceRoute&&req.method==='GET'){
+        const id=decodeURIComponent(diagDeviceRoute[1]);
+        const winRaw=url.searchParams.get('window_minutes'),limRaw=url.searchParams.get('limit');
+        const windowMinutes=winRaw===null?30:Number(winRaw),limit=limRaw===null?30:Number(limRaw);
+        if(!Number.isInteger(windowMinutes)||windowMinutes<1||windowMinutes>1440||!Number.isInteger(limit)||limit<1||limit>200)throw problem('INVALID_PARAMS',400);
+        const diag=store.deviceDiagnostics(id,{windowMinutes,limit});
+        if(pacer)diag.pacing=pacer.view(id);
+        if(warmup)diag.warmup=warmup.view(diag.device);
+        if(store.modes)diag.mode=store.modes.get(id);
+        if(diag.device.kind==='android'&&connectionRecovery)diag.recovery=connectionRecovery.describe(diag.device);
+        return send(200,diag);
+      }
+      const diagRequestRoute=url.pathname.match(/^\/v1\/diagnostics\/requests\/([0-9a-f-]+)$/);
+      if(diagRequestRoute&&req.method==='GET')return send(200,store.requestDiagnostics(diagRequestRoute[1],scope));
+      const rawEvRoute=url.pathname.match(/^\/v1\/raw-evidence\/([^/]+)$/);
+      if(rawEvRoute&&req.method==='GET'){
+        const obsId=decodeURIComponent(rawEvRoute[1]);
+        const ptr=url.searchParams.get('pointer')||'';
+        const result=store.rawEvidence.readByObservationId(obsId,{pointer:ptr});
+        const etag=`"${result.sha256}"`;
+        res.setHeader('ETag',etag);
+        const inm=(req.headers['if-none-match']||'').trim();
+        if(inm===etag||inm===result.sha256){res.writeHead(304);res.end();return;}
+        if(url.searchParams.get('format')==='raw'||(req.headers.accept||'').includes('application/octet-stream')){
+          res.setHeader('Content-Type',result.media_type||'application/octet-stream');
+          res.writeHead(200);res.end(result.bytes);return;
+        }
+        if(ptr){return send(200,{observation_id:result.observation_id,sha256:result.sha256,media_type:result.media_type,pointer:ptr,observation:result.observation,data:result.selected});}
+        let parsed=null,isJson=false;
+        if((result.media_type||'').includes('json')){try{parsed=JSON.parse(result.bytes.toString('utf8'));isJson=true;}catch{}}
+        return send(200,{observation_id:result.observation_id,sha256:result.sha256,media_type:result.media_type,observation:result.observation,...(isJson?{data:parsed}:{content_base64:result.bytes.toString('base64')})});
+      }
+      const accountRoute=url.pathname.match(/^\/v1\/accounts(?:\/([^/]+))?$/);
+      if(accountRoute){
+        const accId=accountRoute[1]?decodeURIComponent(accountRoute[1]):null;
+        if(!accId&&req.method==='GET')return send(200,{accounts:store.accounts({platform:url.searchParams.get('platform')||null,deviceId:url.searchParams.get('device_id')||null})});
+        if(!accId&&req.method==='POST')return send(201,{account:store.createAccount(await body(req))});
+        if(accId&&req.method==='GET')return send(200,{account:store.account(accId)});
+        if(accId&&req.method==='PATCH')return send(200,{account:store.updateAccount(accId,await body(req))});
+        throw problem('METHOD_NOT_ALLOWED',405);
+      }
       if(url.pathname==='/v1/devices'&&req.method==='GET')return send(200,{devices:store.devices().map(d=>{const device={...d,...(warmup?{warmup:warmup.view(d)}:{}),...(inventory?inventory.describe(d):{...(d.kind==='android'?{connection_state:d.health==='ready'?'device':'offline'}:{})}),last_error:store.db.prepare("SELECT coalesce(json_extract(payload,'$.code'),json_extract(payload,'$.reason')) code FROM events WHERE type IN ('unit.failed','device.quarantined') AND json_extract(payload,'$.device_id')=? AND seq>coalesce((SELECT max(seq) FROM events WHERE (type='device.recovered' OR (type='device.connection_verified' AND json_extract(payload,'$.healthy')=1)) AND json_extract(payload,'$.device_id')=?),0) ORDER BY seq DESC LIMIT 1").get(d.id,d.id)?.code||null,recovered_at:store.db.prepare("SELECT max(created) at FROM events WHERE type='device.recovered' AND json_extract(payload,'$.device_id')=?").get(d.id).at||null};
         if(device.kind==='android'&&connectionRecovery)device.recovery=connectionRecovery.describe(device);
         if(pacer)device.pacing=pacer.view(d.id);
@@ -68,6 +111,20 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         if(!input||typeof input.device_id!=='string'||!/^android:[-\w.:]+$/.test(input.device_id)||
           !['start','stop'].includes(input.action)||Object.keys(input).length!==2)throw problem('INVALID_WARMUP_REQUEST',400);
         return send(200,warmup.change(input.device_id,input.action==='start'));
+      }
+      const recoverRoute=url.pathname.match(/^\/v1\/devices\/([^/]+)\/recover$/);
+      if(recoverRoute&&req.method==='POST'){
+        const id=decodeURIComponent(recoverRoute[1]);
+        const hasBody=Number(req.headers['content-length']||0)>0||!!req.headers['transfer-encoding'];
+        const input=hasBody?await body(req):{};
+        if(!input||typeof input!=='object'||Array.isArray(input))throw problem('INVALID_REQUEST',400);
+        const allowed=new Set(['platform','clear_faults','unquarantine','by','reason']);
+        if(Object.keys(input).some(k=>!allowed.has(k)))throw problem('INVALID_REQUEST',400);
+        if(input.clear_faults!==undefined&&typeof input.clear_faults!=='boolean')throw problem('INVALID_REQUEST',400);
+        if(input.unquarantine!==undefined&&typeof input.unquarantine!=='boolean')throw problem('INVALID_REQUEST',400);
+        const result=store.guardedRecover(id,{platform:input.platform??null,clearFaults:input.clear_faults??true,unquarantine:input.unquarantine??true,by:typeof input.by==='string'?input.by:'api',reason:typeof input.reason==='string'?input.reason:'manual_recover'});
+        gateway?.recoveryFaults?.delete(id);
+        return send(200,result);
       }
       const planRoute=url.pathname.match(/^\/v1\/devices\/([^/]+)\/plan$/);
       if(planRoute&&req.method==='GET'){
@@ -177,7 +234,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         loginUploads.set(input.lease.token,input.lease);return send(200,await importLoginQr(gateway,input.lease,input.png_base64));
       }
       if(url.pathname==='/v1/device-resume'&&req.method==='POST'){
-        const input=await body(req);if(input.confirmed!==true||!['xiaohongshu','douyin'].includes(input.platform))throw problem('HUMAN_CONFIRMATION_REQUIRED',409);
+        const input=await body(req);if(input.confirmed!==true||!PLATFORMS.includes(input.platform))throw problem('HUMAN_CONFIRMATION_REQUIRED',409);
         const held=store.assertLease(input.lease,{externalOnly:true});if(!held.owner.startsWith('external:'+scope+':'))throw problem('LEASE_NOT_OWNED',403);
         const device=store.devices().find(d=>d.id===input.lease.device_id);if(device.kind!=='android'||device.quarantined)throw problem('DEVICE_RECOVERY_REQUIRED',409);
         store.assertNoCommand(device.id);const faults={...device.faults};delete faults[input.platform];

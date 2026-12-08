@@ -1,12 +1,18 @@
 'use strict';
 const Database = require('better-sqlite3');
 const {randomUUID} = require('node:crypto');
-const {normalize,digest,canonical,problem,parallelism,identifier,OPERATIONS} = require('./contract');
+const {normalize,digest,canonical,problem,parallelism,identifier,OPERATIONS,PLATFORMS,DEVICE_KINDS} = require('./contract');
 const TERMINAL = new Set(['succeeded','partial','failed','cancelled']);
 const {RawEvidenceStore}=require('./raw_evidence');
 const {persistResult}=require('./result_evidence');
 const parse = value => value == null ? null : JSON.parse(value);
-const SCHEMA_VERSION=6;
+const SCHEMA_VERSION=7;
+const ACCOUNT_AUTH_STATES = new Set(['valid','expiring','verification_required','login_required','banned','anonymous','unknown']);
+const WEB_DEVICE_PLATFORM = {
+  'web:xhs:default': 'xiaohongshu',
+  'web:douyin:default': 'douyin',
+  ...Object.fromEntries(PLATFORMS.map(p => [`web:${p}:default`, p])),
+};
 // UI-observation failures that leave a phone unavailable without a platform or
 // transport fault. Manual repair may restore them after an idle check.
 // Transient phone failures a guarded connection repair may return to service:
@@ -69,6 +75,12 @@ class Store {
         unit_id TEXT NOT NULL REFERENCES units(id),item_key TEXT NOT NULL,payload TEXT NOT NULL,attempt_id TEXT NOT NULL, UNIQUE(unit_id,item_key));
       CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,request_id TEXT REFERENCES requests(id),type TEXT NOT NULL,
         payload TEXT NOT NULL,created INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,platform TEXT NOT NULL,handle TEXT,
+        device_id TEXT REFERENCES devices(id) ON DELETE SET NULL,auth_state TEXT NOT NULL DEFAULT 'unknown',
+        proxy_url TEXT,last_verified_at INTEGER,metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS accounts_platform ON accounts(platform);
+      CREATE INDEX IF NOT EXISTS accounts_device ON accounts(device_id);
 
     `);
     this.db.exec("CREATE INDEX IF NOT EXISTS events_device_seq ON events(json_extract(payload,'$.device_id'),seq) WHERE json_extract(payload,'$.device_id') IS NOT NULL");
@@ -88,6 +100,13 @@ class Store {
         this.db.prepare('UPDATE devices SET clipboard_port=? WHERE id=?').run(next,d.id);
       }
       this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS device_clipboard_port ON devices(clipboard_port)');
+      const seedAt=this.now();
+      for(const d of this.db.prepare("SELECT id,kind FROM devices WHERE kind='web'").all()){
+        const platform=WEB_DEVICE_PLATFORM[d.id];
+        if(!platform)continue;
+        this.db.prepare(`INSERT OR IGNORE INTO accounts(id,platform,handle,device_id,auth_state,metadata_json,created_at,updated_at)
+          VALUES (?,?,?,?,?,'{}',?,?)`).run(`account:${platform}:${d.id}`,platform,d.id,d.id,'unknown',seedAt,seedAt);
+      }
       this.db.pragma('user_version = '+SCHEMA_VERSION);
     });
   }
@@ -133,10 +152,11 @@ class Store {
   devices(){return this.db.prepare('SELECT d.*,l.owner,l.expires,l.attempt_id FROM devices d LEFT JOIN leases l ON l.device_id=d.id ORDER BY d.id').all()
     .map(d=>({...d,capabilities:parse(d.capabilities),faults:parse(d.faults)}));}
   register({id,kind,serial=null,capabilities=[]}) {
-    if(!identifier(id) || !['web','android'].includes(kind) || (kind==='android' && !identifier(serial)) ||
-      (kind==='web' && !['web:xhs:default','web:douyin:default'].includes(id)) || !Array.isArray(capabilities) ||
-      capabilities.some(c=>!['xiaohongshu','douyin'].includes(c.platform)||!OPERATIONS.includes(c.operation))) throw problem('INVALID_DEVICE');
-    if(kind==='web' && (serial!==null || capabilities.some(c=>c.platform !== (id==='web:xhs:default'?'xiaohongshu':'douyin'))))throw problem('INVALID_DEVICE');
+    const webPlatform=kind==='web'?WEB_DEVICE_PLATFORM[id]:null;
+    if(!identifier(id) || !DEVICE_KINDS.includes(kind) || (kind==='android' && !identifier(serial)) ||
+      (kind==='web' && !webPlatform) || (kind==='headless' && (serial!==null || !/^headless:[a-z0-9_-]+(?::[a-z0-9_-]+)?$/.test(id))) || !Array.isArray(capabilities) ||
+      capabilities.some(c=>!PLATFORMS.includes(c.platform)||!OPERATIONS.includes(c.operation))) throw problem('INVALID_DEVICE');
+    if(kind==='web' && (serial!==null || capabilities.some(c=>c.platform !== webPlatform)))throw problem('INVALID_DEVICE');
     return this.tx(()=>{
       const prior=this.db.prepare('SELECT * FROM devices WHERE id=?').get(id);
       if(prior && (prior.kind!==kind || prior.serial!==serial))throw problem('DEVICE_IDENTITY_CONFLICT',409);
@@ -146,6 +166,11 @@ class Store {
       if(clipboardPort>65535)throw problem('CLIPBOARD_PORT_CAPACITY',409);
       this.db.prepare(`INSERT INTO devices(id,kind,serial,clipboard_port,capabilities,health) VALUES (?,?,?,?,?,'ready')
         ON CONFLICT(id) DO UPDATE SET capabilities=excluded.capabilities`).run(id,kind,serial,clipboardPort,canonical(capabilities));
+      if(webPlatform){
+        const at=this.now();
+        this.db.prepare(`INSERT OR IGNORE INTO accounts(id,platform,handle,device_id,auth_state,metadata_json,created_at,updated_at)
+          VALUES (?,?,?,?,?,'{}',?,?)`).run(`account:${webPlatform}:${id}`,webPlatform,id,id,'unknown',at,at);
+      }
       this.event(null,'device.registered',{device_id:id}); return id;
     });
   }
@@ -551,6 +576,186 @@ class Store {
   }
   results(id,after=0,limit=100){this.request(id);return this.db.prepare('SELECT seq,item_key,payload,attempt_id,unit_id FROM results WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit).map(r=>({...r,payload:parse(r.payload)}));}
   events(id,after=0,limit=100){return this.db.prepare('SELECT seq,type,payload,created FROM events WHERE request_id IS ? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit).map(e=>({...e,payload:parse(e.payload)}));}
+  accounts({platform=null,deviceId=null}={}) {
+    const clauses=[],params=[];
+    if(platform){if(!PLATFORMS.includes(platform))throw problem('INVALID_PLATFORM',400);clauses.push('platform=?');params.push(platform);}
+    if(deviceId){clauses.push('device_id=?');params.push(deviceId);}
+    const where=clauses.length?' WHERE '+clauses.join(' AND '):'';
+    return this.db.prepare(`SELECT * FROM accounts${where} ORDER BY platform,id`).all(...params)
+      .map(({metadata_json,...a})=>({...a,metadata:parse(metadata_json)||{}}));
+  }
+  account(id) {
+    if(!identifier(id))throw problem('INVALID_ACCOUNT_ID',400);
+    const row=this.db.prepare('SELECT * FROM accounts WHERE id=?').get(id);
+    if(!row)throw problem('ACCOUNT_NOT_FOUND',404);
+    const {metadata_json,...rest}=row;
+    return {...rest,metadata:parse(metadata_json)||{}};
+  }
+  createAccount(input) {
+    if(!input||typeof input!=='object'||Array.isArray(input))throw problem('INVALID_ACCOUNT',400);
+    const allowed=new Set(['id','platform','handle','device_id','auth_state','proxy_url','last_verified_at','metadata']);
+    if(Object.keys(input).some(k=>!allowed.has(k)))throw problem('INVALID_ACCOUNT',400);
+    const id=input.id||`account:${input.platform||'unknown'}:${randomUUID().slice(0,8)}`;
+    if(!identifier(id)||!PLATFORMS.includes(input.platform))throw problem('INVALID_ACCOUNT',400);
+    const authState=input.auth_state??'unknown';
+    if(!ACCOUNT_AUTH_STATES.has(authState))throw problem('INVALID_AUTH_STATE',400);
+    if(input.handle!=null&&(typeof input.handle!=='string'||input.handle.length>256))throw problem('INVALID_ACCOUNT',400);
+    if(input.proxy_url!=null&&(typeof input.proxy_url!=='string'||input.proxy_url.length>1024))throw problem('INVALID_ACCOUNT',400);
+    if(input.last_verified_at!=null&&!Number.isSafeInteger(input.last_verified_at))throw problem('INVALID_ACCOUNT',400);
+    const metadata=input.metadata??{};
+    if(!metadata||typeof metadata!=='object'||Array.isArray(metadata))throw problem('INVALID_ACCOUNT',400);
+    return this.tx(()=>{
+      if(this.db.prepare('SELECT 1 FROM accounts WHERE id=?').get(id))throw problem('ACCOUNT_ALREADY_EXISTS',409);
+      if(input.device_id!=null&&!this.db.prepare('SELECT 1 FROM devices WHERE id=?').get(input.device_id))throw problem('DEVICE_NOT_FOUND',404);
+      const at=this.now();
+      this.db.prepare(`INSERT INTO accounts(id,platform,handle,device_id,auth_state,proxy_url,last_verified_at,metadata_json,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(id,input.platform,input.handle??null,input.device_id??null,authState,input.proxy_url??null,input.last_verified_at??null,canonical(metadata),at,at);
+      this.event(null,'account.created',{account_id:id,platform:input.platform,device_id:input.device_id??null});
+      return this.account(id);
+    });
+  }
+  updateAccount(id,patch) {
+    if(!patch||typeof patch!=='object'||Array.isArray(patch))throw problem('INVALID_ACCOUNT',400);
+    const allowed=new Set(['handle','device_id','auth_state','proxy_url','last_verified_at','metadata']);
+    if(!Object.keys(patch).length||Object.keys(patch).some(k=>!allowed.has(k)))throw problem('INVALID_ACCOUNT',400);
+    return this.tx(()=>{
+      const cur=this.account(id);
+      if(patch.auth_state!==undefined&&!ACCOUNT_AUTH_STATES.has(patch.auth_state))throw problem('INVALID_AUTH_STATE',400);
+      if(patch.handle!==undefined&&patch.handle!==null&&(typeof patch.handle!=='string'||patch.handle.length>256))throw problem('INVALID_ACCOUNT',400);
+      if(patch.proxy_url!==undefined&&patch.proxy_url!==null&&(typeof patch.proxy_url!=='string'||patch.proxy_url.length>1024))throw problem('INVALID_ACCOUNT',400);
+      if(patch.last_verified_at!==undefined&&patch.last_verified_at!==null&&!Number.isSafeInteger(patch.last_verified_at))throw problem('INVALID_ACCOUNT',400);
+      if(patch.metadata!==undefined&&(!patch.metadata||typeof patch.metadata!=='object'||Array.isArray(patch.metadata)))throw problem('INVALID_ACCOUNT',400);
+      if(patch.device_id!==undefined&&patch.device_id!==null&&!this.db.prepare('SELECT 1 FROM devices WHERE id=?').get(patch.device_id))throw problem('DEVICE_NOT_FOUND',404);
+      const next={
+        handle:patch.handle!==undefined?patch.handle:cur.handle,
+        device_id:patch.device_id!==undefined?patch.device_id:cur.device_id,
+        auth_state:patch.auth_state!==undefined?patch.auth_state:cur.auth_state,
+        proxy_url:patch.proxy_url!==undefined?patch.proxy_url:cur.proxy_url,
+        last_verified_at:patch.last_verified_at!==undefined?patch.last_verified_at:cur.last_verified_at,
+        metadata:patch.metadata!==undefined?patch.metadata:cur.metadata,
+      };
+      const at=this.now();
+      this.db.prepare(`UPDATE accounts SET handle=?,device_id=?,auth_state=?,proxy_url=?,last_verified_at=?,metadata_json=?,updated_at=? WHERE id=?`)
+        .run(next.handle,next.device_id,next.auth_state,next.proxy_url,next.last_verified_at,canonical(next.metadata),at,id);
+      this.event(null,'account.updated',{account_id:id,fields:Object.keys(patch).sort()});
+      return this.account(id);
+    });
+  }
+  capacity({scope='pipeline'}={}) {
+    const reqRows=this.db.prepare(`SELECT json_extract(payload,'$.platform') platform, state, coalesce(json_extract(payload,'$.priority'),'normal') priority, count(*) count
+      FROM requests WHERE scope=? AND state NOT IN ('succeeded','partial','failed','cancelled') GROUP BY 1,2,3`).all(scope);
+    const by_platform={},by_state={},by_priority={};let total_pending=0,total_running=0;
+    for(const r of reqRows){
+      const p=r.platform||'unknown';
+      by_platform[p]=by_platform[p]||{queued:0,waiting_resources:0,running:0,pausing:0,cancelling:0,paused:0,total:0};
+      by_platform[p][r.state]=(by_platform[p][r.state]||0)+r.count;
+      by_platform[p].total+=r.count;
+      by_state[r.state]=(by_state[r.state]||0)+r.count;
+      by_priority[r.priority]=(by_priority[r.priority]||0)+r.count;
+      if(['queued','waiting_resources'].includes(r.state))total_pending+=r.count;
+      if(['running','pausing','cancelling'].includes(r.state))total_running+=r.count;
+    }
+    const activeUnits=this.db.prepare(`SELECT coalesce(json_extract(r.payload,'$.priority'),'normal') priority, count(*) count
+      FROM units u JOIN requests r ON r.id=u.request_id WHERE r.scope=? AND u.state NOT IN ('succeeded','failed','cancelled') GROUP BY 1`).all(scope);
+    const units_by_priority=Object.fromEntries(activeUnits.map(r=>[r.priority,r.count]));
+    const leases=this.db.prepare('SELECT device_id,owner,generation,expires,attempt_id FROM leases ORDER BY device_id').all();
+    const devices=this.devices();
+    const deviceSummary={total:devices.length,ready:0,unavailable:0,quarantined:0,disconnected:0,busy:leases.length,by_kind:{},by_platform:{}};
+    for(const d of devices){
+      if(d.quarantined)deviceSummary.quarantined++;
+      else if(d.health==='ready')deviceSummary.ready++;
+      else if(d.health==='disconnected')deviceSummary.disconnected++;
+      else deviceSummary.unavailable++;
+      deviceSummary.by_kind[d.kind]=deviceSummary.by_kind[d.kind]||{total:0,ready:0,quarantined:0,busy:0};
+      deviceSummary.by_kind[d.kind].total++;
+      if(d.quarantined)deviceSummary.by_kind[d.kind].quarantined++;
+      else if(d.health==='ready')deviceSummary.by_kind[d.kind].ready++;
+      if(d.owner)deviceSummary.by_kind[d.kind].busy++;
+      const plats=new Set((d.capabilities||[]).map(c=>c.platform));
+      for(const p of plats){
+        deviceSummary.by_platform[p]=deviceSummary.by_platform[p]||{total:0,ready:0,quarantined:0,faulted:0,busy:0};
+        deviceSummary.by_platform[p].total++;
+        if(d.quarantined)deviceSummary.by_platform[p].quarantined++;
+        else if(d.faults?.[p])deviceSummary.by_platform[p].faulted++;
+        else if(d.health==='ready')deviceSummary.by_platform[p].ready++;
+        if(d.owner)deviceSummary.by_platform[p].busy++;
+      }
+    }
+    return {scope,now:this.now(),queue:{total_pending,total_running,by_state,by_platform,by_priority,units_by_priority},leases:{active:leases.length,items:leases},devices:deviceSummary};
+  }
+  guardedRecover(id,{platform=null,clearFaults=true,unquarantine=true,by='operator',reason='manual_recover'}={}) {
+    if(!identifier(id))throw problem('INVALID_DEVICE_ID',400);
+    if(platform!==null&&!PLATFORMS.includes(platform))throw problem('INVALID_PLATFORM',400);
+    return this.tx(()=>{
+      this.expireInside();
+      const d=this.db.prepare('SELECT * FROM devices WHERE id=?').get(id);
+      if(!d)throw problem('DEVICE_NOT_FOUND',404);
+      if(this.db.prepare('SELECT 1 FROM leases WHERE device_id=?').get(id))throw problem('DEVICE_BUSY',409);
+      this.assertNoCommand(id);
+      const prevFaults=parse(d.faults)||{},nextFaults={...prevFaults},cleared=[];
+      if(platform){if(Object.hasOwn(nextFaults,platform)){cleared.push(platform);delete nextFaults[platform];}}
+      else if(clearFaults){cleared.push(...Object.keys(nextFaults));for(const k of Object.keys(nextFaults))delete nextFaults[k];}
+      const nextQuarantined=unquarantine?0:d.quarantined;
+      this.db.prepare("UPDATE devices SET health='ready',quarantined=?,faults=? WHERE id=?").run(nextQuarantined,canonical(nextFaults),id);
+      this.event(null,'device.recovered',{device_id:id,platform,by:String(by||'operator').slice(0,80),reason:String(reason||'manual_recover').slice(0,120),
+        previous_health:d.health,previous_quarantined:!!d.quarantined,cleared_faults:cleared});
+      return {recovered:true,device:this.devices().find(x=>x.id===id)};
+    });
+  }
+  deviceDiagnostics(id,{windowMinutes=30,limit=30}={}) {
+    const device=this.devices().find(d=>d.id===id);
+    if(!device)throw problem('DEVICE_NOT_FOUND',404);
+    const now=this.now(),since=now-windowMinutes*60000;
+    const recentAttempts=this.db.prepare(`SELECT a.id,a.unit_id,u.request_id,a.state,a.started,a.finished,a.error,
+      json_extract(r.payload,'$.platform') platform,json_extract(r.payload,'$.operation') operation
+      FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id
+      WHERE a.device_id=? ORDER BY a.started DESC LIMIT ?`).all(id,limit).map(a=>{
+        const err=parse(a.error);
+        return {id:a.id,unit_id:a.unit_id,request_id:a.request_id,platform:a.platform,operation:a.operation,state:a.state,
+          started:a.started,finished:a.finished,duration_ms:a.finished!=null?a.finished-a.started:null,
+          error_code:err?uiCode(err):null,error_scope:err?.scope||null,error:err};
+      });
+    const winAttempts=this.db.prepare(`SELECT state,error FROM attempts WHERE device_id=? AND started>=?`).all(id,since);
+    const errorCounts={};let failed=0,succeeded=0;
+    for(const a of winAttempts){
+      if(a.state==='succeeded')succeeded++;
+      else if(a.state==='failed'||a.state==='expired'){failed++;const err=parse(a.error);const code=err?uiCode(err):a.state.toUpperCase();errorCounts[code]=(errorCounts[code]||0)+1;}
+    }
+    const recentEvents=this.db.prepare(`SELECT seq,request_id,type,payload,created FROM events
+      WHERE json_extract(payload,'$.device_id')=? ORDER BY seq DESC LIMIT ?`).all(id,limit)
+      .map(e=>({seq:e.seq,request_id:e.request_id,type:e.type,payload:parse(e.payload),created:e.created}));
+    const lease=this.db.prepare('SELECT device_id,owner,generation,expires,attempt_id FROM leases WHERE device_id=?').get(id)||null;
+    const accounts=this.accounts({deviceId:id});
+    return {now,device,lease,accounts,faults:device.faults,
+      summary:{window_minutes:windowMinutes,total_attempts:winAttempts.length,succeeded_attempts:succeeded,failed_attempts:failed,error_counts:errorCounts},
+      recent_attempts:recentAttempts,recent_events:recentEvents};
+  }
+  requestDiagnostics(id,scope) {
+    const r=this.request(id,scope);
+    const exclusions=this.db.prepare(`SELECT unit_id,device_id FROM unit_device_exclusions WHERE unit_id IN (SELECT id FROM units WHERE request_id=?)`).all(id);
+    const exclByUnit=new Map();
+    for(const e of exclusions){if(!exclByUnit.has(e.unit_id))exclByUnit.set(e.unit_id,[]);exclByUnit.get(e.unit_id).push(e.device_id);}
+    const attempts=this.db.prepare(`SELECT a.id,a.unit_id,a.device_id,d.kind device_kind,a.state,a.started,a.finished,a.error
+      FROM attempts a JOIN units u ON u.id=a.unit_id LEFT JOIN devices d ON d.id=a.device_id
+      WHERE u.request_id=? ORDER BY a.started DESC LIMIT 100`).all(id).map(a=>{
+        const err=parse(a.error);
+        return {id:a.id,unit_id:a.unit_id,device_id:a.device_id,device_kind:a.device_kind||null,state:a.state,
+          started:a.started,finished:a.finished,duration_ms:a.finished!=null?a.finished-a.started:null,
+          error_code:err?uiCode(err):null,error_scope:err?.scope||null,error:err};
+      });
+    const errorCounts={};
+    for(const a of attempts){if(a.error_code)errorCounts[a.error_code]=(errorCounts[a.error_code]||0)+1;}
+    const compatibleDevices=this.devices().filter(d=>this.compatible(d,r.payload)).map(d=>({id:d.id,kind:d.kind,health:d.health,quarantined:!!d.quarantined,healthy:this.healthy(d,r.payload),fault:d.faults?.[r.payload.platform]||null}));
+    const recommended_transports=[...new Set(compatibleDevices.filter(d=>d.healthy).map(d=>d.kind))];
+    return {
+      request:{id:r.id,state:r.state,reason:r.reason,platform:r.payload.platform,operation:r.payload.operation,priority:r.payload.priority||'normal',created:r.created,updated:r.updated,context:r.payload.context},
+      units:r.units.map(u=>({...u,error_code:u.error?uiCode(u.error):null,error_scope:u.error?.scope||null,excluded_devices:exclByUnit.get(u.id)||[]})),
+      attempts,
+      error_summary:errorCounts,
+      compatible_devices:compatibleDevices,
+      recommended_transports,
+    };
+  }
 }
 // Also asked by the watcher, over its own read-only connection.
 function appEnds(db,id,since){

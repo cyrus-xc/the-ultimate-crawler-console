@@ -2,7 +2,9 @@
 const {createHash} = require('node:crypto');
 const VERSION = 'crawler.request.v1';
 const PRIORITIES = ['campaign', 'normal', 'background'];
-const OPERATIONS = ['search.posts', 'profile.get', 'profile.posts', 'post.detail', 'post.comments', 'place.search', 'place.posts', 'link.resolve'];
+const PLATFORMS = ['xiaohongshu', 'douyin', 'bili', 'youtube', 'instagram', 'tiktok', 'lemon8', 'dianping', 'x'];
+const DEVICE_KINDS = ['web', 'android', 'headless'];
+const OPERATIONS = ['search.posts', 'profile.get', 'profile.posts', 'post.detail', 'post.metrics', 'post.comments', 'place.search', 'place.posts', 'link.resolve'];
 const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
 const canonical = x => JSON.stringify(sort(x));
 function sort(x) {
@@ -23,10 +25,10 @@ function normalize(input) {
   // and stays absent, so earlier submissions keep their idempotency digest.
   if (input.priority !== undefined && !PRIORITIES.includes(input.priority)) throw problem('INVALID_PRIORITY');
   if (input.schema_version !== VERSION || !identifier(input.idempotency_key)) throw problem('INVALID_REQUEST');
-  if (!['xiaohongshu','douyin'].includes(input.platform) || !OPERATIONS.includes(input.operation)) throw problem('UNSUPPORTED_OPERATION');
+  if (!PLATFORMS.includes(input.platform) || !OPERATIONS.includes(input.operation)) throw problem('UNSUPPORTED_OPERATION');
   if (!['full','half','auto'].includes(input.effort || 'auto')) throw problem('INVALID_EFFORT');
   if (!Array.isArray(input.targets) || !input.targets.length || input.targets.length > 1000) throw problem('INVALID_TARGETS');
-  const key = {'search.posts':'keyword','place.search':'keyword','profile.get':'user_id','profile.posts':'user_id','post.detail':'post_id','post.comments':'post_id','place.posts':'place_id','link.resolve':'url'}[input.operation];
+  const key = {'search.posts':'keyword','place.search':'keyword','profile.get':'user_id','profile.posts':'user_id','post.detail':'post_id','post.metrics':'post_id','post.comments':'post_id','place.posts':'place_id','link.resolve':'url'}[input.operation];
   const targets = input.targets.map(t => {
     keys(t,[key,'observed_url']);
     if (!identifier(t[key])) throw problem('INVALID_TARGET');
@@ -38,7 +40,7 @@ function normalize(input) {
   const allowed = {
     'search.posts':['max_items','sort','filters'], 'profile.get':[],
     'profile.posts':['max_items','published_after','published_before'],
-    'post.detail':[], 'post.comments':['max_items','include_replies'],
+    'post.detail':[], 'post.metrics':[], 'post.comments':['max_items','include_replies'],
     'place.search':['max_items','locator'], 'place.posts':['max_items','sort','locator','published_after'], 'link.resolve':[]
   }[input.operation];
   keys(params,[...allowed,'native_request']);
@@ -61,9 +63,10 @@ function normalize(input) {
   const limits = {max_pages:20,execution_timeout_seconds:600,queue_timeout_seconds:1800,...input.limits};
   keys(limits,['max_pages','execution_timeout_seconds','queue_timeout_seconds']);
   integer(limits.max_pages,1,1000); integer(limits.execution_timeout_seconds,1,86400); integer(limits.queue_timeout_seconds,1,604800);
-  const routing = {kinds:['web','android'],device_ids:[],...input.routing};
+  const defaultKinds = ['xiaohongshu','douyin'].includes(input.platform) ? ['web','android'] : ['headless','web','android'];
+  const routing = {kinds:defaultKinds,device_ids:[],...input.routing};
   keys(routing,['kinds','device_ids']);
-  if (!Array.isArray(routing.kinds) || !routing.kinds.length || routing.kinds.some(k=>!['web','android'].includes(k)) ||
+  if (!Array.isArray(routing.kinds) || !routing.kinds.length || routing.kinds.some(k=>!DEVICE_KINDS.includes(k)) ||
     !Array.isArray(routing.device_ids) || routing.device_ids.some(id=>!identifier(id))) throw problem('INVALID_ROUTING');
   const cache = {mode:'prefer_fresh',max_age_seconds:3600,...input.cache};
   keys(cache,['mode','max_age_seconds']);
@@ -87,4 +90,4 @@ function parallelism(effort, available, competing=false) {
   // Owner-approved: a single compatible resource can run auto work.
   return available===1 ? 1 : Math.max(1,available-(competing && available>2 ? 2 : 1));
 }
-module.exports = {VERSION,OPERATIONS,canonical,digest,problem,normalize,parallelism,identifier,object};
+module.exports = {VERSION,PLATFORMS,DEVICE_KINDS,OPERATIONS,canonical,digest,problem,normalize,parallelism,identifier,object};

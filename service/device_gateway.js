@@ -6,8 +6,18 @@ const {describeInput} = require('./input_log');
 
 const PACKAGES = new Set(['com.xingin.xhs', 'com.ss.android.ugc.aweme', 'com.android.chrome', 'com.android.browser']);
 const DUMPS = new Set(['/sdcard/handygadgets-ui.xml', '/sdcard/douyin-poi-ui.xml']);
-const XHS_HOSTS = new Set(['xiaohongshu.com', 'www.xiaohongshu.com', 'xhslink.com', 'www.xhslink.com', 'xhslink.cn', 'www.xhslink.cn']);
-const DY_HOSTS = new Set(['douyin.com', 'www.douyin.com', 'v.douyin.com']);
+const PLATFORM_HOSTS = {
+  xiaohongshu: new Set(['xiaohongshu.com', 'www.xiaohongshu.com', 'xhslink.com', 'www.xhslink.com', 'xhslink.cn', 'www.xhslink.cn']),
+  douyin: new Set(['douyin.com', 'www.douyin.com', 'v.douyin.com']),
+  bili: new Set(['bilibili.com', 'www.bilibili.com', 'm.bilibili.com', 'space.bilibili.com', 'b23.tv']),
+  youtube: new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be']),
+  instagram: new Set(['instagram.com', 'www.instagram.com']),
+  tiktok: new Set(['tiktok.com', 'www.tiktok.com', 'vm.tiktok.com']),
+  lemon8: new Set(['lemon8-app.com', 'www.lemon8-app.com']),
+  dianping: new Set(['dianping.com', 'www.dianping.com', 'm.dianping.com']),
+  x: new Set(['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com']),
+};
+const PACKAGE_PLATFORM = {'com.xingin.xhs': 'xiaohongshu', 'com.ss.android.ugc.aweme': 'douyin'};
 // Photos for a post (or the editor of a topic read) go only to the camera
 // folder under the names social.pushImages gives them, and only from a local
 // image file; nothing else may be pushed, touched, scanned or removed.
@@ -41,8 +51,10 @@ function navigationUrl(value, pkg, device) {
     return (url.hostname === 'aweme' && /^\/detail\/\d+$/.test(url.pathname) && !url.search) ||
       (url.hostname === 'search' && !url.pathname && [...url.searchParams.keys()].every(k => k === 'keyword') && !!url.searchParams.get('keyword'));
   }
+  const platform = PACKAGE_PLATFORM[pkg];
+  const hosts = platform ? PLATFORM_HOSTS[platform] : null;
   return ['http:', 'https:'].includes(url.protocol) && (!url.port || ['80', '443'].includes(url.port)) &&
-    (pkg === 'com.xingin.xhs' ? XHS_HOSTS : DY_HOSTS).has(url.hostname);
+    !!hosts?.has(url.hostname);
 }
 function validateCommand(args, device) {
   if (!Array.isArray(args) || !args.length || args.length > 320 || args.some(a => typeof a !== 'string' || a.length > 16384 || /[\x00\r\n]/.test(a))) unsupported();

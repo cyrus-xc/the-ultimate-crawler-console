@@ -52,6 +52,7 @@ async function start({env=process.env,listen=true}={}){
   }
   if(env.CRAWLER_DESKTOP_STATE_FILE){const desktopState=JSON.parse(fs.readFileSync(env.CRAWLER_DESKTOP_STATE_FILE,'utf8'));if(!/^wayland-[0-9]+$/.test(desktopState.wayland_display||''))throw Object.assign(Error('DESKTOP_UNAVAILABLE'),{code:'DESKTOP_UNAVAILABLE'});env.CRAWLER_WAYLAND_DISPLAY=desktopState.wayland_display;}
   const {Scheduler}=require('./scheduler');const adapters=require('./web_adapters').registerWebAdapters(store,{env});
+  require('./headless_adapters').registerHeadlessAdapters(store,{env,adapters});
   const {phoneConfig,registerPhoneAdapters,uiCapabilities}=require('./phone_adapters'),phoneSettings=phoneConfig(env);
   const registerPhones=()=>{
    registerPhoneAdapters({store,gateway,adapters,config:phoneSettings,selectorRoot:path.join(root,'selectors'),stateDir:root});

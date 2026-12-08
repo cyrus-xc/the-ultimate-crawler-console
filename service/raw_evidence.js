@@ -78,6 +78,29 @@ class RawEvidenceStore{
  }
  readBytes(ref){const record=this.observation(ref);let db;try{db=this.open();const row=db.prepare('SELECT bytes,content FROM objects WHERE hash=?').get(ref.sha256);if(!row)throw fail('RAW_EVIDENCE_UNAVAILABLE');if(hash(row.content)!==ref.sha256||row.bytes!==record.bytes||row.content.length!==record.bytes)throw fail('RAW_EVIDENCE_HASH_MISMATCH');return row.content;}catch(error){if(error.scope==='item')throw error;throw fail('RAW_EVIDENCE_UNAVAILABLE');}finally{db?.close();}}
  readJson(ref){let value;try{value=JSON.parse(this.readBytes(ref));}catch(error){if(error.code)throw error;throw fail('RAW_EVIDENCE_JSON_INVALID');}for(const key of pointer(ref.pointer)){if(!value||typeof value!=='object'||Array.isArray(value)&&!/^(0|[1-9][0-9]*)$/.test(key)||!Object.hasOwn(value,key))throw fail('RAW_REF_POINTER_MISSING');value=value[key];}return value;}
+ readByObservationId(observationId,{pointer:ptr=''}={}){
+  if(!HEX.test(observationId||''))throw Object.assign(fail('RAW_REF_DIGEST_INVALID'),{status:400});
+  const segments=pointer(ptr);
+  let db;
+  try{
+   db=this.open();
+   const obs=db.prepare('SELECT object_hash,metadata FROM observations WHERE hash=?').get(observationId);
+   if(!obs)throw Object.assign(fail('RAW_EVIDENCE_NOT_FOUND'),{status:404});
+   if(hash(obs.metadata)!==observationId)throw fail('RAW_OBSERVATION_HASH_MISMATCH');
+   let record;try{record=JSON.parse(obs.metadata);}catch{throw fail('RAW_OBSERVATION_INVALID');}
+   if(record.schema!==SCHEMA||record.sha256!==obs.object_hash)throw fail('RAW_REF_OBSERVATION_MISMATCH');
+   const obj=db.prepare('SELECT bytes,content FROM objects WHERE hash=?').get(obs.object_hash);
+   if(!obj)throw fail('RAW_EVIDENCE_UNAVAILABLE');
+   if(hash(obj.content)!==obs.object_hash||obj.bytes!==record.bytes||obj.content.length!==record.bytes)throw fail('RAW_EVIDENCE_HASH_MISMATCH');
+   let selected=undefined;
+   if(segments.length){
+    let value;try{value=JSON.parse(obj.content);}catch{throw fail('RAW_EVIDENCE_JSON_INVALID');}
+    for(const key of segments){if(!value||typeof value!=='object'||Array.isArray(value)&&!/^(0|[1-9][0-9]*)$/.test(key)||!Object.hasOwn(value,key))throw Object.assign(fail('RAW_REF_POINTER_MISSING'),{status:404});value=value[key];}
+    selected=value;
+   }
+   return {observation_id:observationId,sha256:obs.object_hash,media_type:record.media_type,observation:record,bytes:obj.content,...(segments.length?{pointer:ptr,selected}:{})};
+  }catch(error){if(error.scope==='item')throw error;throw fail('RAW_EVIDENCE_UNAVAILABLE');}finally{db?.close();}
+ }
  stats(){let db;try{this.guard();if(!fs.existsSync(this.filename))return {objects:0,observations:0,bytes:0};db=this.open();return {objects:db.prepare('SELECT COUNT(*) n FROM objects').get().n,observations:db.prepare('SELECT COUNT(*) n FROM observations').get().n,bytes:db.prepare('SELECT COALESCE(SUM(bytes),0) n FROM objects').get().n};}finally{db?.close();}}
 }
 module.exports={RawEvidenceStore,SCHEMA,describe};

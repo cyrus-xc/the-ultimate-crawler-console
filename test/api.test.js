@@ -19,7 +19,7 @@ test('rejects missing credentials and direct browser origins without exposing re
   const health=await (await fetch(url+'/health')).json();
   assert.equal(health.live_adapters,false);
   assert.equal(health.status,'ok');
-  assert.equal(health.db_user_version,6);
+  assert.equal(health.db_user_version,7);
   assert.match(health.git_commit,/^[0-9a-f]{7,}$/);
   assert.ok(typeof health.branch==='string'&&health.branch.length>0);
   assert.ok(Number.isFinite(Date.parse(health.started_at)));
