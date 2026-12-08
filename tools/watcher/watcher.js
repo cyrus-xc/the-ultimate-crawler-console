@@ -8,7 +8,8 @@
 // (FIX_PER_DAY per phone, the day's rest after three App ends), carries the
 // decision out through the service's own guarded routes, and follows the fixed
 // rule (return it) while the model is down. The model also explains detections
-// and writes summaries. Pacing, caps and requests are never changed here. Every
+// and writes summaries, and every three hours decides what of the overall check
+// (checkup.js) people should hear. Pacing, caps and requests are never changed here. Every
 // other condition (login/verification, disconnection, version mismatch, three
 // failures in a row, a failed or exhausted fix) is a Feishu alert with @All.
 // The guard (guard.js) may also pause a phone when a fixed input-pattern rule
@@ -220,11 +221,15 @@ class Watcher {
   // A failure that keeps coming back needs our code changed, not another
   // return: the request is kept once a week per failure and operation.
   if(decision?.code_change){
-   const asked=(this.state.codeRequests??={}),key=facts.failure+':'+facts.during;
-   if(now-(asked[key]??-Infinity)<7*DAY)decision.code_change=null;
-   else{asked[key]=now;this.append('code-requests.jsonl',JSON.stringify({agent:AGENT,at:now,device:d.id,seq,failure:facts.failure,op:facts.during,request:decision.code_change,times:facts.same_failure_before_14_days.times+1})+'\n');}
+   if(this.codeAsked(now,facts.failure,facts.during))decision.code_change=null;
+   else this.codeRequest(now,{device:d.id,seq,failure:facts.failure,op:facts.during,request:decision.code_change,times:facts.same_failure_before_14_days.times+1});
   }
   return decision;
+ }
+ codeAsked(now,failure,op){return now-(this.state.codeRequests?.[failure+':'+op]??-Infinity)<7*DAY;}
+ codeRequest(now,request){
+  (this.state.codeRequests??={})[request.failure+':'+request.op]=now;
+  this.append('code-requests.jsonl',JSON.stringify({agent:AGENT,at:now,...request})+'\n');
  }
  get modelName(){return operator.modelName(this.state.model?.served);}
  async selfFix(d,plan,now){
@@ -361,10 +366,11 @@ class Watcher {
    const codes=new Set(Object.values(stats.devices).flatMap(d=>Object.keys(d.codes)));
    const input={today:stats,yesterday:this.dayStats(day-DAY,day).devices,code_meanings:Object.fromEntries([...codes].map(c=>[c,GLOSSARY[c]||'no description'])),
     device_names:NAMES};
+   const noted=this.checkup?this.checkup.notes(day):[];
    // Feishu is read by partners: summaries and reports go out in English.
    const answer=await this.ask('You review a Xiaohongshu crawler day for partners, in English, at most 5 short lines: throughput per device against yesterday, failures by meaning (platform signal or our own UI miss), anything to check tomorrow. '+
     'Use only the numbers given; do not invent causes. If nothing stands out, say so in one line.',JSON.stringify(input));
-   const text=`Crawler watcher daily summary (${stamp(now).slice(0,10)})\n`+Object.entries(stats.devices).map(([d,s])=>`- ${d}: ${s.items} items, ${s.ok} succeeded, errors ${JSON.stringify(s.codes)}`).join('\n')+`\n- Brakes ${stats.brakes}, detections ${stats.incidents.length}\n\n${answer||''}`;
+   const text=`Crawler watcher daily summary (${stamp(now).slice(0,10)})\n`+Object.entries(stats.devices).map(([d,s])=>`- ${d}: ${s.items} items, ${s.ok} succeeded, errors ${JSON.stringify(s.codes)}`).join('\n')+`\n- Brakes ${stats.brakes}, detections ${stats.incidents.length}`+noted.map(n=>`\n- Noted: ${n}`).join('')+`\n\n${answer||''}`;
    this.journal('일일 요약',text);await this.feishu(text);
    this.state.summaries[key]=true;
   }
@@ -497,6 +503,7 @@ class Watcher {
   await this.postCovers(now);this.save();
   await this.campaignPosts(now);this.save();
   await this.incidents(now);this.save();
+  if(this.checkup){await this.checkup.cycle(now);this.save();}
   await this.summaries(now);this.save();
   if(this.planner){await this.planner.cycle(now);this.save();}
   if(this.guard){await this.guard.cycle(now);this.save();}
@@ -506,7 +513,7 @@ class Watcher {
   const status={agent:AGENT,at:now,until:Number.isFinite(this.until)?this.until:null,open_alerts:this.state.alerts,
    self_fixes_today:Object.fromEntries(Object.entries(this.state.fixes).filter(([,f])=>f.day===day).map(([id,f])=>[id,f.n])),
    llm_calls_last_hour:this.state.llm.filter(t=>t>now-HOUR).length,model:{name:this.state.model?.served||this.llmSource()?.model||null,up:this.state.model?.up??null,down_since:this.state.model?.downSince||null},
-   ...(this.guard?{guard:this.guard.view(now)}:{}),rss_mb:Math.round(process.memoryUsage().rss/1048576)};
+   ...(this.checkup?{checkup:this.state.checkup?.last||null}:{}),...(this.guard?{guard:this.guard.view(now)}:{}),rss_mb:Math.round(process.memoryUsage().rss/1048576)};
   fs.writeFileSync(path.join(this.dir,'status.json.tmp'),JSON.stringify(status));fs.renameSync(path.join(this.dir,'status.json.tmp'),path.join(this.dir,'status.json'));
  }
  async run({onError=()=>{}}={}){
@@ -530,6 +537,8 @@ if(require.main===module){
  if(process.env.WATCHER_PLAN!=='0')watcher.planner=new (require('./planner').Planner)(watcher);
  // WATCHER_GUARD=0 turns the hourly pattern review and job pre-flight off.
  if(process.env.WATCHER_GUARD!=='0')watcher.guard=new (require('./guard').Guard)(watcher);
+ // WATCHER_CHECKUP=0 turns the three-hourly overall check off.
+ if(process.env.WATCHER_CHECKUP!=='0')watcher.checkup=new (require('./checkup').Checkup)(watcher);
  watcher.run({onError:e=>process.stderr.write('[watcher] '+(e.code||e.message)+'\n')})
   .then(()=>process.exit(0),e=>{process.stderr.write(String(e)+'\n');process.exit(1);});
 }
