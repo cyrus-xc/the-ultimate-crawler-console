@@ -141,7 +141,10 @@ test('BiliAdapter collects post.metrics (plays/likes/coins/collects/comments/sha
   assert.equal(prof.results[0].payload.data.followers, 98000);
   assert.equal(prof.results[0].payload.data.nickname, '测试UP主');
 
-  // 3. profile.posts with published_after filter
+  // 3. profile.posts with published_after filter: not offered (Bilibili refuses it), the adapter itself works
+  const offered = store.devices().find(d => d.id === 'headless:bili').capabilities;
+  assert.deepEqual(offered.map(c => c.operation).sort(), ['link.resolve', 'post.detail', 'post.metrics', 'profile.get']);
+  store.register({id: 'headless:bili', kind: 'headless', capabilities: [...offered, {platform: 'bili', operation: 'profile.posts'}]});
   const posts = await execRequest(store, worker, {
     idempotency_key: 'bili-posts-1',
     platform: 'bili',

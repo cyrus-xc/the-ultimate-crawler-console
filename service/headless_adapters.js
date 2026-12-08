@@ -9,7 +9,9 @@ const HEADLESS_SPECS = [
     platform: 'bili',
     envFlag: 'CRAWLER_BILI_ENABLED',
     Adapter: BiliAdapter,
-    operations: ['profile.get', 'profile.posts', 'post.detail', 'post.metrics', 'link.resolve'],
+    // No profile.posts: Bilibili refuses an anonymous video list (RATE_LIMITED, 2026-12-09), and the
+    // refusal takes the whole device out. The adapter can read it once there is an allowed way.
+    operations: ['profile.get', 'post.detail', 'post.metrics', 'link.resolve'],
   },
   {
     id: 'headless:youtube',
