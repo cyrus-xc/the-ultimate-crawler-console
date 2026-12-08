@@ -105,8 +105,9 @@ test('the record shows each failure with its screen and what came before and aft
  assert.equal(e.latest[0].next.result,'ok');assert.match(e.latest[0].recorded_on_screen,/control_miss.*全部/);assert.match(e.device,/OPPO/);
 });
 
-const usable=spawnSync('bwrap',['--ro-bind','/','/','--unshare-all','true']).status===0;
-test('tests run without network, home, host sockets or a writable .git',{skip:!usable&&'bwrap is not usable here'},t=>{
+// Not inside that sandbox: the suite also runs there, before and after a change.
+const usable=!process.env.CRAWLER_FIX_SANDBOX&&spawnSync('bwrap',['--ro-bind','/','/','--unshare-all','true']).status===0;
+test('tests run without network, home, host sockets or a writable .git',{skip:!usable&&'bwrap is not usable here, or this is the sandbox'},t=>{
  const f=setup(t),box=sandbox(f.repo,f.tree);
  f.put('test/probe.js',`const fs=require('fs'),net=require('net'),out={home:fs.existsSync(${JSON.stringify(os.homedir())}),run:fs.existsSync('/run'),env:Object.keys(process.env).sort().join()};
 try{fs.appendFileSync('.git/config','x');out.git=true;}catch{out.git=false;}

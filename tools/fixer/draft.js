@@ -71,7 +71,7 @@ function sandbox(repo,tree){
  const box=['--ro-bind','/usr','/usr','--ro-bind','/etc','/etc','--symlink','usr/bin','/bin','--symlink','usr/lib','/lib','--symlink','usr/lib','/lib64','--symlink','usr/bin','/sbin','--dev','/dev','--proc','/proc','--tmpfs','/tmp',
   '--bind',tree,tree,'--ro-bind',path.join(tree,'.git'),path.join(tree,'.git'),...ro.flatMap(([a,b])=>['--ro-bind',a,b]),'--unshare-all','--die-with-parent','--new-session','--chdir',tree,'--clearenv',
   // The last three as in tools/test.cjs, for test files that are run by themselves.
-  '--setenv','PATH','/usr/bin','--setenv','HOME','/tmp','--setenv','TZ','Asia/Shanghai','--setenv','XHS_RAW_EVIDENCE_ROOT','/tmp/raw','--setenv','ENABLE_TIKHUB_NETWORK','0','--setenv','ENABLE_LLM_NETWORK','0',...(venv?['--setenv','PYTHON',path.join(venv,'bin','python')]:[])];
+  '--setenv','PATH','/usr/bin','--setenv','HOME','/tmp','--setenv','TZ','Asia/Shanghai','--setenv','XHS_RAW_EVIDENCE_ROOT','/tmp/raw','--setenv','ENABLE_TIKHUB_NETWORK','0','--setenv','ENABLE_LLM_NETWORK','0','--setenv','CRAWLER_FIX_SANDBOX','1',...(venv?['--setenv','PYTHON',path.join(venv,'bin','python')]:[])];
  return (cmd,timeout=240000)=>{const r=spawnSync('bwrap',[...box,...cmd],{encoding:'utf8',timeout,maxBuffer:64<<20,killSignal:'SIGKILL'});return {ok:r.status===0,out:(r.stdout||'')+(r.stderr||'')};};
 }
 // A test runs inside the copy and could leave a link there, for the file or for
@@ -236,6 +236,9 @@ async function main(){
  const db=new (require('better-sqlite3'))(path.join(runtime,'queue.db'),{readonly:true,fileMustExist:true});
  const id=`${stamp(now).slice(0,16).replace(/[-:]/g,'').replace(' ','-')}-${request.failure}`;
  const report=await draft({repo,db,inputs:path.join(runtime,'input-log'),request,out:path.join(dir,id),ask:localAsk(source),served:served.name||null,now});
+ // Our own suite fails in the sandbox: no draft can be judged. The request stays
+ // open and the failed job shows in the three-hourly check.
+ if(report.status==='base_failing'){fs.rmSync(path.join(dir,id),{recursive:true,force:true});throw Error('the test suite fails in the sandbox before any change: '+report.reason);}
  // A model that went away did not answer: the request stays open.
  if(report.status!=='model_unavailable'){state.done={...state.done,[request.at+':'+request.failure]:{at:now,id,status:report.status}};fs.writeFileSync(file+'.tmp',JSON.stringify(state),{mode:0o600});fs.renameSync(file+'.tmp',file);}
  process.stdout.write(`${id}: ${report.status}${report.reason?' ('+report.reason+')':''}\n`);

@@ -17,9 +17,9 @@ const FOOD_TARGET=50;        // profiles a food session reads (food-creator-dail
 const SERVICES={'ultimate-crawler.service':'the crawler itself','crawler-feishu-bridge.service':'the Feishu approval cards and buttons'};
 const TIMERS={'food-creator-daily-am.timer':'the morning food creator session','food-creator-daily-pm.timer':'the afternoon food creator session',
  'food-creator-daily-eve.timer':'the evening food creator session','food-catalog-refresh.timer':'the food catalog refresh','crawler-posts-tick.timer':'post drafting',
- 'campaign-posts-check.timer':'the campaign post check','post-cover-sweep.timer':'the post cover check'};
+ 'campaign-posts-check.timer':'the campaign post check','post-cover-sweep.timer':'the post cover check','crawler-fix-draft.timer':'the fix drafts'};
 const JOBS={'food-creator-daily@am.service':'the morning food creator session','food-creator-daily@pm.service':'the afternoon food creator session',
- 'food-creator-daily@eve.service':'the evening food creator session','food-catalog-refresh.service':'the food catalog refresh','crawler-posts-tick.service':'post drafting'};
+ 'food-creator-daily@eve.service':'the evening food creator session','food-catalog-refresh.service':'the food catalog refresh','crawler-posts-tick.service':'post drafting','crawler-fix-draft.service':'the fix drafts'};
 const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web','web:douyin:default':'Douyin web'};
 const nameOf=id=>NAMES[id]||id;
 const parse=text=>{try{return JSON.parse(text);}catch{return null;}};
