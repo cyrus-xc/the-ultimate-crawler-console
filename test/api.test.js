@@ -16,7 +16,13 @@ test('authenticated submit, poll, results, events, and cancel',async t=>{
 test('rejects missing credentials and direct browser origins without exposing request secrets',async t=>{
   const {url}=await setup(t);assert.equal((await fetch(url+'/v1/devices')).status,401);assert.equal((await fetch(url+'/v1/devices',{headers:{...headers,origin:'http://malicious'}})).status,403);
   const bad=await fetch(url+'/v1/requests',{method:'POST',headers,body:'secret malformed payload'});assert.equal(bad.status,400);assert.ok(!(await bad.text()).includes('secret'));
-  const health=await (await fetch(url+'/health')).json();assert.equal(health.live_adapters,false);
+  const health=await (await fetch(url+'/health')).json();
+  assert.equal(health.live_adapters,false);
+  assert.equal(health.status,'ok');
+  assert.equal(health.db_user_version,6);
+  assert.match(health.git_commit,/^[0-9a-f]{7,}$/);
+  assert.ok(typeof health.branch==='string'&&health.branch.length>0);
+  assert.ok(Number.isFinite(Date.parse(health.started_at)));
 });
 test('request ownership enforced before lookup results',async t=>{
   const {url,store}=await setup(t);const r=store.submit(request,'other');assert.equal((await fetch(url+'/v1/requests/'+r.id+'/results',{headers})).status,404);

@@ -2,9 +2,16 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const {execFileSync} = require('node:child_process');
 const {timingSafeEqual} = require('node:crypto');
 const {Store} = require('./store');
 const {problem,VERSION,OPERATIONS} = require('./contract');
+function readBuildInfo(repoRoot=path.resolve(__dirname,'..'),env=process.env){
+  const git=args=>{try{return execFileSync('git',args,{cwd:repoRoot,encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:2000}).trim()||null;}catch{return null;}};
+  const git_commit=(env.CRAWLER_GIT_COMMIT||'').trim()||git(['rev-parse','--short','HEAD']);
+  const branch=(env.CRAWLER_GIT_BRANCH||'').trim()||git(['rev-parse','--abbrev-ref','HEAD']);
+  return {git_commit,branch,started_at:new Date().toISOString()};
+}
 function authenticated(req,token) {
   const supplied=Buffer.from(req.headers.authorization || ''), expected=Buffer.from('Bearer '+token);
   return supplied.length===expected.length && timingSafeEqual(supplied,expected);
@@ -25,7 +32,7 @@ function restoreModeIn(store,id,before){
  if(left!==null&&left<=0)return store.modes.set(id,{mode:'mixed'});
  return store.modes.set(id,{mode:before.mode,projects:before.projects,topics:before.topics,...(left?{hours:left}:{})});
 }
-function createServer({store,token,scope='pipeline',gateway=null,inventory=null,scheduler=null,barrier=null,displays=null,provisioner=null,connectionRecovery=null,warmup=null,pacer=null,webActivity=null,phoneUtility=require('./phone_utilities').phoneUtility,linkUtility=require('./phone_utilities').linkUtility}) {
+function createServer({store,token,scope='pipeline',gateway=null,inventory=null,scheduler=null,barrier=null,displays=null,provisioner=null,connectionRecovery=null,warmup=null,pacer=null,webActivity=null,buildInfo=readBuildInfo(),phoneUtility=require('./phone_utilities').phoneUtility,linkUtility=require('./phone_utilities').linkUtility}) {
   if(typeof token!=='string'||token.length<32)throw problem('SERVICE_TOKEN_REQUIRED',500);
   const discovery=new (require('./discovery_sessions').DiscoverySessions)({store,adapters:scheduler?.worker?.adapters||new Map(),gateway,yieldWarmup:warmup?id=>warmup.yieldDevice(id):null});
   const restoreMode=(id,before)=>{try{restoreModeIn(store,id,before);}catch{}};
@@ -46,7 +53,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
     const send=(status,value)=>{res.writeHead(status);res.end(JSON.stringify(value));};
     try {
       const url=new URL(req.url,'http://127.0.0.1');
-      if(url.pathname==='/health'&&req.method==='GET')return send(200,{status:'ok',schema_version:VERSION,live_adapters:!!scheduler?.worker?.adapters?.size,scheduler:!!scheduler,device_gateway:!!gateway});
+      if(url.pathname==='/health'&&req.method==='GET')return send(200,{status:'ok',schema_version:VERSION,db_user_version:store.db.pragma('user_version',{simple:true}),git_commit:buildInfo?.git_commit??null,branch:buildInfo?.branch??null,started_at:buildInfo?.started_at??null,live_adapters:!!scheduler?.worker?.adapters?.size,scheduler:!!scheduler,device_gateway:!!gateway});
       if(req.headers.origin)throw problem('DIRECT_BROWSER_ACCESS_DENIED',403);
       if(!authenticated(req,token))throw problem('UNAUTHORIZED',401);
       if(url.pathname==='/v1/capabilities'&&req.method==='GET')return send(200,{operations:OPERATIONS,devices:store.devices().map(d=>({device_id:d.id,capabilities:d.capabilities}))});
@@ -303,5 +310,5 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
   server.drainDesktop=async()=>{await discovery.close();await Promise.all([...desktopActions.values()].map(async active=>{await active.adapter.close();await active.promise.catch(()=>{});}));};
   return server;
 }
-module.exports={createServer};
+module.exports={createServer,readBuildInfo};
 if(require.main===module)require('./main').run();

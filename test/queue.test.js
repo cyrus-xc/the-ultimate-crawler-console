@@ -105,11 +105,18 @@ test('each phone gets a stable distinct clipboard port for simultaneous Unicode 
  const s=setup(t);phone(s,1);phone(s,2);const first=s.devices();assert.notEqual(first[0].clipboard_port,first[1].clipboard_port);phone(s,1);assert.equal(s.devices()[0].clipboard_port,first[0].clipboard_port);
 });
 
-test('v1 database gains stable phone ports without deleting device state',t=>{
+test('v1 database gains stable phone ports and role without deleting device state',t=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'crawler-upgrade-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));const file=path.join(dir,'queue.db');
  const Database=require('better-sqlite3'),old=new Database(file);old.exec(`CREATE TABLE devices(id TEXT PRIMARY KEY,kind TEXT NOT NULL,serial TEXT,capabilities TEXT NOT NULL,health TEXT NOT NULL,faults TEXT NOT NULL DEFAULT '{}',generation INTEGER NOT NULL DEFAULT 0,quarantined INTEGER NOT NULL DEFAULT 0);
  INSERT INTO devices(id,kind,serial,capabilities,health,quarantined) VALUES ('phone','android','serial','[]','unavailable',1); PRAGMA user_version=1;`);old.close();
- const s=new Store(file);t.after(()=>s.close());assert.equal(s.devices()[0].health,'unavailable');assert.equal(s.devices()[0].quarantined,1);assert.equal(s.devices()[0].clipboard_port,38617);assert.equal(s.db.pragma('user_version',{simple:true}),5);
+ const s=new Store(file);t.after(()=>s.close());assert.equal(s.devices()[0].health,'unavailable');assert.equal(s.devices()[0].quarantined,1);assert.equal(s.devices()[0].clipboard_port,38617);assert.equal(s.devices()[0].role,'crawler');assert.equal(s.db.pragma('user_version',{simple:true}),6);
+});
+
+test('v5 database with existing devices.role column migrates idempotently to v6',t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'crawler-upgrade-v5-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));const file=path.join(dir,'queue.db');
+ const Database=require('better-sqlite3'),old=new Database(file);old.exec(`CREATE TABLE devices(id TEXT PRIMARY KEY,kind TEXT NOT NULL,serial TEXT,clipboard_port INTEGER,capabilities TEXT NOT NULL,health TEXT NOT NULL,faults TEXT NOT NULL DEFAULT '{}',generation INTEGER NOT NULL DEFAULT 0,quarantined INTEGER NOT NULL DEFAULT 0,role TEXT NOT NULL DEFAULT 'crawler');
+ INSERT INTO devices(id,kind,serial,clipboard_port,capabilities,health,role) VALUES ('phone','android','serial',38617,'[]','ready','nurture'); PRAGMA user_version=5;`);old.close();
+ const s=new Store(file);t.after(()=>s.close());assert.equal(s.devices()[0].role,'nurture');assert.equal(s.db.pragma('user_version',{simple:true}),6);
 });
 
 test('business decisions are checkpoint-bound, idempotent and preserve paused unit state',t=>{

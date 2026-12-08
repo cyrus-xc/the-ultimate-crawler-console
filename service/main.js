@@ -9,6 +9,7 @@ async function start({env=process.env,listen=true}={}){
  const {LegacyBarrier}=require('./legacy_barrier');
  const barrier=new LegacyBarrier(deviceControl?env.CRAWLER_LEGACY_ANDROID_LOCK_DIR:root,root);
  await barrier.acquire();
+ require('../adapters/xhs-web/adapter').cleanupStaleSessionDirs(root);
  let store,gateway,inventory,scheduler,server,closing,displays,desktop,registrationTimer,provisioner,connectionRecovery,warmup,webActivity,pacer=null;
  const close=()=>{
   if(closing)return closing;

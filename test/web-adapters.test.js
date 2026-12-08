@@ -1,6 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),http=require('node:http');
-const {XhsWebAdapter,nativeRequest}=require('../adapters/xhs-web/adapter');const {DouyinWebAdapter}=require('../adapters/douyin-web/adapter');const {Store}=require('../service/store');const {registerWebAdapters}=require('../service/web_adapters');
+const {XhsWebAdapter,nativeRequest,cleanupStaleSessionDirs}=require('../adapters/xhs-web/adapter');const {DouyinWebAdapter}=require('../adapters/douyin-web/adapter');const {Store}=require('../service/store');const {registerWebAdapters}=require('../service/web_adapters');
 function claim(operation='post.detail',params={}){return {device_id:'web:xhs:default',target:operation.startsWith('profile')?{user_id:'a'.repeat(24)}:operation==='search.posts'?{keyword:'测试'}:{post_id:'a'.repeat(24)},payload:{platform:'xiaohongshu',operation,params,limits:{max_pages:3,execution_timeout_seconds:60},cache:{mode:'refresh'}}};}
 function context(c){const pages=[];return {claim:c,resume:{seen_ids:[],binding:'test',cursor:null},signal:new AbortController().signal,guard(){},input:async fn=>fn(),commit:p=>pages.push(p),waitForDecision:async()=> 'continue',pages};}
 test('web registration uses exactly one isolated instance per platform and opt-in only',()=>{const s=new Store(':memory:');assert.equal(registerWebAdapters(s,{env:{}}).size,0);const a=registerWebAdapters(s,{env:{CRAWLER_XHS_WEB_ENABLED:'true',CRAWLER_DOUYIN_WEB_ENABLED:'true'}});assert.deepEqual([...a.keys()],['web:xhs:default','web:douyin:default']);assert.notEqual(a.values().next().value,[...a.values()][1]);s.close();});
@@ -56,4 +56,48 @@ test('INVALID_BUDGET is an item failure and leaves Web eligible for the next req
  assert.equal(s.request(request.id).state,'failed');assert.equal(s.request(request.id).units[0].error.scope,'item');
  assert.equal(s.devices()[0].health,'ready');assert.deepEqual(s.devices()[0].faults,{});assert.equal(s.devices()[0].owner,null);
  s.submit({...input,idempotency_key:'next-valid',params:{native_request:{comments:false,target:50,seconds:45}}});assert.ok(s.claim());
+});
+
+test('cleanupStaleSessionDirs removes dead/orphan xhs-session-* dirs while keeping live PIDs, keepDirs, and non-session dirs',t=>{
+ const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'crawler-session-cleanup-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const deadDir=path.join(root,'xhs-session-dead01');
+ const emptyDir=path.join(root,'xhs-session-empty2');
+ const liveDir=path.join(root,'xhs-session-live03');
+ const keptDir=path.join(root,'xhs-session-kept04');
+ const otherDir=path.join(root,'browser');
+ for(const d of [deadDir,emptyDir,liveDir,keptDir,otherDir])fs.mkdirSync(d);
+ fs.writeFileSync(path.join(deadDir,'ready.json'),JSON.stringify({pid:999999,port:40001}));
+ fs.writeFileSync(path.join(liveDir,'ready.json'),JSON.stringify({pid:process.pid,port:40002}));
+ const removed=cleanupStaleSessionDirs(root,{keepDirs:new Set([keptDir]),isPidAlive:pid=>pid===process.pid});
+ assert.deepEqual(removed.sort(),[deadDir,emptyDir].sort());
+ assert.equal(fs.existsSync(deadDir),false);
+ assert.equal(fs.existsSync(emptyDir),false);
+ assert.equal(fs.existsSync(liveDir),true);
+ assert.equal(fs.existsSync(keptDir),true);
+ assert.equal(fs.existsSync(otherDir),true);
+});
+
+test('XhsWebAdapter removes its xhs-session-* temp dir on startup failure and unexpected child exit',async t=>{
+ const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),net=require('node:net'),{spawn}=require('node:child_process');
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'crawler-xhs-leak-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const xdg=path.join(root,'xdg');fs.mkdirSync(xdg);
+ const sock=path.join(xdg,'wayland-9');
+ const srv=net.createServer();await new Promise(r=>srv.listen(sock,r));t.after(()=>new Promise(r=>srv.close(r)));
+ const fakeBin=path.join(root,'fake-bin');fs.writeFileSync(fakeBin,'#!/bin/sh\nexit 1\n');fs.chmodSync(fakeBin,0o755);
+ const env={CRAWLER_RUNTIME_DIR:root,XDG_RUNTIME_DIR:xdg,CRAWLER_WAYLAND_DISPLAY:'wayland-9',XHS_CRAWLER_BIN:fakeBin};
+ // Case 1: immediate exit during startup -> XHS_SESSION_START_FAILED, zero leftover dirs
+ const a1=new XhsWebAdapter({env,spawnProcess:()=>spawn(process.execPath,['-e','process.exit(1)'],{stdio:'ignore'})});
+ await assert.rejects(a1.ensure(),{code:'XHS_SESSION_START_FAILED'});
+ assert.deepEqual(fs.readdirSync(root).filter(n=>n.startsWith('xhs-session-')),[]);
+ // Case 2: starts up cleanly, then crashes on its own -> dir cleaned up automatically on child close
+ const a2=new XhsWebAdapter({env,spawnProcess:(_bin,_args,opts)=>spawn(process.execPath,['-e',`const fs=require('node:fs');fs.writeFileSync(process.env.XHS_SESSION_READY,JSON.stringify({pid:process.pid,port:45678}));setTimeout(()=>process.exit(0),120);`],{env:opts.env,stdio:'ignore'})});
+ const sess=await a2.ensure();
+ assert.equal(fs.existsSync(sess.dir),true);
+ await sess.closed;
+ assert.equal(fs.existsSync(sess.dir),false);
+ assert.equal(a2.session,null);
+ assert.deepEqual(fs.readdirSync(root).filter(n=>n.startsWith('xhs-session-')),[]);
 });

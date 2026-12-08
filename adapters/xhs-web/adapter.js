@@ -19,19 +19,50 @@ function nativeRequest(claim){
  return q;
 }
 function checkpoint(ctx,version,seen,decision){return {binding:ctx.resume.binding,device_id:ctx.claim.device_id,adapter_version:version,cursor:null,seen_ids:[...seen],...(decision?{decision}:{})};}
+function defaultIsPidAlive(pid){
+ if(!Number.isInteger(pid)||pid<=0)return false;
+ try{process.kill(pid,0);return true;}catch(e){return e.code==='EPERM';}
+}
+function cleanupStaleSessionDirs(root,{keepDirs=new Set(),isPidAlive=defaultIsPidAlive}={}){
+ const removed=[];let entries;
+ try{entries=fs.readdirSync(root);}catch{return removed;}
+ const keep=new Set([...keepDirs].map(d=>path.resolve(d)));
+ for(const name of entries){
+  if(!/^xhs-session-[A-Za-z0-9_-]+$/.test(name))continue;
+  const full=path.resolve(root,name);
+  if(keep.has(full))continue;
+  let stat;try{stat=fs.lstatSync(full);}catch{continue;}
+  if(!stat.isDirectory()||stat.isSymbolicLink())continue;
+  let alive=false;
+  try{
+   const ready=JSON.parse(fs.readFileSync(path.join(full,'ready.json'),'utf8'));
+   if(isPidAlive(ready?.pid))alive=true;
+  }catch{/* missing or unreadable ready.json */}
+  if(alive)continue;
+  try{fs.rmSync(full,{recursive:true,force:true});removed.push(full);}catch{}
+ }
+ return removed;
+}
 class XhsWebAdapter{
  constructor({env=process.env,spawnProcess=spawn}={}){this.env={...env};this.spawnProcess=spawnProcess;this.version='xhs-web-queue-v1';this.session=null;this.starting=null;}
  async ensure(){
   if(this.closing)await this.closing;
   if(this.session&&!this.session.exited)return this.session;if(this.starting)return this.starting;
+  if(this.session?.exited){try{fs.rmSync(this.session.dir,{recursive:true,force:true});}catch{}this.session=null;}
   this.starting=(async()=>{
    if(!this.env.XHS_CRAWLER_BIN||!fs.existsSync(this.env.XHS_CRAWLER_BIN))throw error('XHS_CRAWLER_BINARY_MISSING');
    const display=this.env.CRAWLER_WAYLAND_DISPLAY,desktop=path.join(this.env.XDG_RUNTIME_DIR||'/run/user/'+process.getuid(),display||'');if(!/^wayland-[0-9]+$/.test(display||'')||!fs.existsSync(desktop)||!fs.statSync(desktop).isSocket())throw error('HIDDEN_DESKTOP_UNAVAILABLE');
    const root=path.resolve(this.env.CRAWLER_RUNTIME_DIR||'runtime');fs.mkdirSync(root,{recursive:true,mode:0o700});const dir=fs.mkdtempSync(path.join(root,'xhs-session-')),ready=path.join(dir,'ready.json'),token=randomBytes(32).toString('hex');
-   const child=this.spawnProcess(this.env.XHS_CRAWLER_BIN,['serve'],{env:{...this.env,XHS_SESSION_READY:ready,XHS_SESSION_TOKEN:token,XHS_CRAWLER_TABS:'1',XHS_CRAWLER_HEADFUL:'true',XHS_BROWSER_CLASS:'ultimate-crawler-xhs',XHS_CRAWLER_DEBUG_LOG:this.env.XHS_WEB_DEBUG_LOG||'',WAYLAND_DISPLAY:this.env.CRAWLER_WAYLAND_DISPLAY||this.env.WAYLAND_DISPLAY,DISPLAY:''},stdio:this.env.XHS_STDIO==='inherit'?['ignore','inherit','inherit']:['ignore','ignore','ignore'],detached:process.platform!=='win32'});
-   const session={child,dir,token,exited:false};session.closed=new Promise(resolve=>{child.once('error',()=>{session.exited=true;resolve();});child.once('close',()=>{session.exited=true;resolve();});});this.session=session;
-   for(let n=0;n<200;n++){if(session.exited)throw error('XHS_SESSION_START_FAILED');if(fs.existsSync(ready)){const data=JSON.parse(fs.readFileSync(ready));if(data.pid!==child.pid||!Number.isInteger(data.port))throw error('XHS_SESSION_READY_INVALID');session.port=data.port;return session;}await pause(50);}
-   await this.close();throw error('XHS_SESSION_START_TIMEOUT');
+   const removeDir=()=>{try{fs.rmSync(dir,{recursive:true,force:true});}catch{}};
+   let child;
+   try{
+    child=this.spawnProcess(this.env.XHS_CRAWLER_BIN,['serve'],{env:{...this.env,XHS_SESSION_READY:ready,XHS_SESSION_TOKEN:token,XHS_CRAWLER_TABS:'1',XHS_CRAWLER_HEADFUL:'true',XHS_BROWSER_CLASS:'ultimate-crawler-xhs',XHS_CRAWLER_DEBUG_LOG:this.env.XHS_WEB_DEBUG_LOG||'',WAYLAND_DISPLAY:this.env.CRAWLER_WAYLAND_DISPLAY||this.env.WAYLAND_DISPLAY,DISPLAY:''},stdio:this.env.XHS_STDIO==='inherit'?['ignore','inherit','inherit']:['ignore','ignore','ignore'],detached:process.platform!=='win32'});
+   }catch(err){removeDir();throw err;}
+   const session={child,dir,token,exited:false};session.closed=new Promise(resolve=>{const onExit=()=>{session.exited=true;removeDir();if(this.session===session)this.session=null;resolve();};child.once('error',onExit);child.once('close',onExit);});this.session=session;
+   try{
+    for(let n=0;n<200;n++){if(session.exited)throw error('XHS_SESSION_START_FAILED');if(fs.existsSync(ready)){let data;try{data=JSON.parse(fs.readFileSync(ready,'utf8'));}catch{throw error('XHS_SESSION_READY_INVALID');}if(data.pid!==child.pid||!Number.isInteger(data.port))throw error('XHS_SESSION_READY_INVALID');session.port=data.port;return session;}await pause(50);}
+    throw error('XHS_SESSION_START_TIMEOUT');
+   }catch(err){await this.close();removeDir();throw err;}
   })();try{return await this.starting;}finally{this.starting=null;}
  }
  request(session,route,body,signal){return new Promise((resolve,reject)=>{const data=JSON.stringify(body);const req=http.request({hostname:'127.0.0.1',port:session.port,path:route,method:'POST',headers:{Authorization:'Bearer '+session.token,'Content-Type':'application/json','Content-Length':Buffer.byteLength(data)},signal},res=>{if(res.statusCode!==200){res.resume();reject(error('XHS_SESSION_PROTOCOL'));}else resolve(res);});req.on('error',()=>reject(error(signal?.aborted?'STOP_REQUESTED':'XHS_SESSION_UNAVAILABLE')));req.end(data);});}
@@ -91,4 +122,4 @@ class XhsWebAdapter{
  async close(){if(this.closing)return this.closing;this.closing=this.closeOwned();try{return await this.closing;}finally{this.closing=null;}}
  async closeOwned(){if(this.shareChild){const child=this.shareChild;await new Promise(r=>{child.once('close',r);child.kill('SIGTERM');});}const s=this.session;if(!s)return;this.session=null;if(!s.exited){s.child.kill('SIGTERM');const timer=setTimeout(()=>{try{if(process.platform!=='win32')process.kill(-s.child.pid,'SIGKILL');else s.child.kill('SIGKILL');}catch{}},5000);await s.closed;clearTimeout(timer);}fs.rmSync(s.dir,{recursive:true,force:true});}
 }
-module.exports={XhsWebAdapter,nativeRequest,checkpoint,error};
+module.exports={XhsWebAdapter,nativeRequest,checkpoint,error,cleanupStaleSessionDirs};

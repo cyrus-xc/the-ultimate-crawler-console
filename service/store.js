@@ -6,7 +6,7 @@ const TERMINAL = new Set(['succeeded','partial','failed','cancelled']);
 const {RawEvidenceStore}=require('./raw_evidence');
 const {persistResult}=require('./result_evidence');
 const parse = value => value == null ? null : JSON.parse(value);
-const SCHEMA_VERSION=5;
+const SCHEMA_VERSION=6;
 // UI-observation failures that leave a phone unavailable without a platform or
 // transport fault. Manual repair may restore them after an idle check.
 // Transient phone failures a guarded connection repair may return to service:
@@ -54,7 +54,8 @@ class Store {
       CREATE TABLE IF NOT EXISTS units(id TEXT PRIMARY KEY,request_id TEXT NOT NULL REFERENCES requests(id),target TEXT NOT NULL,
         state TEXT NOT NULL,checkpoint TEXT,error TEXT,started INTEGER);
       CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,kind TEXT NOT NULL,serial TEXT,clipboard_port INTEGER,capabilities TEXT NOT NULL,
-        health TEXT NOT NULL,faults TEXT NOT NULL DEFAULT '{}',generation INTEGER NOT NULL DEFAULT 0,quarantined INTEGER NOT NULL DEFAULT 0);
+        health TEXT NOT NULL,faults TEXT NOT NULL DEFAULT '{}',generation INTEGER NOT NULL DEFAULT 0,quarantined INTEGER NOT NULL DEFAULT 0,
+        role TEXT NOT NULL DEFAULT 'crawler');
       CREATE UNIQUE INDEX IF NOT EXISTS device_serial ON devices(serial) WHERE serial IS NOT NULL;
       CREATE TABLE IF NOT EXISTS leases(device_id TEXT PRIMARY KEY REFERENCES devices(id),token TEXT UNIQUE NOT NULL,owner TEXT NOT NULL,
         generation INTEGER NOT NULL,expires INTEGER NOT NULL,attempt_id TEXT);
@@ -77,6 +78,7 @@ class Store {
         if(!this.db.prepare('PRAGMA table_info(decisions)').all().some(c=>c.name===name))this.db.exec(`ALTER TABLE decisions ADD COLUMN ${name} ${type}`);
       }
       if(!this.db.prepare('PRAGMA table_info(devices)').all().some(c=>c.name==='clipboard_port'))this.db.exec('ALTER TABLE devices ADD COLUMN clipboard_port INTEGER');
+      if(!this.db.prepare('PRAGMA table_info(devices)').all().some(c=>c.name==='role'))this.db.exec("ALTER TABLE devices ADD COLUMN role TEXT NOT NULL DEFAULT 'crawler'");
       if(!this.db.prepare('PRAGMA table_info(requests)').all().some(c=>c.name==='queued_at')){
         this.db.exec('ALTER TABLE requests ADD COLUMN queued_at INTEGER NOT NULL DEFAULT 0; UPDATE requests SET queued_at=created');
       }
