@@ -13,11 +13,8 @@ const caps=[{platform:'xiaohongshu',operation:'profile.posts'},{platform:'xiaoho
 
 function setup(t,{advice='VERDICT: ok\nWHY: Normal browsing.\nSUGGEST: none',serviceUp=true}={}){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'guard-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
- const runtime=path.join(dir,'runtime'),analysis=path.join(dir,'analysis');
- fs.mkdirSync(path.join(runtime,'input-log'),{recursive:true});fs.mkdirSync(path.join(analysis,'runtime'),{recursive:true});fs.mkdirSync(path.join(analysis,'core','llm'),{recursive:true});
- fs.writeFileSync(path.join(analysis,'runtime','llm-settings.json'),JSON.stringify({pipeline:'x',agent:'x'}));
- fs.writeFileSync(path.join(analysis,'core','llm','sources.json'),JSON.stringify({x:{provider:'local',model:'M',base_url:'http://127.0.0.1:18199'}}));
- fs.writeFileSync(path.join(analysis,'.env'),'FEISHU_APP_ID=app\nPIPELINE_AGENT_APP_SECRET=secret\nFEISHU_CHAT_ID=chat\n');
+ const runtime=path.join(dir,'runtime'),env={FEISHU_APP_ID:'app',PIPELINE_AGENT_APP_SECRET:'secret',FEISHU_CHAT_ID:'chat'};
+ fs.mkdirSync(path.join(runtime,'input-log'),{recursive:true});
  let now=START;
  const store=new Store(path.join(runtime,'queue.db'),{now:()=>now});
  store.register({id:PHONE,kind:'android',serial:'p',capabilities:caps});
@@ -34,7 +31,7 @@ function setup(t,{advice='VERDICT: ok\nWHY: Normal browsing.\nSUGGEST: none',ser
   return {ok:true,json:async()=>json};
  };
  const watcher=()=>{
-  const w=new Watcher({runtime,analysisRoot:analysis,now:()=>now,fetchImpl,service:{url:'http://svc',token:'k'}});
+  const w=new Watcher({runtime,env,now:()=>now,fetchImpl,service:{url:'http://svc',token:'k'}});
   w.guard=new Guard(w,{profile:{android:{gap_s:{median:8},rate:{ops:['profile.get','profile.posts'],per_hour:60,spread:[0.4,1.6]}}}});
   return w;
  };

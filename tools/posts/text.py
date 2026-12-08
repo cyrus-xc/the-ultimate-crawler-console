@@ -10,28 +10,22 @@ import random
 import re
 import urllib.error
 import urllib.request
-from pathlib import Path
 
 from . import validate
 from .themes import context
 
-SOURCES = Path.home() / 'Development/xhs-analysis/core/llm/sources.json'
-SOURCE_ID = 'local-auto'  # the local model proxy: whatever model hpc serves (xhs-analysis core/llm/local_proxy.py)
+MODEL_URL = 'http://127.0.0.1:18199'  # the local model proxy: whatever model hpc serves
 
 
 class LLMUnavailable(Exception):
     pass
 
 
-def llm_config(sources=SOURCES, source_id=SOURCE_ID):
-    try:
-        src = json.loads(Path(sources).read_text(encoding='utf-8'))[source_id]
-    except (OSError, ValueError, KeyError):
-        src = {'base_url': 'http://127.0.0.1:18199', 'model': 'local'}
-    url = os.environ.get(src.get('url_env') or '', '') or src['base_url']
-    # Reasoning per sources.json, 'none' by default: the qwen3.8 served on 12-04
-    # thinks ~1200 tokens unasked, so a 1200-token draft came back empty.
-    return {'base_url': url.rstrip('/'), 'model': src['model'], 'reasoning_effort': src.get('reasoning_effort') or 'none'}
+def llm_config():
+    # No reasoning by default: the qwen3.8 served on 12-04 thinks ~1200 tokens
+    # unasked, so a 1200-token draft came back empty.
+    return {'base_url': (os.environ.get('LOCAL_LLM_URL') or MODEL_URL).rstrip('/'), 'model': 'local',
+            'reasoning_effort': os.environ.get('LOCAL_LLM_REASONING') or 'none'}
 
 
 def chat(messages, cfg=None, timeout=180):

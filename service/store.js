@@ -574,6 +574,13 @@ class Store {
       this.event(null,'device.recovered',{device_id:id,platform});
     });
   }
+  // The requests that asked for one target, newest first: a client finds what was already read.
+  requestsFor({operation,platform,target,scope,limit=5}){
+    if(!OPERATIONS.includes(operation)||!PLATFORMS.includes(platform)||!identifier(target))throw problem('INVALID_REQUEST');
+    return {requests:this.db.prepare(`SELECT DISTINCT q.id,q.state,q.created FROM requests q JOIN units u ON u.request_id=q.id WHERE q.scope=? AND json_extract(q.payload,'$.operation')=? AND json_extract(q.payload,'$.platform')=?
+      AND coalesce(json_extract(u.target,'$.user_id'),json_extract(u.target,'$.post_id'),json_extract(u.target,'$.keyword'),json_extract(u.target,'$.place_id'),json_extract(u.target,'$.url'))=? ORDER BY q.created DESC LIMIT ?`)
+      .all(scope,operation,platform,target,Math.max(1,Math.min(50,Number(limit)||5)))};
+  }
   results(id,after=0,limit=100){this.request(id);return this.db.prepare('SELECT seq,item_key,payload,attempt_id,unit_id FROM results WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit).map(r=>({...r,payload:parse(r.payload)}));}
   events(id,after=0,limit=100){return this.db.prepare('SELECT seq,type,payload,created FROM events WHERE request_id IS ? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit).map(e=>({...e,payload:parse(e.payload)}));}
   accounts({platform=null,deviceId=null}={}) {

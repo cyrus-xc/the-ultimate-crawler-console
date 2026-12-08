@@ -290,3 +290,17 @@ test('GET /v1/raw-evidence/:observation_id returns verified JSON, JSON pointer s
   assert.equal((await fetch(url + '/v1/raw-evidence/' + '0'.repeat(64), {headers})).status, 404);
   assert.equal((await fetch(url + '/v1/raw-evidence/not-hex', {headers})).status, 400);
 });
+
+test('requests are found by what they asked for, newest first and only in the caller scope', async t => {
+  const {store, url} = await setup(t);
+  const submit = (key, target, operation = 'profile.posts') => store.submit({schema_version: 'crawler.request.v1', idempotency_key: key, platform: 'xiaohongshu', operation, targets: [target]}, 'pipeline').id;
+  let now = 1000; store.now = () => ++now;
+  const first = submit('a', {user_id: 'u1'}), second = submit('b', {user_id: 'u1'}); submit('c', {user_id: 'u2'}); submit('d', {user_id: 'u1'}, 'profile.get');
+  store.submit({schema_version: 'crawler.request.v1', idempotency_key: 'e', platform: 'xiaohongshu', operation: 'profile.posts', targets: [{user_id: 'u1'}]}, 'other');
+  const get = async q => { const r = await fetch(`${url}/v1/requests?${new URLSearchParams(q)}`, {headers}); return [r.status, await r.json()]; };
+  const [status, body] = await get({platform: 'xiaohongshu', operation: 'profile.posts', target: 'u1'});
+  assert.equal(status, 200); assert.deepEqual(body.requests.map(r => r.id), [second, first]);
+  assert.equal((await get({platform: 'xiaohongshu', operation: 'profile.posts', target: 'u1', limit: '1'}))[1].requests.length, 1);
+  assert.equal((await get({platform: 'xiaohongshu', operation: 'nope', target: 'u1'}))[0], 400);
+  assert.equal((await get({platform: 'xiaohongshu', operation: 'profile.posts'}))[0], 400);
+});

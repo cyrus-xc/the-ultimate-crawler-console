@@ -13,6 +13,7 @@
 // wrong draft until the review asked to hold the cause against every fact of the
 // record; then it gave up with the right reason. So a draft is never applied
 // unread.
+const config=require('../settings');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),{spawnSync}=require('node:child_process');
 const {GLOSSARY,PLATFORM_SIGNALS}=require('../watcher/facts');
 const {uiCode}=require('../../service/store');
@@ -230,11 +231,11 @@ async function draft({repo,db,inputs=null,request,out,ask,base='HEAD',now=Date.n
 
 async function main(){
  const repo=path.resolve(__dirname,'..','..'),runtime=path.resolve(process.env.CRAWLER_RUNTIME_DIR||path.join(repo,'runtime')),dir=path.join(runtime,'fix-drafts');
- const analysis=path.resolve(process.env.XHS_ANALYSIS_ROOT||path.join(process.env.HOME||'.','Development','xhs-analysis')),file=path.join(dir,'state.json');
+ const file=path.join(dir,'state.json');
  const now=Date.now(),read=p=>{try{return fs.readFileSync(p,'utf8');}catch{return '';}},state=parse(read(file))||{done:{}};
  const request=nextRequest(read(path.join(runtime,'watcher','code-requests.jsonl')).split('\n').filter(Boolean),state,now);
  if(!request)return;
- const source=require('../watcher/watcher').localSource(analysis);if(!source)return;
+ const source=config.localModel(config.settings());if(!source)return;
  const served=parse(read(path.join(runtime,'watcher','status.json')))?.model||{};if(served.up===false)return;
  const db=new (require('better-sqlite3'))(path.join(runtime,'queue.db'),{readonly:true,fileMustExist:true});
  const id=`${stamp(now).slice(0,16).replace(/[-:]/g,'').replace(' ','-')}-${request.failure}`;

@@ -4,22 +4,16 @@
 //   fleetctl status
 //   fleetctl set <device> <off|crawl|nurture|mixed> [--project NAME]... [--topic WORD]... [--hours N]
 // <device> is a device id or an alias: redmi, gm, web (see ALIASES).
-// Reads CRAWLER_SERVICE_URL / CRAWLER_SERVICE_TOKEN_FILE from the environment
-// or from ~/Development/xhs-analysis/.env.
-const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
+// Finds the service through tools/settings.js (this repository's .env).
+const fs=require('node:fs');
+const config=require('./settings');
 
 const ALIASES={redmi:'android:7e9c701e',gm:'android:c7dee0b3',oneplus:'android:c7dee0b3',web:'web:xhs:default'};
 
-function readEnv(file){
- const env={};
- try{for(const line of fs.readFileSync(file,'utf8').split('\n')){const m=line.match(/^([A-Z0-9_]+)=(.*)$/);if(m)env[m[1]]=m[2].trim().replace(/^"|"$/g,'');}}catch{}
- return env;
-}
 function service(){
- const env={...readEnv(path.join(os.homedir(),'Development/xhs-analysis/.env')),...process.env};
- const file=(env.CRAWLER_SERVICE_TOKEN_FILE||'').replace('$HOME',os.homedir()).replace(/^~(?=\/)/,os.homedir());
- if(!env.CRAWLER_SERVICE_URL||!file)throw new Error('CRAWLER_SERVICE_URL and CRAWLER_SERVICE_TOKEN_FILE are required');
- return {url:env.CRAWLER_SERVICE_URL.replace(/\/$/,''),token:fs.readFileSync(file,'utf8').trim()};
+ const svc=config.service(config.settings());
+ if(!svc)throw new Error('CRAWLER_SERVICE_TOKEN_FILE is required');
+ return {url:svc.url.replace(/\/$/,''),token:svc.token};
 }
 function parse(argv){
  const [command,...rest]=argv,out={command,projects:[],topics:[]};

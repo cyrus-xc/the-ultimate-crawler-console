@@ -136,7 +136,8 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         if(webActivity)for(const kind of ['follow','dm','post'])counts[kind]={done:store.db.prepare("SELECT count(*) n FROM activities WHERE kind=? AND device_id=? AND state='done' AND done_at>=? AND coalesce(json_extract(payload,'$.dry_run'),0)=0").get(kind,id,day).n,
           target:kind==='post'?null:webActivity.target(id,kind,day)};
         const warm=warmup?.latest?.(id);
-        return send(200,{device_id:id,...plan,used_ms:warm?.elapsed_ms??null,counts});
+        const {kinds,fan_follow_min}=webActivity?.settingsFor(id)||{};
+        return send(200,{device_id:id,...plan,used_ms:warm?.elapsed_ms??null,counts,activity:{...(kinds?{kinds}:{}),...(fan_follow_min!==undefined?{fan_follow_min}:{})}});
       }
       if(url.pathname==='/v1/dm/threads'&&req.method==='GET'){
         if(!webActivity)throw problem('ACTIVITY_UNAVAILABLE',503);
@@ -195,6 +196,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
       if(url.pathname==='/v1/discovery-sessions'&&req.method==='POST'){const input=await body(req),controller=new AbortController();const disconnect=()=>{if(!res.writableEnded)controller.abort();};res.once('close',disconnect);try{return send(201,await discovery.open(input,scope,controller.signal));}finally{res.removeListener('close',disconnect);}}
       const discoveryRoute=url.pathname.match(/^\/v1\/discovery-sessions\/([0-9a-f-]+)\/(complete|cancel)$/);
       if(discoveryRoute&&req.method==='POST'){const input=await body(req);return send(200,await (discoveryRoute[2]==='complete'?discovery.complete(discoveryRoute[1],input,scope):discovery.cancel(discoveryRoute[1],scope)));}
+      if(url.pathname==='/v1/requests'&&req.method==='GET'){const q=k=>url.searchParams.get(k)||undefined;return send(200,store.requestsFor({operation:q('operation'),platform:q('platform'),target:q('target'),limit:q('limit'),scope}));}
       if(url.pathname==='/v1/requests'&&req.method==='POST')return send(202,store.submit(await body(req),scope));
       if(url.pathname==='/v1/desktop/close'&&req.method==='POST'){const input=await body(req);if(!['web:xhs:default','web:douyin:default'].includes(input.lease?.device_id))throw problem('WEB_DEVICE_REQUIRED',409);await desktopAction(input.lease,'close');return send(200,{closed:true});}
       if(url.pathname==='/v1/desktop/qr'&&req.method==='POST'){

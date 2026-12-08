@@ -8,11 +8,8 @@ const {createInputLog}=require('../service/input_log');
 function input(extra={}){return {schema_version:'crawler.request.v1',idempotency_key:'w1',platform:'xiaohongshu',operation:'post.detail',effort:'full',targets:[{post_id:'n1'}],...extra};}
 function setup(t,{local=true,reply='트리거: 연속 상세 열기'}={}){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'watcher-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
- const runtime=path.join(dir,'runtime'),analysis=path.join(dir,'analysis');
- fs.mkdirSync(runtime,{recursive:true});fs.mkdirSync(path.join(analysis,'runtime'),{recursive:true});fs.mkdirSync(path.join(analysis,'core','llm'),{recursive:true});
- fs.writeFileSync(path.join(analysis,'runtime','llm-settings.json'),JSON.stringify({pipeline:'x',agent:'x'}));
- fs.writeFileSync(path.join(analysis,'core','llm','sources.json'),JSON.stringify({x:{provider:local?'local':'deepseek',model:'M',base_url:'http://127.0.0.1:18199'}}));
- fs.writeFileSync(path.join(analysis,'.env'),'FEISHU_APP_ID=app\nPIPELINE_AGENT_APP_SECRET=secret\nFEISHU_CHAT_ID=chat\n');
+ const runtime=path.join(dir,'runtime'),env={FEISHU_APP_ID:'app',PIPELINE_AGENT_APP_SECRET:'secret',FEISHU_CHAT_ID:'chat',LOCAL_LLM_URL:local?'http://127.0.0.1:18199':'https://api.deepseek.com'};
+ fs.mkdirSync(runtime,{recursive:true});
  let now=Date.UTC(2026,10,27,8);
  const store=new Store(path.join(runtime,'queue.db'),{now:()=>now});
  store.register({id:'android:p',kind:'android',serial:'p',capabilities:[{platform:'xiaohongshu',operation:'post.detail'}]});
@@ -20,14 +17,14 @@ function setup(t,{local=true,reply='트리거: 연속 상세 열기'}={}){
  const fetchImpl=async(url,options)=>{const body=JSON.parse(options.body||'{}');calls.push({url,body});
   const json=url.includes('tenant_access_token')?{tenant_access_token:'t'}:url.includes('chat/completions')?{choices:[{message:{content:reply}}]}:{code:0};
   return {ok:true,json:async()=>json};};
- return {runtime,analysis,store,calls,fetchImpl,at:v=>{now=v;},now:()=>now};
+ return {runtime,env,store,calls,fetchImpl,at:v=>{now=v;},now:()=>now};
 }
 
 test('a stopped phone list keeps what the screen showed: spinner, list end, scrollable lists',async t=>{
  const f=setup(t,{reply:'{"screen":"","cause":"unknown","why":"no facts explain it"}'});
  const log=createInputLog(path.join(f.runtime,'input-log'),{now:f.now});
  // Logged after the watcher starts: it reads only what is new since then.
- const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
+ const w=new Watcher({runtime:f.runtime,env:f.env,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
  log('android:p',{kind:'ui_blocked',overlay:null,panel:false,loading:true,end:null,lists:[{c:'RecyclerView',id:'com.xingin.xhs:id/list',h:1900}],labels:['Top','Latest']});
  await w.cycle();
  const incident=JSON.parse(fs.readFileSync(path.join(f.runtime,'watcher','incidents.jsonl'),'utf8').trim());
@@ -39,7 +36,7 @@ test('a detection is journaled with its preceding sequence and analysed only by 
  const f=setup(t,{reply:'{"screen":"","cause":"unknown","why":"1 item and 1 swipe before; nothing in the facts explains it"}'});
  const log=createInputLog(path.join(f.runtime,'input-log'),{now:f.now});
  log('android:p',{kind:'swipe',values:[1,2,3,4,400]});
- const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
+ const w=new Watcher({runtime:f.runtime,env:f.env,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
  f.store.submit(input());const claim=f.store.claim();
  f.at(f.now()+20000);f.store.fail(claim,{code:'XHS_ACCESS_RESTRICTED',scope:'platform'});
  await w.cycle();
@@ -49,7 +46,7 @@ test('a detection is journaled with its preceding sequence and analysed only by 
  assert.equal(incident.analysis.cause,'unknown');assert.equal(incident.analysis.by,'model');assert.match(incident.analysis.why,/1 swipe/);
  assert.equal(incident.facts.platform_signal,true);assert.equal(incident.facts.swipes_30min,1);assert.equal(incident.confidence,'low');
  const llm=f.calls.find(c=>c.url.includes('chat/completions'));
- assert.equal(llm.url,'http://127.0.0.1:18199/v1/chat/completions');assert.equal(llm.body.model,'M');
+ assert.equal(llm.url,'http://127.0.0.1:18199/v1/chat/completions');assert.equal(llm.body.model,'local');
  assert.match(fs.readFileSync(path.join(f.runtime,'watcher','journal.md'),'utf8'),/XHS_ACCESS_RESTRICTED/);
  await w.cycle();
  assert.equal(fs.readFileSync(path.join(f.runtime,'watcher','incidents.jsonl'),'utf8').trim().split('\n').length,1,'cursor prevents repeats');
@@ -57,7 +54,7 @@ test('a detection is journaled with its preceding sequence and analysed only by 
 
 test('a metered model is never called; evidence is still recorded',async t=>{
  const f=setup(t,{local:false});
- const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
+ const w=new Watcher({runtime:f.runtime,env:f.env,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
  f.store.submit(input());const claim=f.store.claim();f.store.fail(claim,{code:'VERIFICATION_REQUIRED',scope:'platform'});
  await w.cycle();
  assert.ok(!f.calls.some(c=>c.url.includes('chat/completions')));
@@ -69,7 +66,7 @@ test('a phone needing repair alerts once with @All and the database stays untouc
  const f=setup(t);
  f.store.db.prepare("UPDATE devices SET health='unavailable' WHERE id='android:p'").run();
  const before=fs.statSync(path.join(f.runtime,'queue.db')).mtimeMs;
- const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
+ const w=new Watcher({runtime:f.runtime,env:f.env,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
  await w.cycle();await w.cycle();
  const sent=f.calls.filter(c=>c.url.includes('/im/v1/messages'));
  assert.equal(sent.length,1);assert.match(JSON.parse(sent[0].body.content).text,/<at user_id="all">.*PHONE_NEEDS_REPAIR/s);
@@ -81,7 +78,7 @@ test('daily summary goes out once after 23:30 without @',async t=>{
  const f=setup(t);
  const day=Math.floor((f.now()+8*3600000)/86400000)*86400000-8*3600000;
  f.at(day+23.6*3600000);
- const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
+ const w=new Watcher({runtime:f.runtime,env:f.env,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
  await w.cycle();await w.cycle();
  const sent=f.calls.filter(c=>c.url.includes('/im/v1/messages'));
  assert.equal(sent.length,1);const text=JSON.parse(sent[0].body.content).text;
@@ -91,7 +88,7 @@ test('daily summary goes out once after 23:30 without @',async t=>{
 test('a first start watches from now and ignores earlier failures',async t=>{
  const f=setup(t);
  f.store.submit(input());const claim=f.store.claim();f.store.fail(claim,{code:'XHS_ACCESS_RESTRICTED',scope:'platform'});
- const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
+ const w=new Watcher({runtime:f.runtime,env:f.env,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
  await w.cycle();
  assert.equal(fs.existsSync(path.join(f.runtime,'watcher','incidents.jsonl')),false);
 });
@@ -111,7 +108,7 @@ function fixWatcher(f,repairHealth='ready'){
    return {ok:true,json:async()=>({health:repairHealth})};}
   return f.fetchImpl(url,options);
  };
- const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,now:f.now,fetchImpl,service:{url:'http://127.0.0.1:8790',token:'tok'}});
+ const w=new Watcher({runtime:f.runtime,env:f.env,now:f.now,fetchImpl,service:{url:'http://127.0.0.1:8790',token:'tok'}});
  return {w,repairs,messages:()=>f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content).text)};
 }
 
@@ -253,17 +250,17 @@ test('an App that ended three times in a day rests the phone until 05:00: no ret
 });
 
 test('the shared local model is asked at most six times an hour',async t=>{
- const f=setup(t);const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,now:f.now,fetchImpl:f.fetchImpl});
+ const f=setup(t);const w=new Watcher({runtime:f.runtime,env:f.env,now:f.now,fetchImpl:f.fetchImpl});
  for(let i=0;i<8;i++)await w.ask('s','u');
  assert.equal(f.calls.filter(c=>c.url.includes('chat/completions')).length,6);
  f.at(f.now()+61*60000);await w.ask('s','u');
  assert.equal(f.calls.filter(c=>c.url.includes('chat/completions')).length,7);
 });
 
-test('the watcher asks without reasoning unless sources.json sets it (a thinking model empties short budgets)',async t=>{
- const f=setup(t);const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,now:f.now,fetchImpl:f.fetchImpl});
+test('the watcher asks without reasoning unless LOCAL_LLM_REASONING sets it (a thinking model empties short budgets)',async t=>{
+ const f=setup(t);const w=new Watcher({runtime:f.runtime,env:f.env,now:f.now,fetchImpl:f.fetchImpl});
  await w.ask('s','u');
- fs.writeFileSync(path.join(f.analysis,'core','llm','sources.json'),JSON.stringify({x:{provider:'local',model:'M',base_url:'http://127.0.0.1:18199',reasoning_effort:'low'}}));
+ w.settings.LOCAL_LLM_REASONING='low';
  await w.ask('s','u');
  assert.deepEqual(f.calls.filter(c=>c.url.includes('chat/completions')).map(c=>c.body.reasoning_effort),['none','low']);
 });
@@ -271,7 +268,7 @@ test('the watcher asks without reasoning unless sources.json sets it (a thinking
 test('an unreachable local model is reported once after 10 minutes, and once when it is back',async t=>{
  const f=setup(t);let up=false;
  const fetchImpl=async(url,options={})=>{if(url.endsWith('/v1/models')){if(!up)throw new Error('ECONNREFUSED');return {ok:true,json:async()=>({})};}return f.fetchImpl(url,options);};
- const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,now:f.now,fetchImpl});
+ const w=new Watcher({runtime:f.runtime,env:f.env,now:f.now,fetchImpl});
  const texts=()=>f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content||'{}').text||'');
  await w.modelHealth(f.now());f.at(f.now()+5*60000);await w.modelHealth(f.now());
  assert.equal(texts().length,0,'not before 10 minutes');
@@ -284,7 +281,7 @@ test('an unreachable local model is reported once after 10 minutes, and once whe
 test('a phone adb cannot see for 30 minutes asks a person once; a short drop does not',async t=>{
  const f=setup(t);
  f.store.db.prepare("UPDATE devices SET health='disconnected' WHERE id='android:p'").run();
- const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,until:f.now()+3600e3,now:f.now,fetchImpl:f.fetchImpl});
+ const w=new Watcher({runtime:f.runtime,env:f.env,until:f.now()+3600e3,now:f.now,fetchImpl:f.fetchImpl});
  const sent=()=>f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content).text);
  await w.cycle();f.at(f.now()+10*60e3);await w.cycle();
  assert.deepEqual(sent().filter(m=>/PHONE_DISCONNECTED/.test(m)),[],'a 10-minute drop is not alerted');
@@ -302,7 +299,7 @@ test('the watcher self-fixes exactly the phone failures the service can repair',
 // time. Now a reply outside the code's candidates is dropped for the code's pick.
 test('a model answer outside the code-checked candidates is replaced by the code pick',async t=>{
  const f=setup(t,{reply:'{"screen":"x","cause":"rapid_swipes","why":"made up"}'});
- const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
+ const w=new Watcher({runtime:f.runtime,env:f.env,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
  f.store.submit(input());const claim=f.store.claim();f.store.fail(claim,{code:'VERIFICATION_REQUIRED',scope:'platform'});
  await w.cycle();
  const recorded=JSON.parse(fs.readFileSync(path.join(f.runtime,'watcher','incidents.jsonl'),'utf8').trim());
@@ -312,125 +309,12 @@ test('a model answer outside the code-checked candidates is replaced by the code
  assert.match(sent,/Value to review: none/);assert.ok(!/rapid_swipes/.test(sent));
 });
 
-test('a post without a cover past the grace period is reported once per set, and once when all are covered',async t=>{
- const f=setup(t);
- const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,now:f.now,fetchImpl:f.fetchImpl});
- const texts=()=>f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content||'{}').text||'');
- const dir=path.join(f.analysis,'runtime','post-covers');fs.mkdirSync(dir,{recursive:true});
- const write=(missing,extra={})=>fs.writeFileSync(path.join(dir,'invariant.json'),JSON.stringify({schema:'post_cover_invariant_v1',checked_at:new Date(f.now()).toISOString(),
-  last_ok_at:new Date(f.now()).toISOString(),error:null,grace_hours:6,missing,...extra}));
- const row=(id,overdue,reason='POST_URL_NOT_A_NOTE')=>({post_id:id,campaign_id:'c',campaign_title:'Amalfi',account_name:'岚之翼魂',reason,overdue});
- await w.postCovers(f.now());
- assert.equal(texts().length,0,'no invariant yet: nothing to say');
- write([row('p1',false)]);await w.postCovers(f.now());
- assert.equal(texts().length,0,'inside the grace period');
- write([row('p1',true)]);await w.postCovers(f.now());await w.postCovers(f.now());
- assert.equal(texts().length,1);
- assert.match(texts()[0],/ROCK-HOUSE post cover missing \(person needed\): 1 post/);
- assert.match(texts()[0],/Amalfi: 岚之翼魂 - the registered link is not a note .*\[POST_URL_NOT_A_NOTE\]/);
- write([row('p1',true,'CRAWL_BUDGET_SPENT')]);await w.postCovers(f.now());
- assert.equal(texts().length,1,'a new reason for the same post is not a new alert');
- write([row('p1',true),row('p2',true,'CRAWL_TIMEOUT')]);await w.postCovers(f.now());
- assert.equal(texts().length,2);assert.match(texts()[1],/2 post\(s\).*\n.*\n- Amalfi: 岚之翼魂 - the crawler read of the note failed \[CRAWL_TIMEOUT\]/);
- write([]);await w.postCovers(f.now());await w.postCovers(f.now());
- assert.equal(texts().length,3);assert.match(texts()[2],/every listed post shows its cover again/);
-});
-
-test('a post-cover sweep that stops completing is reported once, and once when it completes again',async t=>{
- const f=setup(t);
- const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,now:f.now,fetchImpl:f.fetchImpl});
- const texts=()=>f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content||'{}').text||'');
- const dir=path.join(f.analysis,'runtime','post-covers');fs.mkdirSync(dir,{recursive:true});
- const ok=new Date(f.now()).toISOString();
- fs.writeFileSync(path.join(dir,'invariant.json'),JSON.stringify({schema:'post_cover_invariant_v1',last_ok_at:ok,checked_at:ok,error:'ROCKHOUSE_UNREACHABLE',
-  missing:[{post_id:'p1',overdue:true,reason:'COVER_NOT_OBSERVED'}]}));
- f.at(f.now()+2*3600e3);await w.postCovers(f.now());
- assert.equal(texts().filter(x=>/has not completed/.test(x)).length,0,'2 hours is not yet stale');
- assert.equal(texts().filter(x=>/cover missing/.test(x)).length,1);
- f.at(f.now()+3600e3);await w.postCovers(f.now());await w.postCovers(f.now());
- assert.equal(texts().filter(x=>/has not completed since .*ROCKHOUSE_UNREACHABLE/.test(x)).length,1);
- fs.writeFileSync(path.join(dir,'invariant.json'),JSON.stringify({schema:'post_cover_invariant_v1',last_ok_at:new Date(f.now()).toISOString(),checked_at:new Date(f.now()).toISOString(),error:null,missing:[]}));
- await w.postCovers(f.now());
- assert.equal(texts().filter(x=>/completing again/.test(x)).length,1);
- assert.equal(texts().filter(x=>/shows its cover again/.test(x)).length,1);
-});
-
-function campaignCheck(t){
- const f=setup(t);
- const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,now:f.now,fetchImpl:f.fetchImpl});
- const texts=()=>f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content||'{}').text||'');
- const dir=path.join(f.analysis,'runtime','campaign-posts');fs.mkdirSync(dir,{recursive:true});
- const write=(campaign={},extra={})=>fs.writeFileSync(path.join(dir,'invariant.json'),JSON.stringify({schema:'campaign_posts_v1',checked_at:new Date(f.now()).toISOString(),
-  last_ok_at:new Date(f.now()).toISOString(),error:null,grace_hours:2,campaigns:[{campaign_id:'c1',name:'Miyaki',posts:[],missing:[],discovery:{problem:null},...campaign}],...extra}));
- return {f,w,texts,write,run:()=>w.campaignPosts(f.now())};
-}
-const creatorPost=(id,creator,extra={})=>({post_id:id,note_id:'note-'+id,creator,title:'会反复去吃的日料',url:'https://www.xiaohongshu.com/discovery/item/'+id,published_at:'2026-12-06T02:00:00.000Z',...extra});
-
-test('a new campaign post is announced once, without a question; posts known at the first check are not',async t=>{
- const {f,w,texts,write,run}=campaignCheck(t);
- await run();assert.equal(texts().length,0,'no check yet: nothing to say');
- write({posts:[creatorPost('p0','old')]});await run();assert.equal(texts().length,0,'already on the screen');
- write({posts:[creatorPost('p0','old'),creatorPost('p1','ChiChi')]});await run();await run();
- assert.deepEqual(texts(),['New campaign post: ChiChi, who joined the Miyaki campaign, posted "会反复去吃的日料" (12-06 10:00).\nhttps://www.xiaohongshu.com/discovery/item/p1']);
- assert.ok(!/\?|approve|confirm|<at/i.test(texts()[0]));
- // A restarted watcher reads the saved state.
- w.save();const again=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,now:f.now,fetchImpl:f.fetchImpl});
- await again.campaignPosts(f.now());assert.equal(texts().length,1);
- write({posts:[creatorPost('p0','old'),creatorPost('p1','ChiChi'),creatorPost('p2','Flora'),creatorPost('p3','悠然乐语')]});await again.campaignPosts(f.now());
- assert.equal(texts().length,2);assert.match(texts()[1],/^New campaign posts: creators who joined the Miyaki campaign posted 2 notes\.\n- Flora: .*\n- 悠然乐语: /);
-});
-
-test('a short link opened later, or the note registered again, is not a second post',async t=>{
- const {texts,write,run}=campaignCheck(t);
- write();await run();
- write({posts:[creatorPost('p1','ChiChi',{note_id:null})]});await run();assert.equal(texts().length,1);
- write({posts:[creatorPost('p1','ChiChi')]});await run();
- write({posts:[creatorPost('p9','ChiChi',{note_id:'note-p1'})]});await run();assert.equal(texts().length,1);
-});
-
-test('a post Feishu did not take is announced by the next cycle',async t=>{
- const {w,texts,write,run}=campaignCheck(t);
- write();await run();write({posts:[creatorPost('p1','ChiChi')]});
- const send=w.feishu;w.feishu=async()=>false;await run();w.feishu=send;
- assert.equal(texts().length,0);await run();assert.equal(texts().length,1);
-});
-
-test('a found post missing from ROCK-HOUSE is reported once after the grace period, and once when none is left',async t=>{
- const {texts,write,run}=campaignCheck(t);
- const row=(id,overdue,reason='REGISTRATION_PENDING')=>({note_id:id,creator:'ChiChi',title:'日料',reason,overdue});
- write({missing:[row('n1',false)]});await run();assert.equal(texts().length,0);
- write({missing:[row('n1',true)]});await run();await run();
- assert.equal(texts().length,1);assert.match(texts()[0],/1 found post\(s\) still not registered after 2 h\n- Miyaki: ChiChi "日料" - accepted, but not written to ROCK-HOUSE yet \[REGISTRATION_PENDING\]/);
- write({missing:[row('n1',true),row('n2',true,'POI_CONFLICT')]});await run();
- assert.equal(texts().length,2);assert.match(texts()[1],/: 1 found post.*\n.*another store/);assert.ok(!/REGISTRATION_PENDING/.test(texts()[1]),'only the new one');
- write({missing:[row('n2',true,'POI_CONFLICT')]});await run();assert.equal(texts().length,2);
- write();await run();await run();assert.equal(texts().length,3);assert.match(texts()[2],/no found post is waiting/);
-});
-
-test('a campaign whose post search keeps failing is reported once, also while ROCK-HOUSE is down, and once when it works again',async t=>{
- const {f,texts,write,run}=campaignCheck(t);
- const discovery={problem:'DISCOVERY_FAILING',failures:2,code:'REFERENCE_IMAGES_REQUIRED',last_ok_at:'2026-11-23T21:16:00.000Z'};
- write({discovery},{last_ok_at:new Date(f.now()-30*60e3).toISOString(),error:'ROCKHOUSE_UNREACHABLE'});await run();await run();
- assert.equal(texts().length,1);assert.match(texts()[0],/Campaign post search stopped \(person needed\): Miyaki\. .*failed 2 times in a row \(REFERENCE_IMAGES_REQUIRED\); last success .*11-24 05:16/);
- write({discovery:{...discovery,failures:3}});await run();assert.equal(texts().length,1);
- write();await run();await run();assert.equal(texts().length,2);assert.match(texts()[1],/works again: Miyaki/);
-});
-
-test('a campaign post check that stops is reported once, and once when it completes again',async t=>{
- const {f,texts,write,run}=campaignCheck(t);
- write();await run();f.at(f.now()+59*60e3);await run();assert.equal(texts().length,0);
- f.at(f.now()+60e3);await run();await run();
- assert.equal(texts().length,1);assert.match(texts()[0],/Campaign post check has not completed since/);
- write({posts:[creatorPost('p1','ChiChi')]});await run();
- assert.equal(texts().length,3);assert.match(texts()[1],/completing again/);assert.match(texts()[2],/ChiChi/);
-});
-
 test('a fix draft that passed its checks is told once and marked not live; others are only journaled',async t=>{
  const f=setup(t),root=path.join(f.runtime,'fix-drafts');
  const put=(id,r)=>{fs.mkdirSync(path.join(root,id),{recursive:true});fs.writeFileSync(path.join(root,id,'report.json'),JSON.stringify({schema:'fix_draft_v1',model:'qwen3.8-flash',request:{failure:'FILTER_RESET_UNAVAILABLE',op:'search.posts',device:'android:c7dee0b3'},times:9,turns:30,seconds:400,...r}));};
  put('a',{status:'draft',cause:'the panel was read too early',change:'it is waited for',files:['adapters/xhs-phone/navigation.js','test/navigation.test.js']});
  put('b',{status:'gave_up',missing:'the screen'});fs.mkdirSync(path.join(root,'running'));
- const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
+ const w=new Watcher({runtime:f.runtime,env:f.env,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
  await w.cycle();await w.cycle();
  const sent=f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content).text);
  assert.equal(sent.length,1);assert.match(sent[0],/^Fix draft by Qwen 3\.8, not live: FILTER_RESET_UNAVAILABLE during search\.posts on OPPO .*9 times[\s\S]*must review it before it is used/);

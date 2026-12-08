@@ -4,6 +4,8 @@
 | --- | --- | --- |
 | Queued collection requests, results, decisions | [Request v1](README.md) | [contract](../service/contract.js), [worker](../service/worker.js), [HTTP](../service/server.js) |
 | XHS two-round count/date card discovery (optional pin exclusion), selected details/comments | [Discovery sessions v1](discovery-sessions-v1.md) | [implementation record](../docs/DISCOVERY_SESSIONS.md), [service](../service/discovery_sessions.js) |
+| Requests by target, newest first (`GET /v1/requests?platform=&operation=&target=`), original responses (`GET /v1/raw-evidence/:observation_id`) | [Request v1](README.md#durable-original-response-references) | [HTTP](../service/server.js) |
+| Account activities: propose, decide, list (`/v1/activities`), conversations (`/v1/dm/*`), an account's day and what it may do (`GET /v1/devices/:id/plan`) | what to propose and what a reply means is decided in the pipeline (xhs-analysis `app/server/outreach`) | [activity](../service/web_activity.js), [HTTP](../service/server.js) |
 | External device control leases | [Service overview](../README.md#local-api) | [lease fencing](../service/store.js), [gateway](../service/device_gateway.js), [HTTP](../service/server.js) |
 
 All APIs require existing local service authentication. Contracts describe source

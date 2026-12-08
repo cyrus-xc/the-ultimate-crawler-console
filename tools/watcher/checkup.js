@@ -2,24 +2,20 @@
 // The overall check, every three hours: what nobody alerts on the moment it
 // happens. Until 12-08 a Claude session on a laptop did this; the owner wants
 // the local model on hpc to run the crawler. Code collects the findings from
-// the queue database, systemd and the food session results. The model decides
+// the queue database and systemd. The model decides
 // which of them people should hear about now, says why, and names the step of
 // our code that keeps failing. It cannot drop a finding marked `must`, the rest
 // goes into the daily summary, and without a usable answer everything is told.
 // It changes nothing: phones are returned by operator.js, pacing by nobody.
-const fs=require('node:fs'),path=require('node:path'),{execFile}=require('node:child_process');
+const {execFile}=require('node:child_process');
 const {uiCode}=require('../../service/store');
 const {GLOSSARY,PLATFORM_SIGNALS}=require('./facts');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR,EVERY=3*HOUR;
 const RETRY=30*MIN;          // how long a check waits for the model before it goes without
-const FOOD_TARGET=50;        // profiles a food session reads (food-creator-daily@.service)
-const SERVICES={'ultimate-crawler.service':'the crawler itself','crawler-feishu-bridge.service':'the Feishu approval cards and buttons'};
-const TIMERS={'food-creator-daily-am.timer':'the morning food creator session','food-creator-daily-pm.timer':'the afternoon food creator session',
- 'food-creator-daily-eve.timer':'the evening food creator session','food-catalog-refresh.timer':'the food catalog refresh','crawler-posts-tick.timer':'post drafting',
- 'campaign-posts-check.timer':'the campaign post check','post-cover-sweep.timer':'the post cover check','crawler-fix-draft.timer':'the fix drafts'};
-const JOBS={'food-creator-daily@am.service':'the morning food creator session','food-creator-daily@pm.service':'the afternoon food creator session',
- 'food-creator-daily@eve.service':'the evening food creator session','food-catalog-refresh.service':'the food catalog refresh','crawler-posts-tick.service':'post drafting','crawler-fix-draft.service':'the fix drafts'};
+const SERVICES={'ultimate-crawler.service':'the crawler itself'};
+const TIMERS={'crawler-posts-tick.timer':'post drafting','crawler-fix-draft.timer':'the fix drafts'};
+const JOBS={'crawler-posts-tick.service':'post drafting','crawler-fix-draft.service':'the fix drafts'};
 const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web','web:douyin:default':'Douyin web'};
 const nameOf=id=>NAMES[id]||id;
 const parse=text=>{try{return JSON.parse(text);}catch{return null;}};
@@ -43,34 +39,11 @@ function unitFindings(units,from,now){
  return out;
 }
 
-// Food sessions whose summary was written in the window. Fewer reads than the
-// target is normal when the searches found fewer new creators.
-function readFood(analysisRoot,from,now){
- const root=path.join(analysisRoot,'runtime','kol-runs'),out=[];
- let names=[];try{names=fs.readdirSync(root).filter(n=>/^food-daily-\d{8}-\w+$/.test(n));}catch{return out;}
- for(const name of names){
-  const file=path.join(root,name,'daily_summary.json');
-  try{const at=fs.statSync(file).mtimeMs;if(at>from&&at<=now)out.push({name,at,...JSON.parse(fs.readFileSync(file,'utf8'))});}catch{}
- }
- return out;
-}
-function foodFindings(food){
- return food.flatMap(s=>{
-  const expected=Math.min(FOOD_TARGET,s.new_creators??FOOD_TARGET),problems=[];
-  if((s.profiles_read??0)<.8*expected)problems.push(`read ${s.profiles_read??0} of ${expected} profiles`);
-  if(s.stopped)problems.push(`stopped early (${s.stopped})`);
-  if(s.search_error)problems.push(`a search failed (${s.search_error})`);
-  if(s.ingest!=='written')problems.push(`its creators were not written to ROCK-HOUSE (${s.ingest||'no result'})`);
-  return problems.length?[{key:'food:'+s.name,kind:'food_session',must:s.ingest!=='written'&&(s.kept??0)>0,what:`food session ${s.date} ${s.session}: ${problems.join('; ')}`,
-   numbers:{profiles_read:s.profiles_read??0,profiles_expected:expected,new_creators_found:s.new_creators??null,searches:s.searches??null,kept:s.kept??null,written:s.ingest==='written'}}]:[];
- });
-}
-
-function gather(db,{now,from,units=null,food=[]}){
+function gather(db,{now,from,units=null}){
  const rows=db.prepare(`SELECT a.device_id device,a.state,a.error,a.finished at,json_extract(r.payload,'$.operation') op FROM attempts a
   JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.finished>? AND a.finished<=? ORDER BY a.rowid`).all(now-14*DAY,now)
   .map(r=>{const e=parse(r.error);return {...r,code:r.state==='succeeded'?null:e?uiCode(e):'UNKNOWN'};});
- const findings=[...unitFindings(units,from,now),...foodFindings(food)],devices={};
+ const findings=[...unitFindings(units,from,now)],devices={};
  const all=db.prepare('SELECT id,kind,health,quarantined FROM devices').all();
  for(const d of all){
   const own=rows.filter(r=>r.device===d.id),win=own.filter(r=>r.at>from),last=own.at(-1);
@@ -142,7 +115,7 @@ class Checkup {
   // Everything since the last check, so a stopped watcher leaves no hole.
   const from=Math.max(s.at??now-EVERY,now-DAY);
   const units=await this.units();
-  const facts=gather(this.w.db,{now,from,units,food:readFood(this.w.analysisRoot,from,now)});
+  const facts=gather(this.w.db,{now,from,units});
   if(!units)facts.findings.push({key:'systemd',lasting:true,kind:'check_incomplete',what:'the state of the services and schedules could not be read'});
   const open=new Set(facts.findings.map(f=>f.key)),fresh=facts.findings.filter(f=>!s.told[f.key]);
   // A follow or DM that fails like one already told goes into the daily summary.
@@ -180,4 +153,4 @@ class Checkup {
  // What the model kept for the daily summary instead of telling at once.
  notes(since){return Object.values(this.state.notes).filter(n=>n.at>=since).map(n=>n.what);}
 }
-module.exports={Checkup,gather,prompt,parseDecision,parseUnits,unitFindings,foodFindings,readUnits,EVERY};
+module.exports={Checkup,gather,prompt,parseDecision,parseUnits,unitFindings,readUnits,EVERY};

@@ -23,6 +23,7 @@ const {loadProfile}=require('../../service/pacer');
 const {appEnds,uiCode,APP_ENDED_CODES}=require('../../service/store');
 const {APP_ENDS_PER_DAY,phoneDay}=require('../../service/connection_recovery');
 const operator=require('./operator');
+const config=require('../settings');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const localDay=ms=>Math.floor((ms+OFFSET)/DAY)*DAY-OFFSET;
@@ -32,16 +33,6 @@ const AGENT='crawler',FIX_PER_DAY=3,LLM_PER_HOUR=6;
 // model, or the fixed rule while it gives no usable answer.
 const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web'};
 const nameOf=id=>NAMES[id]?`${NAMES[id]} (${id})`:id;
-// Why a post still has no cover, in words a partner can act on.
-const COVER_REASONS={POST_URL_NOT_A_NOTE:'the registered link is not a note (for example a profile link); the creator must submit the note link',
- SHORT_LINK_UNRESOLVED:'the short link does not resolve to a note yet',COVER_NOT_OBSERVED:'no read has seen this note\'s images yet',
- CRAWL_BUDGET_SPENT:'waiting for a crawler read of the note (today\'s read budget is used)',LIFECYCLE_PENDING:'the campaign is changing state',
- PLATFORM_NOT_READ:'covers are read for Xiaohongshu posts only',COVER_NOT_STORED:'ROCK-HOUSE did not store the picture'};
-const coverReason=code=>COVER_REASONS[code]||(/^CRAWL_/.test(code||'')?'the crawler read of the note failed':/^COVER_/.test(code||'')?'the cover image could not be fetched':'ROCK-HOUSE refused the cover');
-const HELD_REASONS={REGISTRATION_PENDING:'accepted, but not written to ROCK-HOUSE yet',ACCEPTANCE_PENDING:'found, but the next post search has not registered it yet',
- ACTUAL_NOTE_URL_REQUIRED:'no share link could be read from the post yet',BEFORE_VISIT:'published before the recorded visit; check the visit date',
- POI_CONFLICT:'its location tag is another store; a person must check it in the Watch review',EXCLUDED_VENUE_CONFLICT:'it names an excluded branch; a person must check it in the Watch review',
- RELEVANCE_REVIEW_REQUIRED:'it names the venue but its content does not fit; a person must check it in the Watch review'};
 function explainAlert(code){
  const [kind,detail='']=code.split(':');
  return ({SELF_FIX_LIMIT:`stopped: the automatic fix was already used ${FIX_PER_DAY}/${FIX_PER_DAY} times today; last error ${detail}. It stays stopped until a person looks or tomorrow.`,
@@ -60,24 +51,9 @@ const SELF_FIX=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBS
 const DETECTION=new Set(['VERIFICATION_REQUIRED','CRAWLER_VERIFICATION_REQUIRED','LOGIN_OR_VERIFICATION_REQUIRED','LOGIN_REQUIRED',
  'XHS_ACCESS_RESTRICTED','XHS_NOTE_IDS_ALTERED','CRAWLER_ACCESS_RESTRICTED','ACCESS_RESTRICTED','UI_BLOCKED_BY_OVERLAY','PHONE_CAPTCHA']);
 
-function readEnv(file){
- const env={};try{for(const line of fs.readFileSync(file,'utf8').split('\n')){const m=line.match(/^([A-Z0-9_]+)=(.*)$/);if(m)env[m[1]]=m[2].trim().replace(/^"|"$/g,'');}}catch{}
- return env;
-}
-
-// The model source of the agent work; null unless it is the local one.
-function localSource(analysisRoot){
- try{
-  const settings=JSON.parse(fs.readFileSync(path.join(analysisRoot,'runtime','llm-settings.json'),'utf8'));
-  const catalog=JSON.parse(fs.readFileSync(path.join(analysisRoot,'core','llm','sources.json'),'utf8'));
-  const source=catalog[settings.agent||settings.pipeline];
-  return source?.provider==='local'?source:null;   // never a metered source
- }catch{return null;}
-}
-
 class Watcher {
- constructor({runtime,analysisRoot,until=Infinity,intervalMs=5*MIN,now=Date.now,fetchImpl=fetch,startedAt,service}){
-  Object.assign(this,{runtime,analysisRoot,until,intervalMs,now,fetchImpl,serviceOverride:service});
+ constructor({runtime,env=process.env,until=Infinity,intervalMs=5*MIN,now=Date.now,fetchImpl=fetch,startedAt,service}){
+  Object.assign(this,{runtime,settings:env,until,intervalMs,now,fetchImpl,serviceOverride:service});
   this.dir=path.join(runtime,'watcher');fs.mkdirSync(this.dir,{recursive:true,mode:0o700});
   this.stateFile=path.join(this.dir,'state.json');
   this.state={cursor:0,eventCursor:0,inputOffsets:{},alerts:{},summaries:{},fixes:{},llm:[],startedAt:startedAt||now(),...this.load()};
@@ -139,7 +115,7 @@ class Watcher {
  }
 
  // ---- local model ----
- llmSource(){return localSource(this.analysisRoot);}
+ llmSource(){return config.localModel(this.settings);}
  async ask(system,user,{maxTokens=600,timeoutMs=300000}={}){
   const source=this.llmSource();if(!source)return null;
   // The model is shared with other agent work; keep this watcher's share small.
@@ -158,15 +134,9 @@ class Watcher {
  }
 
  // ---- Feishu ----
- env(){return readEnv(path.join(this.analysisRoot,'.env'));}
- async feishuToken(){
-  const env=this.env(),secret=env.FEISHU_APP_SECRET||env.PIPELINE_AGENT_APP_SECRET;
-  if(!env.FEISHU_APP_ID||!secret)return null;
-  try{const t=await (await this.fetchImpl('https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal',{method:'POST',headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({app_id:env.FEISHU_APP_ID,app_secret:secret}),signal:AbortSignal.timeout(15000)})).json();return t.tenant_access_token||null;}catch{return null;}
- }
+ env(){return this.settings;}
  async feishu(text,{all=false}={}){
-  const env=readEnv(path.join(this.analysisRoot,'.env')),secret=env.FEISHU_APP_SECRET||env.PIPELINE_AGENT_APP_SECRET;
+  const env=this.env(),secret=env.FEISHU_APP_SECRET||env.PIPELINE_AGENT_APP_SECRET;
   if(!env.FEISHU_APP_ID||!secret||!env.FEISHU_CHAT_ID)return false;
   try{
    const O='https://open.feishu.cn/open-apis';
@@ -182,9 +152,7 @@ class Watcher {
  // ---- crawler service (the self-fix uses only its guarded repair route) ----
  service(){
   if(this.serviceOverride)return this.serviceOverride;
-  const env=readEnv(path.join(this.analysisRoot,'.env')),home=process.env.HOME||'';
-  const file=(env.CRAWLER_SERVICE_TOKEN_FILE||'').replace('$HOME',home).replace(/^~(?=\/)/,home);
-  try{return env.CRAWLER_SERVICE_URL&&file?{url:env.CRAWLER_SERVICE_URL,token:fs.readFileSync(file,'utf8').trim()}:null;}catch{return null;}
+  return config.service(this.env());
  }
  async repair(id){
   const service=this.service();if(!service)return {ok:false,code:'SERVICE_UNCONFIGURED'};
@@ -416,88 +384,6 @@ class Watcher {
    await this.feishu("Local model "+(m.served||source.model)+" has been offline since "+stamp(m.downSince).slice(11)+". Crawling continues; incident analysis, DM and post drafting are paused until it is back.");
   }
  }
- // ---- ROCK-HOUSE post covers ----
- // xhs-analysis tools/post_cover_sweep.py (timer, every 30 min) gives every
- // registered post its cover and writes runtime/post-covers/invariant.json.
- // People hear once per set of posts still without a cover past the grace
- // period, once when every post has one again, and once when the sweep has
- // not completed for 3 hours (then the missing list itself is not trusted).
- async postCovers(now){
-  let inv;try{inv=JSON.parse(fs.readFileSync(path.join(this.analysisRoot,'runtime','post-covers','invariant.json'),'utf8'));}catch{return;}
-  if(inv?.schema!=='post_cover_invariant_v1')return;
-  const s=(this.state.covers??={});
-  const lastOk=Date.parse(inv.last_ok_at||inv.checked_at||'');
-  const stale=!Number.isFinite(lastOk)||now-lastOk>=3*HOUR;
-  if(stale){
-   if(!s.stale&&await this.feishu(`ROCK-HOUSE post cover check has not completed since ${Number.isFinite(lastOk)?stamp(lastOk):'its start'}`+
-    (inv.error?` (last error ${inv.error})`:'')+'. Covers of new posts may be missing; check post-cover-sweep.timer on the analysis host.'))s.stale=true;
-   return;
-  }
-  if(s.stale&&await this.feishu('ROCK-HOUSE post cover check is completing again.'))s.stale=false;
-  const overdue=(inv.missing||[]).filter(r=>r&&r.overdue);
-  const key=overdue.map(r=>r.post_id).sort().join(',');
-  if(key&&key!==s.alerted){
-   const lines=overdue.slice(0,15).map(r=>`- ${r.campaign_title||r.campaign_id}: ${r.account_name||'unknown creator'} - ${coverReason(r.reason)} [${r.reason}]`);
-   if(overdue.length>15)lines.push(`- and ${overdue.length-15} more`);
-   if(await this.feishu(`ROCK-HOUSE post cover missing (person needed): ${overdue.length} post(s) still show no cover after ${inv.grace_hours||6} h\n${lines.join('\n')}`))s.alerted=key;
-  }else if(!key&&s.alerted){
-   if(await this.feishu('ROCK-HOUSE post covers: every listed post shows its cover again.'))s.alerted=null;
-  }
- }
- // ---- campaign posts (owner 2026-12-07) ----
- // xhs-analysis tools/campaign_posts_check.py (timer, every 10 min) compares the
- // posts the Campaign Watch found with the ROCK-HOUSE list. Posts are registered
- // without asking; people only hear that a creator posted. They hear once about a
- // post still not registered after the grace period, about a campaign whose post
- // search keeps failing, and about a check that stopped, and once when it is over.
- async campaignPosts(now){
-  let inv;try{inv=JSON.parse(fs.readFileSync(path.join(this.analysisRoot,'runtime','campaign-posts','invariant.json'),'utf8'));}catch{return;}
-  if(inv?.schema!=='campaign_posts_v1')return;
-  const s=(this.state.campaignPosts??={}),campaigns=inv.campaigns||[];
-  // The searches are read from the local task store, so a ROCK-HOUSE outage does not hide them.
-  const failing=(s.failing??={});
-  for(const c of campaigns){
-   const d=c.discovery||{};
-   if(d.problem&&!failing[c.campaign_id]){
-    const why=d.problem==='DISCOVERY_FAILING'?`failed ${d.failures} times in a row${d.code?` (${d.code})`:''}`:'has not finished on schedule';
-    if(await this.feishu(`Campaign post search stopped (person needed): ${c.name}. The search for new creator posts ${why}; last success ${d.last_ok_at?stamp(Date.parse(d.last_ok_at)):'never'}. New posts of this campaign are not being found.`))failing[c.campaign_id]=now;
-   }else if(!d.problem&&failing[c.campaign_id]){
-    if(await this.feishu(`Campaign post search works again: ${c.name}.`))delete failing[c.campaign_id];
-   }
-  }
-  const lastOk=Date.parse(inv.last_ok_at||'');
-  if(!Number.isFinite(lastOk)||now-lastOk>=HOUR){
-   if(!s.stale&&await this.feishu(`Campaign post check has not completed since ${Number.isFinite(lastOk)?stamp(lastOk):'its start'}`+
-    (inv.error?` (last error ${inv.error})`:'')+'. New campaign posts are not announced until it does; check campaign-posts-check.timer on the analysis host.'))s.stale=true;
-   if(s.stale)return;
-  }else if(s.stale&&await this.feishu('Campaign post check is completing again.'))s.stale=false;
-  // A post is known by its note; a link nobody has opened yet, by its ROCK-HOUSE id.
-  const ids=p=>[p.post_id,p.note_id].filter(Boolean);
-  if(!s.seen){s.seen=Object.fromEntries(campaigns.flatMap(c=>(c.posts||[]).flatMap(ids)).map(id=>[id,now]));}
-  for(const c of campaigns){
-   const fresh=(c.posts||[]).filter(p=>ids(p).length&&!ids(p).some(id=>s.seen[id]));
-   const when=p=>p.published_at?` (${stamp(Date.parse(p.published_at)).slice(5,16)})`:'';
-   const who=p=>p.creator||'A creator',title=p=>p.title?` "${p.title}"`:' a note';
-   for(let i=0;i<fresh.length;i+=15){
-    const part=fresh.slice(i,i+15);
-    const text=part.length===1?`New campaign post: ${who(part[0])}, who joined the ${c.name} campaign, posted${title(part[0])}${when(part[0])}.\n${part[0].url||''}`.trim()
-     :`New campaign posts: creators who joined the ${c.name} campaign posted ${part.length} notes.\n`+part.map(p=>`- ${who(p)}:${title(p)}${when(p)} ${p.url||''}`.trimEnd()).join('\n');
-    if(!await this.feishu(text))break;
-    for(const id of part.flatMap(ids))s.seen[id]=now;
-   }
-   // The same post keeps both its names, so a link opened later is not a new post.
-   for(const p of c.posts||[])if(ids(p).some(id=>s.seen[id]))for(const id of ids(p))s.seen[id]??=now;
-  }
-  const late=(s.late??={}),missing=new Map(campaigns.flatMap(c=>(c.missing||[]).map(m=>[m.note_id,{...m,campaign:c.name}])));
-  const fresh=[...missing.values()].filter(m=>m.overdue&&!late[m.note_id]);
-  if(fresh.length){
-   const lines=fresh.slice(0,15).map(m=>`- ${m.campaign}: ${m.creator||'unknown creator'}${m.title?` "${m.title}"`:''} - ${HELD_REASONS[m.reason]||'not registered'} [${m.reason}]`);
-   if(fresh.length>15)lines.push(`- and ${fresh.length-15} more`);
-   if(await this.feishu(`Campaign post not on ROCK-HOUSE: ${fresh.length} found post(s) still not registered after ${inv.grace_hours||2} h\n${lines.join('\n')}`))for(const m of fresh)late[m.note_id]=now;
-  }
-  const open=Object.keys(late);
-  if(open.length&&!open.some(id=>missing.has(id))&&await this.feishu('Campaign posts: no found post is waiting for ROCK-HOUSE any more.'))s.late={};
- }
  // ---- fix drafts (tools/fixer/draft.js, its own timer) ----
  // People hear only about a draft that passed every check; the rest is journaled.
  async fixDrafts(){
@@ -519,13 +405,10 @@ class Watcher {
   await this.modelHealth(now);this.save();
   // Save after each step so a stop never repeats a delivered alert or report.
   await this.alerts(now);this.save();
-  await this.postCovers(now);this.save();
-  await this.campaignPosts(now);this.save();
   await this.incidents(now);this.save();
   await this.fixDrafts();this.save();
   if(this.checkup){await this.checkup.cycle(now);this.save();}
   await this.summaries(now);this.save();
-  if(this.planner){await this.planner.cycle(now);this.save();}
   if(this.guard){await this.guard.cycle(now);this.save();}
   this.state.lastCycle=now;this.save();
   // One small status file per watcher, the same shape for every agent.
@@ -549,12 +432,9 @@ class Watcher {
 
 if(require.main===module){
  const runtime=path.resolve(process.env.CRAWLER_RUNTIME_DIR||'runtime');
- const analysisRoot=path.resolve(process.env.XHS_ANALYSIS_ROOT||path.join(process.env.HOME||'.','Development','xhs-analysis'));
  const until=process.env.WATCHER_UNTIL?Date.parse(process.env.WATCHER_UNTIL):Infinity;
  if(Number.isNaN(until)){process.stderr.write('WATCHER_UNTIL must be an ISO time when set\n');process.exit(2);}
- const watcher=new Watcher({runtime,analysisRoot,until});
- // WATCHER_PLAN=0 turns the daily activity plan off.
- if(process.env.WATCHER_PLAN!=='0')watcher.planner=new (require('./planner').Planner)(watcher);
+ const watcher=new Watcher({runtime,env:config.settings(),until});
  // WATCHER_GUARD=0 turns the hourly pattern review and job pre-flight off.
  if(process.env.WATCHER_GUARD!=='0')watcher.guard=new (require('./guard').Guard)(watcher);
  // WATCHER_CHECKUP=0 turns the three-hourly overall check off.
@@ -562,4 +442,4 @@ if(require.main===module){
  watcher.run({onError:e=>process.stderr.write('[watcher] '+(e.code||e.message)+'\n')})
   .then(()=>process.exit(0),e=>{process.stderr.write(String(e)+'\n');process.exit(1);});
 }
-module.exports={Watcher,localSource,DETECTION,SELF_FIX};
+module.exports={Watcher,DETECTION,SELF_FIX};

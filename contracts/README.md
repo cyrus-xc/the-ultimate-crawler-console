@@ -7,7 +7,9 @@ version is `crawler.request.v1`. Do not create a second independently maintained
 validator in a pipeline.
 
 Required fields: schema_version, idempotency_key, platform, operation, targets.
-Platforms: xiaohongshu, douyin. Effort: full, half, auto (default).
+Platforms: xiaohongshu, douyin, bili, youtube (instagram, tiktok and lemon8 are
+planned; dianping has no usable public data and is not planned). `GET /v1/capabilities`
+names what the registered devices can do now. Effort: full, half, auto (default).
 
 Operations and target fields:
 
@@ -15,16 +17,17 @@ Operations and target fields:
 | --- | --- |
 | search.posts, place.search | keyword |
 | profile.get, profile.posts | user_id |
-| post.detail, post.comments | post_id |
+| post.detail, post.metrics, post.comments | post_id |
 | place.posts | place_id |
+| link.resolve | url |
 
 Each target may retain an observed_url for adapter-side host and identity
 validation. An operation being part of the contract does not make it available:
 only verified registered adapter capabilities can execute it.
 
 Limits: max_pages (default 20), execution_timeout_seconds (600),
-queue_timeout_seconds (1800). Routing can constrain kinds (web, android) and
-device_ids. Cache modes: prefer_fresh, refresh, only. Context carries pipeline,
+queue_timeout_seconds (1800). Routing can constrain kinds (web, android, headless)
+and device_ids; without it Bilibili and YouTube go to the headless readers first. Cache modes: prefer_fresh, refresh, only. Context carries pipeline,
 run_id, stage, source_revision; it grants no file access.
 
 Device registrations and worker mutation are in-process APIs in this first

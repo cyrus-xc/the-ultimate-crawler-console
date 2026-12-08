@@ -1,8 +1,8 @@
 """Crawler service client for post activities (contract: POST /v1/activities/propose).
 
 Auth and URL come the same way tools/fleetctl.js finds them:
-CRAWLER_SERVICE_URL + CRAWLER_SERVICE_TOKEN_FILE from the environment or
-~/Development/xhs-analysis/.env.
+CRAWLER_SERVICE_TOKEN_FILE and CRAWLER_PORT from the environment or this
+repository's .env.
 """
 import json
 import os
@@ -31,12 +31,13 @@ def read_env(path):
 
 
 def service_config():
-    env = {**read_env(Path.home() / 'Development/xhs-analysis/.env'), **os.environ}
+    env = {**read_env(Path(__file__).resolve().parents[2] / '.env'), **os.environ}
     token_file = (env.get('CRAWLER_SERVICE_TOKEN_FILE') or '').replace('$HOME', str(Path.home()))
     token_file = re.sub(r'^~(?=/)', str(Path.home()), token_file)
-    if not env.get('CRAWLER_SERVICE_URL') or not token_file:
+    if not token_file:
         raise ServiceError('SERVICE_NOT_CONFIGURED')
-    return env['CRAWLER_SERVICE_URL'].rstrip('/'), Path(token_file).read_text(encoding='utf-8').strip()
+    url = env.get('CRAWLER_SERVICE_URL') or f"http://127.0.0.1:{env.get('CRAWLER_PORT') or 18323}"
+    return url.rstrip('/'), Path(token_file).read_text(encoding='utf-8').strip()
 
 
 class Client:

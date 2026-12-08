@@ -34,7 +34,7 @@ const THREAD_COLUMNS={reply_class:'TEXT',reply_wechat:'TEXT',reply_for:'INTEGER'
  reply_action_by:'TEXT',wechat_saved:'TEXT',wechat_pending:'INTEGER',status:'TEXT',status_at:'INTEGER'};
 const REPLY_CLASSES=new Set(['interested','question','declined','gave_contact','other','unclassified']);
 const REPLY_ACTIONS=new Set(['sent','saved','skipped']);
-// status values the ROCK-HOUSE outreach sync maps (xhs-analysis rockhouse_contact.py):
+// status values the pipeline's outreach sync reads:
 // wechat_saved (written to kol_users.wx_id), wechat_saved_pending (decided, the
 // write failed or waits), no_response (3-day silence, set here only).
 const SAVE_STATUS=new Set(['wechat_saved','wechat_saved_pending']);
@@ -128,8 +128,10 @@ class WebActivity {
   return {...r,payload:JSON.parse(r.payload),result:r.result?JSON.parse(r.result):null};
  }
  list({states=null,kinds=null,limit=50}={}){
-  const rows=this.store.db.prepare('SELECT id FROM activities ORDER BY id DESC LIMIT ?').all(Math.min(500,limit*4));
-  return rows.map(r=>this.get(r.id)).filter(a=>(!states||states.includes(a.state))&&(!kinds||kinds.includes(a.kind))).slice(0,limit);
+  // Filtered before the limit: an old finished follow is still found behind 500 newer entries.
+  const any=JSON.stringify,rows=this.store.db.prepare(`SELECT id FROM activities WHERE (? IS NULL OR state IN (SELECT value FROM json_each(?))) AND (? IS NULL OR kind IN (SELECT value FROM json_each(?))) ORDER BY id DESC LIMIT ?`)
+   .all(...[states,kinds].flatMap(x=>x?[any(x),any(x)]:[null,null]),Math.max(1,Math.min(5000,limit)));
+  return rows.map(r=>this.get(r.id));
  }
  // ---- daily rhythm: averages, not fixed numbers ----
  settingsFor(id){return this.plan.devices?.[id]||null;}
