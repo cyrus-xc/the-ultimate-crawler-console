@@ -13,3 +13,11 @@ test('Node first archive initialization tolerates a Python process holding the o
  const ref=store.capture(Buffer.from('{"value":0}'),observation);await ended;
  assert.deepEqual(store.readJson(ref),{value:0});assert.deepEqual(store.stats(),{objects:1,observations:1,bytes:11});
 });
+// 12-08: single test files had put 1,707 made-up observations into the real archive.
+test('a test run without XHS_RAW_EVIDENCE_ROOT never gets the real archive; the service still does',()=>{
+ const {execFileSync}=require('node:child_process'),code="process.stdout.write(new (require('./service/raw_evidence').RawEvidenceStore)().root)";
+ const rootOf=env=>{const {XHS_RAW_EVIDENCE_ROOT,NODE_TEST_CONTEXT,...rest}=process.env;return execFileSync(process.execPath,['-e',code],{cwd:path.join(__dirname,'..'),env:{...rest,...env},encoding:'utf8'});};
+ assert.ok(rootOf({NODE_TEST_CONTEXT:'child-v8'}).startsWith(path.join(os.tmpdir(),'crawler-test-raw-')));
+ assert.equal(rootOf({NODE_TEST_CONTEXT:'child-v8',XHS_RAW_EVIDENCE_ROOT:'/tmp/given'}),'/tmp/given');
+ assert.equal(rootOf({}),'/run/media/pcd/optane2/database/backup/raw-evidence');
+});

@@ -24,8 +24,14 @@ function describe(bytes,observation,mediaType='application/json'){
  const sha256=hash(bytes),record={schema:SCHEMA,sha256,bytes:bytes.length,media_type:mediaType,...observation},encoded=Buffer.from(canonical(record),'utf8');
  return {ref:{schema:SCHEMA,sha256,observation_id:hash(encoded),pointer:''},record,encoded};
 }
+// A test file run by itself (node --test test/x.test.js) has no
+// XHS_RAW_EVIDENCE_ROOT, which tools/test.cjs sets: 1,707 made-up observations
+// reached the real archive that way until 12-08. A test never gets that path.
+const ARCHIVE='/run/media/pcd/optane2/database/backup/raw-evidence';
+const underTest=()=>!!process.env.NODE_TEST_CONTEXT||/\.test\.[cm]?js$/.test(process.argv[1]||'');
+const defaultRoot=()=>underTest()?path.join(require('node:os').tmpdir(),`crawler-test-raw-${process.pid}`):ARCHIVE;
 class RawEvidenceStore{
- constructor(root=process.env.XHS_RAW_EVIDENCE_ROOT||'/run/media/pcd/optane2/database/backup/raw-evidence'){this.root=path.resolve(root);this.filename=path.join(this.root,'evidence.sqlite');}
+ constructor(root=process.env.XHS_RAW_EVIDENCE_ROOT||defaultRoot()){this.root=path.resolve(root);this.filename=path.join(this.root,'evidence.sqlite');}
  guard(){
   const fixed=path.resolve('/run/media/pcd/optane2'),configured=process.env.XHS_RAW_EVIDENCE_MOUNT,mounts=new Set([fixed]);
   if(configured){const declared=path.resolve(configured);if(this.root!==declared&&!this.root.startsWith(declared+path.sep))throw fail('RAW_EVIDENCE_MOUNT_SCOPE_INVALID');mounts.add(declared);}
