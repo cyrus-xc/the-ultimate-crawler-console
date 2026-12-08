@@ -1,0 +1,116 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),{spawnSync}=require('node:child_process');
+const {Store}=require('../service/store');
+const {createInputLog}=require('../service/input_log');
+const {Desk,evidence,write,judge,nextRequest,copyRepo,sandbox,MAY_CHANGE,PER_DAY}=require('../tools/fixer/draft');
+const DAY=86400000;
+
+// A small repository with one bug, and the same test entry point as ours.
+const FILES={
+ 'android/ui_locator.js':"'use strict';\nexports.top=n=>n.y/2;\n",
+ 'service/pacer.js':"exports.cap=1;\n",
+ 'adapters/xhs-phone/social.js':"exports.dm=1;\n",
+ 'test/locator.test.js':"'use strict';\nconst test=require('node:test'),assert=require('node:assert');\nconst {top}=require('../android/ui_locator');\ntest('even',()=>assert.equal(top({y:4}),2));\n",
+ 'tools/test.cjs':"const r=require('node:child_process').spawnSync(process.execPath,['--test','test/locator.test.js'],{stdio:'inherit'});process.exit(r.status);\n",
+};
+const direct=tree=>(cmd,timeout=60000)=>{const {NODE_TEST_CONTEXT,...env}=process.env;const r=spawnSync(cmd[0]==='node'?process.execPath:cmd[0],cmd.slice(1),{cwd:tree,env,encoding:'utf8',timeout});return {ok:r.status===0,out:(r.stdout||'')+(r.stderr||'')};};
+function setup(t){
+ const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'fixdraft-')));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const repo=path.join(dir,'repo'),tree=path.join(dir,'tree'),git=(...a)=>assert.equal(spawnSync('git',a,{cwd:repo}).status,0,a.join(' '));
+ for(const [f,s] of Object.entries(FILES)){fs.mkdirSync(path.dirname(path.join(repo,f)),{recursive:true});fs.writeFileSync(path.join(repo,f),s);}
+ git('init','-q');git('add','-A');git('-c','user.name=t','-c','user.email=t@localhost','commit','-q','-m','x');
+ copyRepo(repo,'HEAD',tree);const run=direct(tree);
+ return {dir,repo,tree,run,desk:new Desk(tree,run),put:(f,s)=>fs.writeFileSync(path.join(tree,f),s),get:f=>fs.readFileSync(path.join(tree,f),'utf8')};
+}
+const FIX={path:'android/ui_locator.js',old:'n.y/2',new:'Math.round(n.y/2)'};
+const TEST={path:'test/locator.test.js',old:"test('even',()=>assert.equal(top({y:4}),2));",new:"test('even',()=>assert.equal(top({y:4}),2));\ntest('odd',()=>assert.equal(top({y:5}),3));"};
+// Plays a list of steps as the model's tool calls, one per turn.
+const script=(steps,seen=[])=>{let i=0;return async messages=>{seen.push(messages.at(-1));const s=steps[i++];return s?{content:'',tool_calls:[{id:'c'+i,function:{name:s[0],arguments:JSON.stringify(s[1]||{})}}]}:{content:'hm'};};};
+const go=(f,steps,seen)=>write({ask:script(steps,seen),desk:f.desk,tree:f.tree,run:f.run,facts:{failure:'X'}});
+
+test('a fix with its own test becomes a draft, after the model reviewed it once',async t=>{
+ const f=setup(t),seen=[],done=['finish',{cause:'half pixels',change:'rounded'}];
+ const r=await go(f,[['replace',FIX],['replace',TEST],done,done],seen);
+ assert.equal(r.status,'draft',r.reason);assert.deepEqual([r.cause,r.turns,r.files],['half pixels',4,['android/ui_locator.js','test/locator.test.js']]);
+ assert.match(seen.at(-1).content,/review it as a second engineer[\s\S]*The whole test suite: it passes/);
+ assert.match(f.get('android/ui_locator.js'),/Math\.round/,'the change is back after the check on the old code');
+});
+
+test('what proves nothing is rejected: no test, a test that passes anyway, a changed test, a broken suite',async t=>{
+ const cases=[[f=>f.desk.use('replace',FIX),/added no test/],
+  [f=>f.desk.use('replace',TEST),/changed no code/],
+  [f=>{f.desk.use('replace',FIX);f.desk.use('replace',{...TEST,new:TEST.old+"\ntest('also even',()=>assert.equal(top({y:6}),3));"});},/also passes without the change/],
+  [f=>{f.desk.use('replace',FIX);f.desk.use('replace',{...TEST,new:"test('odd',()=>assert.equal(top({y:5}),3));"});},/changed an existing test/],
+  [f=>{f.desk.use('replace',{...FIX,new:'n.y'});f.desk.use('replace',TEST);},/the test suite fails: /],
+  [f=>{f.desk.use('replace',FIX);f.desk.use('replace',TEST);f.put('service/pacer.js','exports.cap=9;\n');},/a file it may not change/],
+  [f=>{f.desk.use('replace',TEST);const other=path.join(f.dir,'host.js');fs.writeFileSync(other,'host');fs.rmSync(path.join(f.tree,FIX.path));fs.symlinkSync(other,path.join(f.tree,FIX.path));},/not a plain file/],
+  [f=>{f.desk.use('replace',TEST);const other=path.join(f.dir,'host');fs.mkdirSync(other);fs.writeFileSync(path.join(f.dir,'host.js'),'host');fs.writeFileSync(path.join(other,'ui_locator.js'),'host');fs.rmSync(path.join(f.tree,'android'),{recursive:true});fs.symlinkSync(other,path.join(f.tree,'android'));},/not a plain file/]];
+ for(const [change,reason] of cases){const f=setup(t);change(f);const r=judge(f.tree,f.run);assert.equal(r.status,'rejected');assert.match(r.reason,reason);
+  if(/plain/.test(reason))assert.match(f.desk.use('run_tests',{files:['test/locator.test.js'],old_code:true}),/not a plain file/);
+  if(/plain/.test(reason))assert.equal(fs.readFileSync(path.join(f.dir,'host.js'),'utf8'),'host','a link out of the copy is never written through');}
+});
+
+test('the model cannot reach posts, DMs, follows, pacing, approvals, the gateway, config or anything outside the copy',t=>{
+ const f=setup(t);
+ for(const p of ['adapters/xhs-phone/social.js','service/pacer.js'])assert.match(f.desk.use('replace',{path:p,old:'1',new:'2'}),/may not be changed/);
+ for(const p of ['service/web_activity.js','service/device_gateway.js','service/device_modes.js','service/phone_warmup.js','config/pacing.json','config/activity.json','tools/watcher/guard.js','tools/watcher/watcher.js','tools/fixer/draft.js','tools/posts/draft.py','tools/feishu-bridge/bridge.js','adapters/xhs-phone/observe-note-http.js','adapters/xhs-phone/capture.js','tools/test.cjs','package.json','test/../service/pacer.js'])assert.ok(!MAY_CHANGE.test(p),p);
+ for(const p of ['../repo/service/pacer.js','/../../etc/hostname','.git/config','node_modules'])assert.match(f.desk.use('read_file',{path:p}),/^error/,p);
+ fs.symlinkSync('/etc',path.join(f.tree,'test','out'));assert.match(f.desk.use('read_file',{path:'test/out/hostname'}),/outside the repository/);
+ assert.match(f.desk.use('run_tests',{files:['service/pacer.js']}),/give JavaScript test files/);
+ assert.match(f.desk.use('shell',{cmd:'id'}),/unknown tool/);
+});
+
+test('giving up is an answer, and a model that goes away is not',async t=>{
+ const f=setup(t);
+ assert.deepEqual(await go(f,[['give_up',{found:'the list stops',missing:'the screen at that moment'}]]),{status:'gave_up',turns:1,found:'the list stops',missing:'the screen at that moment'});
+ assert.equal((await write({ask:async()=>null,desk:f.desk,tree:f.tree,run:f.run,facts:{}})).status,'model_unavailable');
+ assert.equal((await go(f,[])).status,'unfinished');
+});
+
+test('the model is told when its steps run out, and the last ones only take an answer',async t=>{
+ const f=setup(t),offered=[],told=[],look=['grep',{pattern:'top'}];let i=0;
+ const ask=async(messages,tools)=>{i++;offered.push(tools.length);if(messages.at(-1).role==='user'&&/steps are left/.test(messages.at(-1).content))told.push(i);
+  const s=i===1?['replace',FIX]:i===2?['replace',TEST]:tools.length===2?['finish',{cause:'c',change:'d'}]:look;return {content:'',tool_calls:[{id:'c'+i,function:{name:s[0],arguments:JSON.stringify(s[1])}}]};};
+ const r=await write({ask,desk:f.desk,tree:f.tree,run:f.run,facts:{}});
+ assert.deepEqual([r.status,r.turns,r.reviewed],['draft',79,false]);assert.deepEqual(told,[46,71]);assert.deepEqual(offered.slice(-2),[7,2]);
+});
+
+test('the new test can be run on the old code, and the change is back afterwards',t=>{
+ const f=setup(t),files=['test/locator.test.js'];f.desk.use('replace',FIX);f.desk.use('replace',TEST);
+ assert.match(f.desk.use('run_tests',{files}),/^passed\n/);assert.match(f.desk.use('run_tests',{files,old_code:true}),/^FAILED on the old code/);assert.match(f.get(FIX.path),/Math\.round/);
+ assert.match(f.desk.use('read_file',{path:FIX.path,start_line:2,end_line:2}),/^lines 2-2 /);
+});
+
+test('only fresh failures of reads are taken, never a platform signal, at most two a day',()=>{
+ const now=Date.UTC(2026,11,8,6),r=(failure,op='search.posts',at=now-1000)=>JSON.stringify({at,failure,op,device:'d'}),pick=(lines,done={})=>nextRequest(lines,{done},now)?.failure||null;
+ assert.equal(pick([r('A')]),'A');
+ assert.equal(pick(['broken',r('A','follow'),r('A','dm'),r('A','post'),r('VERIFICATION_REQUIRED'),r('XHS_NOTE_IDS_ALTERED'),r('LOGIN_EXPIRED'),r('OLD','search.posts',now-8*DAY)]),null);
+ assert.equal(pick([r('A'),r('B')],{[`${now-1000}:A`]:{at:now-DAY}}),'B');
+ assert.equal(pick([r('A')],Object.fromEntries(Array.from({length:PER_DAY},(_,i)=>['x'+i,{at:now-1000}]))),null);
+});
+
+test('the record shows each failure with its screen and what came before and after',t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'fixdraft-db-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ let now=Date.UTC(2026,11,8,4),n=0;const store=new Store(path.join(dir,'queue.db'),{now:()=>now}),phone='android:c7dee0b3';
+ store.register({id:phone,kind:'android',serial:'c7dee0b3',capabilities:[{platform:'xiaohongshu',operation:'post.detail'}]});
+ const inputs=path.join(dir,'input-log'),log=createInputLog(inputs,{now:()=>now});
+ const read=code=>{store.submit({schema_version:'crawler.request.v1',idempotency_key:'k'+(++n),platform:'xiaohongshu',operation:'post.detail',effort:'full',targets:[{post_id:'n'+n}]});
+  const c=store.claim();now+=8650;log(phone,{kind:'tap',values:[120,n]});log('android:7e9c701e',{kind:'tap',values:[9,9]});log(phone,{kind:'control_miss',nodes:[]});now+=350;if(code){store.event(null,'device.incident',{device_id:phone,kind:'control_miss',nodes:[{t:'全部'}]});store.fail(c,{code,scope:'item'});}else store.commit(c,{done:true});now+=60000;};
+ read();read('FILTER_RESET_UNAVAILABLE');read();
+ const e=evidence(store.db,{device:phone,failure:'FILTER_RESET_UNAVAILABLE',op:'post.detail',now,inputs});
+ assert.deepEqual(e.latest[0].last_inputs_since_start,['8.65 s tap 120 2'],'only this phone, only this read, with the time');
+ assert.deepEqual(e.in_14_days,{this_failure:1,same_operation_ok:2,other_devices_same_failure:0});
+ assert.equal(e.latest.length,1);assert.deepEqual(e.latest[0].before,[{operation:'post.detail',result:'ok',seconds:9,minutes_before:1}]);
+ assert.equal(e.latest[0].next.result,'ok');assert.match(e.latest[0].recorded_on_screen,/control_miss.*全部/);assert.match(e.device,/OPPO/);
+});
+
+const usable=spawnSync('bwrap',['--ro-bind','/','/','--unshare-all','true']).status===0;
+test('tests run without network, home, host sockets or a writable .git',{skip:!usable&&'bwrap is not usable here'},t=>{
+ const f=setup(t),box=sandbox(f.repo,f.tree);
+ f.put('test/probe.js',`const fs=require('fs'),net=require('net'),out={home:fs.existsSync(${JSON.stringify(os.homedir())}),run:fs.existsSync('/run'),env:Object.keys(process.env).sort().join()};
+try{fs.appendFileSync('.git/config','x');out.git=true;}catch{out.git=false;}
+net.connect(18199,'127.0.0.1').on('error',e=>{out.net=e.code;console.log(JSON.stringify(out));}).on('connect',()=>{out.net='open';console.log(JSON.stringify(out));process.exit();});`);
+ const r=box(['node','test/probe.js']);assert.ok(r.ok,r.out);const o=JSON.parse(r.out);
+ assert.deepEqual([o.home,o.run,o.git],[false,false,false]);assert.notEqual(o.net,'open');assert.ok(!/TOKEN|SECRET|KEY/.test(o.env),o.env);
+});

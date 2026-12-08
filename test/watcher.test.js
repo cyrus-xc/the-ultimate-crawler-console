@@ -424,3 +424,15 @@ test('a campaign post check that stops is reported once, and once when it comple
  write({posts:[creatorPost('p1','ChiChi')]});await run();
  assert.equal(texts().length,3);assert.match(texts()[1],/completing again/);assert.match(texts()[2],/ChiChi/);
 });
+
+test('a fix draft that passed its checks is told once and marked not live; others are only journaled',async t=>{
+ const f=setup(t),root=path.join(f.runtime,'fix-drafts');
+ const put=(id,r)=>{fs.mkdirSync(path.join(root,id),{recursive:true});fs.writeFileSync(path.join(root,id,'report.json'),JSON.stringify({schema:'fix_draft_v1',model:'qwen3.8-flash',request:{failure:'FILTER_RESET_UNAVAILABLE',op:'search.posts',device:'android:c7dee0b3'},times:9,turns:30,seconds:400,...r}));};
+ put('a',{status:'draft',cause:'the panel was read too early',change:'it is waited for',files:['adapters/xhs-phone/navigation.js','test/navigation.test.js']});
+ put('b',{status:'gave_up',missing:'the screen'});fs.mkdirSync(path.join(root,'running'));
+ const w=new Watcher({runtime:f.runtime,analysisRoot:f.analysis,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
+ await w.cycle();await w.cycle();
+ const sent=f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content).text);
+ assert.equal(sent.length,1);assert.match(sent[0],/^Fix draft by Qwen 3\.8, not live: FILTER_RESET_UNAVAILABLE during search\.posts on OPPO .*9 times[\s\S]*must review it before it is used/);
+ assert.match(fs.readFileSync(path.join(f.runtime,'watcher','journal.md'),'utf8'),/수정 초안 gave_up/);
+});

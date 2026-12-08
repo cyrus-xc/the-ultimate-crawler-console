@@ -1,0 +1,13 @@
+[Unit]
+Description=Crawler fix draft (the local model writes a fix for a repeated failure; nothing is applied)
+After=local-llm-proxy.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Development/the-ultimate-crawler-console
+Environment=ENABLE_TIKHUB_NETWORK=0
+ExecStart=/usr/bin/node tools/fixer/draft.js
+TimeoutStartSec=90min
+Nice=15
+UMask=0077
+MemoryMax=3G

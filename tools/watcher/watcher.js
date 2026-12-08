@@ -65,6 +65,16 @@ function readEnv(file){
  return env;
 }
 
+// The model source of the agent work; null unless it is the local one.
+function localSource(analysisRoot){
+ try{
+  const settings=JSON.parse(fs.readFileSync(path.join(analysisRoot,'runtime','llm-settings.json'),'utf8'));
+  const catalog=JSON.parse(fs.readFileSync(path.join(analysisRoot,'core','llm','sources.json'),'utf8'));
+  const source=catalog[settings.agent||settings.pipeline];
+  return source?.provider==='local'?source:null;   // never a metered source
+ }catch{return null;}
+}
+
 class Watcher {
  constructor({runtime,analysisRoot,until=Infinity,intervalMs=5*MIN,now=Date.now,fetchImpl=fetch,startedAt,service}){
   Object.assign(this,{runtime,analysisRoot,until,intervalMs,now,fetchImpl,serviceOverride:service});
@@ -129,14 +139,7 @@ class Watcher {
  }
 
  // ---- local model ----
- llmSource(){
-  try{
-   const settings=JSON.parse(fs.readFileSync(path.join(this.analysisRoot,'runtime','llm-settings.json'),'utf8'));
-   const catalog=JSON.parse(fs.readFileSync(path.join(this.analysisRoot,'core','llm','sources.json'),'utf8'));
-   const source=catalog[settings.agent||settings.pipeline];
-   return source?.provider==='local'?source:null;   // never a metered source
-  }catch{return null;}
- }
+ llmSource(){return localSource(this.analysisRoot);}
  async ask(system,user,{maxTokens=600,timeoutMs=300000}={}){
   const source=this.llmSource();if(!source)return null;
   // The model is shared with other agent work; keep this watcher's share small.
@@ -495,6 +498,22 @@ class Watcher {
   const open=Object.keys(late);
   if(open.length&&!open.some(id=>missing.has(id))&&await this.feishu('Campaign posts: no found post is waiting for ROCK-HOUSE any more.'))s.late={};
  }
+ // ---- fix drafts (tools/fixer/draft.js, its own timer) ----
+ // People hear only about a draft that passed every check; the rest is journaled.
+ async fixDrafts(){
+  const root=path.join(this.runtime,'fix-drafts');let names=[];
+  try{names=fs.readdirSync(root).sort();}catch{return;}
+  const seen=(this.state.fixDrafts??={});
+  for(const id of names){
+   if(seen[id])continue;
+   let r;try{r=JSON.parse(fs.readFileSync(path.join(root,id,'report.json'),'utf8'));}catch{continue;}
+   if(r?.schema!=='fix_draft_v1')continue;
+   const who=operator.modelName(r.model),where=`${r.request.failure} during ${r.request.op} on ${nameOf(r.request.device)} (${r.times} times in 14 days)`;
+   if(r.status==='draft'&&!await this.feishu(`Fix draft by ${who}, not live: ${where}\nCause: ${r.cause}\nChange: ${r.change}\nFiles: ${r.files.join(', ')}\nAll tests pass, and its new test fails without the change. It can still be wrong, so a person or Claude must review it before it is used (runtime/fix-drafts/${id}).`))continue;
+   this.journal(`수정 초안 ${r.status} · ${r.request.failure}`,`- ${where}\n- ${r.reason||r.cause||r.missing||'-'}\n- ${id}, ${r.turns??0}단계, ${r.seconds}초`);
+   seen[id]=r.status;
+  }
+ }
  async cycle(){
   const now=this.now();
   await this.modelHealth(now);this.save();
@@ -503,6 +522,7 @@ class Watcher {
   await this.postCovers(now);this.save();
   await this.campaignPosts(now);this.save();
   await this.incidents(now);this.save();
+  await this.fixDrafts();this.save();
   if(this.checkup){await this.checkup.cycle(now);this.save();}
   await this.summaries(now);this.save();
   if(this.planner){await this.planner.cycle(now);this.save();}
@@ -542,4 +562,4 @@ if(require.main===module){
  watcher.run({onError:e=>process.stderr.write('[watcher] '+(e.code||e.message)+'\n')})
   .then(()=>process.exit(0),e=>{process.stderr.write(String(e)+'\n');process.exit(1);});
 }
-module.exports={Watcher,DETECTION,SELF_FIX};
+module.exports={Watcher,localSource,DETECTION,SELF_FIX};

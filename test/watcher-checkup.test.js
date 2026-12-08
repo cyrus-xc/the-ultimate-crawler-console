@@ -30,7 +30,7 @@ function setup(t,{answer=f=>f.map(x=>({id:x.id,tell:false,why:'1 of many'})),uni
  const w=new Watcher({runtime,analysisRoot:analysis,until:now+1,now:()=>now,fetchImpl});w.state.model={up:true,served:'qwen3.8-flash'};
  w.checkup=new Checkup(w,{units:async()=>units()});
  const read=(code,scope='item')=>{store.submit({schema_version:'crawler.request.v1',idempotency_key:'k'+(++n),platform:'xiaohongshu',operation:'post.detail',effort:'full',targets:[{post_id:'n'+n}]});
-  const claim=store.claim();assert.ok(claim,'the phone takes the read');now+=20000;if(code)store.fail(claim,{code,scope});else store.db.prepare("UPDATE attempts SET state='succeeded',finished=? WHERE id=?").run(now,claim.attempt_id);};
+  const claim=store.claim();assert.ok(claim,'the phone takes the read');now+=20000;if(code)store.fail(claim,{code,scope});else store.commit(claim,{done:true});};
  const act=a=>store.db.prepare('INSERT INTO activities(kind,device_id,payload,state,created,decided,done_at,result) VALUES (?,?,?,?,?,?,?,?)').run(a.kind,OPPO,JSON.stringify({nickname:a.who}),a.state,now-HOUR,a.decided===false?null:now-HOUR,now,a.code?JSON.stringify({code:a.code}):null);
  const records=()=>{try{return fs.readFileSync(path.join(runtime,'watcher','checkup.jsonl'),'utf8').trim().split('\n').map(JSON.parse);}catch{return [];}};
  return {w,store,sent,asked,read,act,records,analysis,runtime,now:()=>now,later:ms=>{now+=ms;},check:()=>w.checkup.cycle(now)};
