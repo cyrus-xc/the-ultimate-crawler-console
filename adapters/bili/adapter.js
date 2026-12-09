@@ -2,6 +2,16 @@
 
 const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const VERSION = 'bili-headless-v1';
+const crypto = require('node:crypto');
+// WBI request signing (the web player's own scheme): key from /nav, md5 over the sorted query.
+const MIXIN = [46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52];
+function wbiQuery(params, mixinKey, nowSec) {
+  const all = {...params, wts: nowSec};
+  const query = Object.keys(all).sort().map(k => `${encodeURIComponent(k)}=${encodeURIComponent(String(all[k]).replace(/[!'()*]/g, ''))}`).join('&');
+  return `${query}&w_rid=${crypto.createHash('md5').update(query + mixinKey).digest('hex')}`;
+}
+const stripTags = v => typeof v === 'string' ? v.replace(/<[^>]+>/g, '').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&') : null;
+const https = v => typeof v === 'string' ? (v.startsWith('//') ? `https:${v}` : v.replace(/^http:/, 'https:')) : null;
 
 function fail(code, scope = 'device') {
   return Object.assign(new Error(code), {code, scope});
@@ -135,6 +145,38 @@ function normalizeSpaceItem(v) {
   };
 }
 
+function normalizeSearchItem(v) {
+  const bvid = typeof v?.bvid === 'string' ? v.bvid : null;
+  const [m, sec] = String(v?.duration || '').split(':').map(Number);
+  return {
+    platform: 'bili',
+    platform_post_id: bvid || (v?.aid != null ? `av${v.aid}` : null),
+    bvid,
+    aid: v?.aid != null ? String(v.aid) : null,
+    title: stripTags(v?.title),
+    description: typeof v?.description === 'string' ? v.description : null,
+    cover_url: https(v?.pic),
+    published_at: isoFromSec(v?.pubdate),
+    duration_seconds: Number.isFinite(m) && Number.isFinite(sec) ? m * 60 + sec : null,
+    author: {user_id: v?.mid != null ? String(v.mid) : null, nickname: typeof v?.author === 'string' ? v.author : null},
+    metrics: {plays: numOrNull(v?.play), likes: numOrNull(v?.like), collects: numOrNull(v?.favorites), comments: numOrNull(v?.review), danmaku: numOrNull(v?.danmaku)},
+    plays: numOrNull(v?.play),
+    url: bvid ? `https://www.bilibili.com/video/${bvid}` : null,
+  };
+}
+
+function normalizeComment(r) {
+  return {
+    comment_id: r?.rpid_str || (r?.rpid != null ? String(r.rpid) : null),
+    text: typeof r?.content?.message === 'string' ? r.content.message : null,
+    likes: numOrNull(r?.like),
+    reply_count: numOrNull(r?.rcount),
+    published_at: isoFromSec(r?.ctime),
+    ip_location: typeof r?.reply_control?.location === 'string' ? r.reply_control.location : null,
+    author: {user_id: r?.mid != null ? String(r.mid) : null, nickname: typeof r?.member?.uname === 'string' ? r.member.uname : null},
+  };
+}
+
 class BiliAdapter {
   constructor({env = process.env, fetchImpl = globalThis.fetch} = {}) {
     this.env = {...env};
@@ -148,8 +190,57 @@ class BiliAdapter {
       accept: 'application/json, text/plain, */*',
       referer: 'https://www.bilibili.com/',
     };
-    if (this.env.BILI_COOKIE) h.cookie = this.env.BILI_COOKIE;
+    if (this.cookieHeader) h.cookie = this.cookieHeader;
+    else if (this.env.BILI_COOKIE) h.cookie = this.env.BILI_COOKIE;
     return h;
+  }
+
+  // Cookies of the logged-in browser profile (web:bili:default).
+  setCookies(cookies) {
+    this.cookieHeader = (cookies || []).filter(c => c?.name && c.value != null).map(c => `${c.name}=${c.value}`).join('; ');
+  }
+
+  async mixinKey(signal) {
+    if (this.wbi && Date.now() - this.wbi.at < 3600e3) return this.wbi.key;
+    let body;
+    try {
+      const res = await this.fetchImpl('https://api.bilibili.com/x/web-interface/nav', {method: 'GET', headers: this.headers(), signal});
+      body = await res.json();
+    } catch {
+      if (signal?.aborted) throw fail('STOP_REQUESTED', 'device');
+      throw fail('UPSTREAM_ERROR', 'device');
+    }
+    const img = body?.data?.wbi_img;  // also present while logged out (code -101)
+    if (!img?.img_url || !img?.sub_url) throw fail('UPSTREAM_ERROR', 'device');
+    const raw = [img.img_url, img.sub_url].map(u => u.slice(u.lastIndexOf('/') + 1).split('.')[0]).join('');
+    this.wbi = {key: MIXIN.map(i => raw[i]).join('').slice(0, 32), at: Date.now()};
+    return this.wbi.key;
+  }
+
+  async wbiJson(base, params, signal) {
+    const key = await this.mixinKey(signal);
+    return this.fetchJson(`${base}?${wbiQuery(params, key, Math.floor(Date.now() / 1000))}`, signal);
+  }
+
+  // Every subtitle track of the first part: uploaded ones and the AI ones (needs a login).
+  async subtitles(video, ctx) {
+    const player = await ctx.input(() => this.wbiJson('https://api.bilibili.com/x/player/wbi/v2', {aid: video.aid, cid: video.cid}, ctx.signal));
+    const out = [];
+    for (const track of (player.data?.subtitle?.subtitles || []).slice(0, 6)) {
+      const url = https(track.subtitle_url);
+      if (!url) continue;
+      let body = null;
+      try {
+        const res = await ctx.input(() => this.fetchImpl(url, {method: 'GET', headers: {'user-agent': UA, referer: 'https://www.bilibili.com/'}, signal: ctx.signal}));
+        if (res.ok) body = await res.json();
+      } catch {
+        if (ctx.signal?.aborted) throw fail('STOP_REQUESTED', 'device');
+      }
+      const segments = Array.isArray(body?.body) ? body.body.map(s => ({start: s.from, end: s.to, text: s.content})) : null;
+      out.push({language: track.lan || null, label: track.lan_doc || null, auto: String(track.lan || '').startsWith('ai-') || !!track.ai_type,
+        segments, text: segments ? segments.map(s => s.text).join('\n') : null});
+    }
+    return out;
   }
 
   async fetchJson(url, signal) {
@@ -235,6 +326,7 @@ class BiliAdapter {
       const json = await ctx.input(() => this.fetchJson(`https://api.bilibili.com/x/web-interface/view?${query}`, ctx.signal));
       if (!json.data) throw fail('VIDEO_PRIVATE_OR_DELETED', 'item');
       const data = normalizeVideo(json.data, json);
+      if (operation === 'post.detail' && this.cookieHeader && json.data.cid) data.subtitles = await this.subtitles(json.data, ctx);
       ctx.commit({
         items: [{key: `post:${data.platform_post_id || target.post_id}`, value: {phase: 'result', data, observed_at: new Date().toISOString()}}],
         checkpoint: cp([data.platform_post_id || target.post_id]),
@@ -271,8 +363,10 @@ class BiliAdapter {
 
       for (let step = 0; step < maxPages && collected < maxItems; step++, page++) {
         ctx.guard();
-        const url = `https://api.bilibili.com/x/space/arc/search?mid=${encodeURIComponent(mid)}&pn=${page}&ps=${ps}&order=pubdate`;
-        const json = await ctx.input(() => this.fetchJson(url, ctx.signal));
+        const json = await ctx.input(() => this.wbiJson('https://api.bilibili.com/x/space/wbi/arc/search', {mid, pn: page, ps, order: 'pubdate',
+          platform: 'web', web_location: 1550101, dm_img_list: '[]', dm_img_str: 'V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ',
+          dm_cover_img_str: 'QU5HTEUgKEludGVsLCBJbnRlbChSKSBVSEQgR3JhcGhpY3MgNjMwICgweDAwMDAzRTlCKSBEaXJlY3QzRDExIHZzXzVfMCBwc181XzApR29vZ2xlIEluYy4gKEludGVsKQ',
+          dm_img_inter: '{"ds":[],"wh":[0,0,0],"of":[0,0,0]}'}, ctx.signal));
         const vlist = json.data?.list?.vlist;
         if (!Array.isArray(vlist)) throw fail('UPSTREAM_ERROR', 'device');
         const filtered = [];
@@ -312,10 +406,60 @@ class BiliAdapter {
       return;
     }
 
+    const decided = async () => { const d = await ctx.waitForDecision(); return typeof d === 'object' ? d.action : d; };
+    if (operation === 'search.posts') {
+      const keyword = String(target.keyword || '').trim();
+      if (!keyword) throw fail('NOT_FOUND', 'item');
+      const order = {'综合': 'totalrank', '最新': 'pubdate', '最多播放': 'click', '最多收藏': 'stow', '最多弹幕': 'dm'}[params.sort] || 'totalrank';
+      const maxItems = params.max_items || 20, maxPages = Math.min(limits.max_pages || 5, 50);
+      const seen = new Set(ctx.resume.seen_ids || []);
+      for (let page = Number(ctx.resume.cursor) || 1, step = 0; step < maxPages && seen.size < maxItems; step++, page++) {
+        ctx.guard();
+        const json = await ctx.input(() => this.wbiJson('https://api.bilibili.com/x/web-interface/wbi/search/type', {search_type: 'video', keyword, page, order}, ctx.signal));
+        const rows = Array.isArray(json.data?.result) ? json.data.result : [];
+        const items = [];
+        for (const it of rows.map(normalizeSearchItem)) if (it.platform_post_id && !seen.has(it.platform_post_id) && seen.size < maxItems) { seen.add(it.platform_post_id); items.push(it); }
+        const end = !rows.length || page >= (Number(json.data?.numPages) || page);
+        ctx.commit({items: [{key: `page:${page}`, value: {phase: 'page', data: {platform: 'bili', keyword, sort: params.sort || '综合', page, items, end_observed: end, raw: json}, observed_at: new Date().toISOString()}}],
+          checkpoint: cp(seen, page + 1)});
+        if (await decided() === 'stop' || end) break;
+      }
+      return;
+    }
+
+    if (operation === 'post.comments') {
+      const vid = parseBiliVideoId(target.post_id, target.observed_url);
+      if (!vid) throw fail('NOT_FOUND', 'item');
+      let aid = vid.aid;
+      if (!aid) aid = (await ctx.input(() => this.fetchJson(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(vid.bvid)}`, ctx.signal))).data?.aid;
+      if (!aid) throw fail('VIDEO_PRIVATE_OR_DELETED', 'item');
+      const maxItems = params.max_items || 50, maxPages = Math.min(limits.max_pages || 10, 100);
+      const seen = new Set(ctx.resume.seen_ids || []);
+      let offset = ctx.resume.cursor || '';
+      for (let step = 0; step < maxPages && seen.size < maxItems; step++) {
+        ctx.guard();
+        const json = await ctx.input(() => this.wbiJson('https://api.bilibili.com/x/v2/reply/wbi/main', {oid: aid, type: 1, mode: 3, pagination_str: JSON.stringify({offset}), plat: 1, web_location: 1315875}, ctx.signal));
+        const rows = [...(offset ? [] : json.data?.top_replies || []), ...(json.data?.replies || [])];
+        const items = [];
+        for (const row of rows) {
+          const c = normalizeComment(row);
+          if (!c.comment_id || seen.has(c.comment_id) || seen.size >= maxItems) continue;
+          seen.add(c.comment_id); items.push(c);
+          if (params.include_replies) for (const sub of (row.replies || []).map(normalizeComment)) if (sub.comment_id && !seen.has(sub.comment_id)) { seen.add(sub.comment_id); items.push({...sub, parent_id: c.comment_id}); }
+        }
+        const next = json.data?.cursor?.pagination_reply?.next_offset || null, end = !!json.data?.cursor?.is_end || !next;
+        ctx.commit({items: [{key: `page:${offset || 'first'}`, value: {phase: 'page', data: {platform: 'bili', post_id: vid.bvid || `av${aid}`, items, total_count: numOrNull(json.data?.cursor?.all_count), end_observed: end, raw: json}, observed_at: new Date().toISOString()}}],
+          checkpoint: cp(seen, next)});
+        if (await decided() === 'stop' || end) break;
+        offset = next;
+      }
+      return;
+    }
+
     throw fail('UNSUPPORTED_OPERATION', 'item');
   }
 
   async close() {}
 }
 
-module.exports = {BiliAdapter, parseBiliVideoId, parseBiliMid, normalizeVideo, normalizeProfile, normalizeSpaceItem};
+module.exports = {BiliAdapter, parseBiliVideoId, parseBiliMid, normalizeVideo, normalizeProfile, normalizeSpaceItem, normalizeSearchItem, normalizeComment, wbiQuery};

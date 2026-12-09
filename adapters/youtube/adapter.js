@@ -141,6 +141,50 @@ function parseAtomFeed(xml) {
   return {channel_id: channelId, nickname: channelName || null, items: entries};
 }
 
+const fsx = require('node:fs'), pathx = require('node:path'), osx = require('node:os');
+const isoFromEpoch = sec => Number.isFinite(sec) ? new Date(sec * 1000).toISOString() : null;
+function normalizeComment(c) {
+  return {
+    comment_id: typeof c?.id === 'string' ? c.id : null,
+    parent_id: c?.parent && c.parent !== 'root' ? c.parent : null,
+    text: typeof c?.text === 'string' ? c.text : null,
+    likes: numOrNull(c?.like_count),
+    published_at: isoFromEpoch(c?.timestamp),
+    pinned: !!c?.is_pinned,
+    author: {user_id: typeof c?.author_id === 'string' ? c.author_id : null, nickname: typeof c?.author === 'string' ? c.author : null},
+  };
+}
+function normalizeSearchEntry(e) {
+  const id = typeof e?.id === 'string' ? e.id : null;
+  return {
+    platform: 'youtube',
+    platform_post_id: id,
+    title: typeof e?.title === 'string' ? e.title : null,
+    description: typeof e?.description === 'string' ? e.description : null,
+    duration_seconds: numOrNull(e?.duration),
+    published_at: isoFromEpoch(e?.timestamp),
+    author: {user_id: typeof e?.channel_id === 'string' ? e.channel_id : null, nickname: typeof (e?.channel || e?.uploader) === 'string' ? (e.channel || e.uploader) : null},
+    metrics: {plays: numOrNull(e?.view_count)},
+    plays: numOrNull(e?.view_count),
+    url: id ? `https://www.youtube.com/watch?v=${id}` : null,
+  };
+}
+// Uploaded tracks first (original language, Chinese, English), then the original-language auto track.
+function pickSubtitleTracks(info) {
+  const manual = Object.keys(info?.subtitles || {}).filter(k => k !== 'live_chat');
+  const rank = k => (info?.language && k.startsWith(info.language) ? 0 : /^zh/.test(k) ? 1 : /^en/.test(k) ? 2 : 3);
+  const picked = manual.sort((a, b) => rank(a) - rank(b)).slice(0, 4).map(language => ({language, auto: false}));
+  const auto = Object.keys(info?.automatic_captions || {});
+  const orig = auto.find(k => k.endsWith('-orig')) || (info?.language && auto.includes(info.language) ? info.language : null);
+  if (orig && !picked.some(t => t.language === orig.replace(/-orig$/, ''))) picked.push({language: orig, auto: true});
+  return picked;
+}
+function json3Segments(body) {
+  return (body?.events || []).filter(e => Array.isArray(e.segs)).map(e => ({
+    start: (e.tStartMs || 0) / 1000, end: ((e.tStartMs || 0) + (e.dDurationMs || 0)) / 1000, text: e.segs.map(s => s.utf8 || '').join('').trim(),
+  })).filter(s => s.text);
+}
+
 function mapYtDlpError(stderr = '', code = null) {
   const msg = String(stderr || '');
   if (/private video|video unavailable|has been removed|account associated with this video has been terminated|members-only/i.test(msg)) {
@@ -244,12 +288,27 @@ class YouTubeAdapter {
     this.version = VERSION;
   }
 
-  runYtDlp(args, signal) {
+  // Cookies of the logged-in browser profile (web:youtube:default), as a private Netscape file.
+  setCookies(cookies) {
+    this.cookieDir ??= fsx.mkdtempSync(pathx.join(osx.tmpdir(), 'crawler-youtube-'));
+    const file = pathx.join(this.cookieDir, 'cookies.txt');
+    const lines = (cookies || []).filter(c => c?.name && c.domain).map(c => [c.domain, c.domain.startsWith('.') ? 'TRUE' : 'FALSE', c.path || '/',
+      c.secure ? 'TRUE' : 'FALSE', Math.max(0, Math.floor(c.expires > 0 ? c.expires : 0)), c.name, c.value].join('\t'));
+    fsx.writeFileSync(file, ['# Netscape HTTP Cookie File', ...lines].join('\n') + '\n', {mode: 0o600});
+    this.cookieFile = file;
+  }
+
+  ytDlpBase() {
+    const runtimes = this.env.YTDLP_JS_RUNTIMES ?? (this.cookieFile ? 'node' : '');
+    return [...(this.cookieFile ? ['--cookies', this.cookieFile] : []), ...(runtimes ? ['--js-runtimes', runtimes] : []), '--ignore-no-formats-error'];
+  }
+
+  runYtDlp(args, signal, timeout = 45000) {
     return new Promise((resolve, reject) => {
       this.execFileImpl(
         this.ytDlpBin,
-        args,
-        {timeout: 45000, maxBuffer: 16 * 1024 * 1024, signal},
+        [...this.ytDlpBase(), ...args],
+        {timeout, maxBuffer: 16 * 1024 * 1024, signal},
         (err, stdout, stderr) => {
           if (err) {
             if (signal?.aborted) return reject(fail('STOP_REQUESTED', 'device'));
@@ -263,6 +322,38 @@ class YouTubeAdapter {
         },
       );
     });
+  }
+
+  // post.detail: metadata, then the picked subtitle tracks from the same extraction.
+  async fetchVideoWithSubtitles(videoId, signal) {
+    const dir = fsx.mkdtempSync(pathx.join(osx.tmpdir(), 'crawler-yt-subs-'));
+    try {
+      const info = await this.runYtDlp(['--dump-single-json', '--no-warnings', '--skip-download', `https://www.youtube.com/watch?v=${videoId}`], signal);
+      const data = normalizeFromYtDlp(info);
+      const tracks = pickSubtitleTracks(info);
+      data.subtitles = [];
+      if (tracks.length) {
+        const infoFile = pathx.join(dir, 'info.json');
+        fsx.writeFileSync(infoFile, JSON.stringify(info));
+        try {
+          await this.runYtDlp(['--load-info-json', infoFile, '--skip-download', '--write-subs', '--write-auto-subs', '--sub-format', 'json3',
+            '--sub-langs', tracks.map(t => t.language).join(','), '-o', pathx.join(dir, 'sub'), '--print', '%(id)s'], signal, 90000).catch(err => {
+            if (err.code !== 'UPSTREAM_ERROR') throw err;  // --print is not JSON: success lands here
+          });
+        } catch (err) {
+          if (signal?.aborted) throw err;
+        }
+        for (const track of tracks) {
+          const file = pathx.join(dir, `sub.${track.language}.json3`);
+          let segments = null;
+          try { segments = json3Segments(JSON.parse(fsx.readFileSync(file, 'utf8'))); } catch { /* track not delivered */ }
+          data.subtitles.push({language: track.language.replace(/-orig$/, ''), auto: track.auto, segments, text: segments ? segments.map(s => s.text).join('\n') : null});
+        }
+      }
+      return data;
+    } finally {
+      fsx.rmSync(dir, {recursive: true, force: true});
+    }
   }
 
   async fetchText(url, signal) {
@@ -432,7 +523,7 @@ class YouTubeAdapter {
     if (operation === 'post.detail' || operation === 'post.metrics') {
       const videoId = parseYouTubeVideoId(target.post_id, target.observed_url);
       if (!videoId) throw fail('NOT_FOUND', 'item');
-      const data = await ctx.input(() => this.fetchVideoDetail(videoId, ctx.signal));
+      const data = await ctx.input(() => operation === 'post.detail' && this.cookieFile ? this.fetchVideoWithSubtitles(videoId, ctx.signal) : this.fetchVideoDetail(videoId, ctx.signal));
       ctx.commit({
         items: [{key: `post:${data.platform_post_id || videoId}`, value: {phase: 'result', data, observed_at: new Date().toISOString()}}],
         checkpoint: cp([data.platform_post_id || videoId]),
@@ -478,10 +569,39 @@ class YouTubeAdapter {
       return;
     }
 
+    if (operation === 'post.comments') {
+      const videoId = parseYouTubeVideoId(target.post_id, target.observed_url);
+      if (!videoId) throw fail('NOT_FOUND', 'item');
+      const max = Math.min(params.max_items || 50, 2000), replies = params.include_replies ? 10 : 0;
+      const info = await ctx.input(() => this.runYtDlp(['--dump-single-json', '--no-warnings', '--skip-download', '--write-comments',
+        '--extractor-args', `youtube:max_comments=${max},all,${replies ? max : 0},${replies};comment_sort=top`, `https://www.youtube.com/watch?v=${videoId}`], ctx.signal, 180000));
+      const items = (info.comments || []).map(normalizeComment).filter(c => c.comment_id).slice(0, max);
+      ctx.commit({items: [{key: 'page:1', value: {phase: 'page', data: {platform: 'youtube', post_id: videoId, items, total_count: numOrNull(info.comment_count), end_observed: true}, observed_at: new Date().toISOString()}}],
+        checkpoint: cp(items.map(c => c.comment_id))});
+      await ctx.waitForDecision();
+      return;
+    }
+
+    if (operation === 'search.posts') {
+      const keyword = String(target.keyword || '').trim();
+      if (!keyword) throw fail('NOT_FOUND', 'item');
+      const max = Math.min(params.max_items || 20, 200);
+      const info = await ctx.input(() => this.runYtDlp(['--dump-single-json', '--flat-playlist', '--no-warnings',
+        `${params.sort === '最新' ? 'ytsearchdate' : 'ytsearch'}${max}:${keyword}`], ctx.signal, 90000));
+      const items = (info.entries || []).map(normalizeSearchEntry).filter(i => i.platform_post_id);
+      ctx.commit({items: [{key: 'page:1', value: {phase: 'page', data: {platform: 'youtube', keyword, sort: params.sort || '综合', items, end_observed: true}, observed_at: new Date().toISOString()}}],
+        checkpoint: cp(items.map(i => i.platform_post_id))});
+      await ctx.waitForDecision();
+      return;
+    }
+
     throw fail('UNSUPPORTED_OPERATION', 'item');
   }
 
-  async close() {}
+  async close() {
+    if (this.cookieDir) fsx.rmSync(this.cookieDir, {recursive: true, force: true});
+    this.cookieDir = this.cookieFile = null;
+  }
 }
 
-module.exports = {YouTubeAdapter, parseYouTubeVideoId, parseYouTubeChannel, parseAtomFeed, extractAssignedJson, parseCompactCount};
+module.exports = {YouTubeAdapter, normalizeComment, normalizeSearchEntry, pickSubtitleTracks, json3Segments, parseYouTubeVideoId, parseYouTubeChannel, parseAtomFeed, extractAssignedJson, parseCompactCount};

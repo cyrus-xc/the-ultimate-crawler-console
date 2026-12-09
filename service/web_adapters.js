@@ -13,6 +13,14 @@ function registerWebAdapters(store,{env=process.env}={}){
   const id=platform==='xiaohongshu'?'web:xhs:default':'web:douyin:default';const capabilities=operations.map(operation=>({platform,operation,...(operation==='search.posts'?{sorts:platform==='xiaohongshu'?['综合','最新','最多点赞','最多评论','最多收藏']:['综合','最新','最多点赞']}: {})}));
   store.register({id,kind:'web',capabilities});adapters.set(id,new Adapter({env}));
  }
+ // Bilibili and YouTube: a logged-in browser profile signs in, the HTTP readers read with its cookies.
+ const {MediaWebAdapter}=require('../adapters/media-web/adapter');
+ const MEDIA_OPERATIONS=['link.resolve','search.posts','profile.get','profile.posts','post.detail','post.metrics','post.comments'];
+ for(const [platform,flag,sorts] of [['bili','CRAWLER_BILI_WEB_ENABLED',['综合','最新','最多播放','最多收藏','最多弹幕']],['youtube','CRAWLER_YOUTUBE_WEB_ENABLED',['综合','最新']]]){
+  if(!enabled(env[flag]))continue;const id=`web:${platform}:default`;
+  store.register({id,kind:'web',capabilities:MEDIA_OPERATIONS.map(operation=>({platform,operation,...(operation==='search.posts'?{sorts}:{})}))});
+  adapters.set(id,new MediaWebAdapter({env,platform}));
+ }
  return adapters;
 }
 module.exports={registerWebAdapters};

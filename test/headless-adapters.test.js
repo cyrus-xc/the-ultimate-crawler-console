@@ -59,6 +59,7 @@ async function execRequest(store, worker, input) {
 
 test('BiliAdapter collects post.metrics (plays/likes/coins/collects/comments/shares), profile.get, profile.posts, and link.resolve with raw_ref archiving', async t => {
   const fetchImpl = async url => {
+    if (url.endsWith('/x/web-interface/nav')) return jsonRes({code: -101, data: {wbi_img: {img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png', sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png'}}});
     if (url.startsWith('https://b23.tv/')) {
       return textRes('', 302, {location: 'https://www.bilibili.com/video/BV1xx411c7mD?p=1'});
     }
@@ -89,7 +90,7 @@ test('BiliAdapter collects post.metrics (plays/likes/coins/collects/comments/sha
         },
       });
     }
-    if (url.includes('/x/space/arc/search?mid=123456')) {
+    if (url.includes('/x/space/wbi/arc/search?') && url.includes('mid=123456') && /w_rid=[0-9a-f]{32}/.test(url)) {
       return jsonRes({
         code: 0,
         data: {

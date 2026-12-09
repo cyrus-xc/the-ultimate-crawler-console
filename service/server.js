@@ -39,6 +39,8 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
   const desktopActions=new Map(),loginUploads=new Map(),phoneActions=new Map(),loginQrs=new Map(),preempted=new Map();
   const drainPhone=async lease=>{const action=phoneActions.get(lease.token);if(action){action.controller.abort(problem('STOP_REQUESTED',409));await action.promise.catch(()=>{});}};
   const drainDesktop=async lease=>{const active=desktopActions.get(lease.token);if(active){await active.adapter.close();await active.promise.catch(()=>{});}};
+  const webDevice=id=>typeof id==='string'&&store.devices().some(d=>d.id===id&&d.kind==='web');
+  const webPlatform=id=>({xhs:'xiaohongshu'})[String(id).split(':')[1]]||String(id).split(':')[1];
   const desktopAction=async(lease,action)=>{
     const held=store.assertLease(lease,{externalOnly:true});if(!held.owner.startsWith('external:'+scope+':'))throw problem('LEASE_NOT_OWNED',403);
     const adapter=scheduler?.worker?.adapters?.get(lease.device_id);if(!adapter?.[action])throw problem('DESKTOP_UNAVAILABLE',503);
@@ -198,7 +200,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
       if(discoveryRoute&&req.method==='POST'){const input=await body(req);return send(200,await (discoveryRoute[2]==='complete'?discovery.complete(discoveryRoute[1],input,scope):discovery.cancel(discoveryRoute[1],scope)));}
       if(url.pathname==='/v1/requests'&&req.method==='GET'){const q=k=>url.searchParams.get(k)||undefined;return send(200,store.requestsFor({operation:q('operation'),platform:q('platform'),target:q('target'),limit:q('limit'),scope}));}
       if(url.pathname==='/v1/requests'&&req.method==='POST')return send(202,store.submit(await body(req),scope));
-      if(url.pathname==='/v1/desktop/close'&&req.method==='POST'){const input=await body(req);if(!['web:xhs:default','web:douyin:default'].includes(input.lease?.device_id))throw problem('WEB_DEVICE_REQUIRED',409);await desktopAction(input.lease,'close');return send(200,{closed:true});}
+      if(url.pathname==='/v1/desktop/close'&&req.method==='POST'){const input=await body(req);if(!webDevice(input.lease?.device_id))throw problem('WEB_DEVICE_REQUIRED',409);await desktopAction(input.lease,'close');return send(200,{closed:true});}
       if(url.pathname==='/v1/desktop/qr'&&req.method==='POST'){
         const input=await body(req),result=await desktopAction(input.lease,'loginQr'),key=input.lease.device_id;
         if(result.authenticated)loginQrs.delete(key);
@@ -206,7 +208,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         return send(200,result);
       }
       if(url.pathname==='/v1/desktop/qr-current'&&req.method==='GET'){
-        const key=url.searchParams.get('device_id');if(!['web:xhs:default','web:douyin:default'].includes(key))throw problem('WEB_DEVICE_REQUIRED',400);
+        const key=url.searchParams.get('device_id');if(!webDevice(key))throw problem('WEB_DEVICE_REQUIRED',400);
         const qr=loginQrs.get(key);if(!qr)throw problem('QR_NOT_AVAILABLE',409);if(Date.now()>=qr.expires_at)throw problem('QR_EXPIRED',409);return send(200,qr);
       }
       if(url.pathname==='/v1/desktop/open'&&req.method==='POST'){
@@ -219,10 +221,10 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         const held=store.assertLease(input.lease,{externalOnly:true});if(!held.owner.startsWith('external:'+scope+':'))throw problem('LEASE_NOT_OWNED',403);
         const device=store.devices().find(d=>d.id===input.lease.device_id);if(device.kind!=='web'||device.quarantined)throw problem('DEVICE_RECOVERY_REQUIRED',409);
         try{await desktopAction(input.lease,'resume');}catch(error){
-          if(error.code==='LOGIN_REQUIRED'){store.assertLease(input.lease,{externalOnly:true});const platform=device.id==='web:xhs:default'?'xiaohongshu':'douyin';store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(JSON.stringify({...device.faults,[platform]:error.code}),device.id);store.event(null,'device.login_required',{device_id:device.id,platform,code:error.code});}
+          if(error.code==='LOGIN_REQUIRED'){store.assertLease(input.lease,{externalOnly:true});const platform=device.capabilities?.[0]?.platform||webPlatform(device.id);store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(JSON.stringify({...device.faults,[platform]:error.code}),device.id);store.event(null,'device.login_required',{device_id:device.id,platform,code:error.code});}
           throw error;
         }
-        const platform=device.id==='web:xhs:default'?'xiaohongshu':'douyin',faults={...device.faults};delete faults[platform];
+        const platform=device.capabilities?.[0]?.platform||webPlatform(device.id),faults={...device.faults};delete faults[platform];
         store.db.prepare("UPDATE devices SET faults=?,health='ready' WHERE id=?").run(JSON.stringify(faults),device.id);store.event(null,'device.recovered',{device_id:device.id,platform});return send(200,{resumed:true});
       }
       if(['/v1/device-provision/chrome','/v1/device-provision/chrome-export'].includes(url.pathname)&&req.method==='POST'){
