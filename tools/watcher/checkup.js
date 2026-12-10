@@ -19,6 +19,8 @@ const TIMERS={'crawler-posts-tick.timer':'post drafting','crawler-fix-draft.time
 const JOBS={'crawler-posts-tick.service':'post drafting','crawler-fix-draft.service':'the fix drafts'};
 const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web','web:douyin:default':'Douyin web','web:bili:default':'Bilibili web','web:youtube:default':'YouTube web','headless:bili':'Bilibili headless','headless:youtube':'YouTube headless'};
 const BAD_AUTH=new Set(['expired','verification_required','restricted','banned']);
+const ACTIVITY_UI_FIX_CODES=new Set(['FOLLOW_BUTTON_NOT_FOUND','DM_SEND_CONTROL_UNAVAILABLE','PUBLISH_SHEET_UNCONFIRMED','PUBLISH_CONTENT_MISMATCH','PUBLISH_UNCONFIRMED']);
+const ACTIVITY_DATA_HINT_CODES=new Set(['INVALID_USER_ID','USER_AMBIGUOUS']);
 const nameOf=id=>NAMES[id]||id;
 const parse=text=>{try{return JSON.parse(text);}catch{return null;}};
 const times=n=>n===1?'once':`${n} times`;
@@ -91,7 +93,7 @@ function gather(db,{now,from,units=null}){
   const unseen=a.kind==='post'&&a.code==='PUBLISH_UNCONFIRMED';
   findings.push({key:'activity:'+k,ref:group.at(-1).id,kind:a.state==='expired'?'approved_but_not_sent':unseen?'post_sent_but_not_seen':a.kind+'_failed',must:a.kind==='post',device:a.device,op:a.kind,code:a.code,count:like.filter(b=>b.code===a.code&&b.state===a.state).length,
    what:unseen?`a post on ${nameOf(a.device)} was sent, but the crawler could not see it afterwards${who?': '+who:''}. It may be online: look at the account's own notes before anything is posted again`:a.state==='expired'?`${group.length} approved ${a.kind}(s) on ${nameOf(a.device)} were not sent in time and expired${who?': '+who:''}`:`${group.length} ${a.kind}(s) on ${nameOf(a.device)} failed with ${a.code}${who?': '+who:''}`,
-   numbers:{same_result_30_days:like.filter(b=>b.code===a.code&&b.state===a.state).length,worked_30_days:like.filter(b=>b.state==='done').length}});
+   numbers:{category:ACTIVITY_UI_FIX_CODES.has(a.code)?'ui_locator':ACTIVITY_DATA_HINT_CODES.has(a.code)?'data_or_disambiguation':'activity',same_result_30_days:like.filter(b=>b.code===a.code&&b.state===a.state).length,worked_30_days:like.filter(b=>b.state==='done').length}});
  }
  const waiting=db.prepare("SELECT count(*) n,min(queued_at) oldest FROM requests WHERE state IN ('queued','waiting_resources')").get();
  if(waiting.n&&waiting.oldest<now-4*HOUR)findings.push({key:'queue',lasting:true,kind:'work_waiting',what:`${waiting.n} read request(s) are waiting, the oldest for ${Math.floor((now-waiting.oldest)/HOUR)} hours`,numbers:{waiting:waiting.n}});
@@ -115,7 +117,8 @@ function parseDecision(text,findings){
  if(!Array.isArray(list)||!list.some(x=>findings[x?.id-1]&&typeof x.tell==='boolean'))return null;
  return findings.map((f,i)=>{
   const x=list.find(y=>y?.id===i+1&&typeof y.tell==='boolean'),say=v=>typeof v==='string'&&v.trim()?v.trim().slice(0,300):null;
-  return {tell:!!f.must||!x||x.tell,why:say(x?.why),code_change:f.code&&f.count>=4?say(x?.code_change):null};
+  const canPatch=Boolean(f.code&&!ACTIVITY_DATA_HINT_CODES.has(f.code)&&(f.count>=4||(ACTIVITY_UI_FIX_CODES.has(f.code)&&f.count>=3)));
+  return {tell:!!f.must||!x||x.tell,why:say(x?.why),code_change:canPatch?say(x?.code_change):null};
  });
 }
 

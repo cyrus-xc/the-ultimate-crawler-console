@@ -11,6 +11,8 @@ import re
 import urllib.error
 import urllib.request
 
+from pathlib import Path
+
 from . import validate
 from .themes import context
 
@@ -71,7 +73,31 @@ JSON 字段：
 - 不要显得像营销号，不要号召“关注我”“点赞收藏”。"""
 
 
-def build_messages(persona, theme_ids, day, food_angle, recent, problems=None):
+_HINT_FORBID = re.compile(r'(微信|vx|v信|QQ|电话|手机号|http|www\.|广告|推广|团购|优惠|下单|价格|金额)', re.I)
+
+
+def load_post_performance_hint(hint_path=None):
+    """Optional Q3 content feedback hint from XHS_PERFORMANCE_HINTS_FILE or shared posts root."""
+    raw_path = hint_path or os.environ.get('XHS_PERFORMANCE_HINTS_FILE')
+    if not raw_path:
+        if os.environ.get('PYTEST_CURRENT_TEST') or os.environ.get('CRAWLER_FIX_SANDBOX'):
+            return None
+        from .common import posts_root
+        candidate = posts_root() / 'performance-hints.json'
+        if not candidate.exists():
+            return None
+        raw_path = str(candidate)
+    try:
+        data = json.loads(Path(raw_path).read_text(encoding='utf-8'))
+        hint = str(data.get('post_hint') or '').strip()
+        if not hint or _HINT_FORBID.search(hint):
+            return None
+        return hint[:180]
+    except Exception:
+        return None
+
+
+def build_messages(persona, theme_ids, day, food_angle, recent, problems=None, performance_hint=None):
     themes = {t['id']: t['label'] for t in persona['themes']}
     v = persona['voice']
     ctx = context(day)
@@ -90,6 +116,9 @@ def build_messages(persona, theme_ids, day, food_angle, recent, problems=None):
     ]
     if recent:
         user.append('最近发过的句子（不要重复相似的意思和句式）：\n- ' + '\n- '.join(r['quote'] for r in recent[-10:] if r.get('quote')))
+    perf_hint = performance_hint if performance_hint is not None else load_post_performance_hint()
+    if perf_hint and not _HINT_FORBID.search(perf_hint):
+        user.append(f'近期互动反馈（仅作语气与选题参考，严格遵守上述所有禁令）：{perf_hint}')
     if problems:
         user.append('上一版没有通过检查，问题：' + '；'.join(problems) + '。请重写并全部修正。')
     return [{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': '\n'.join(user)}]

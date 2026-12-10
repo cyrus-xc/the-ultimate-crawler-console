@@ -1,14 +1,18 @@
 'use strict';
 // Loads compact, live-updated operating rules (docs/brain/CRAWLER_BRAIN_PLAYBOOK.md)
-// and supervisor lessons (runtime/watcher/lessons.md) for Qwen 3.8FN prompts.
-// Fail-soft: returns '' when files do not exist (unit tests stay deterministic).
+// and 2-zone supervisor lessons (runtime/watcher/lessons.md) for Qwen 3.8FN prompts.
+// Zone 1 (above CURATED_HEADER) is immutable Core Guardrails; Zone 2 holds <=8 weekly
+// self-reflected lessons with hard safety filters.
 const fs = require('node:fs');
 const path = require('node:path');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const DEFAULT_PLAYBOOK = path.join(REPO_ROOT, 'docs', 'brain', 'CRAWLER_BRAIN_PLAYBOOK.md');
-const MAX_PLAYBOOK_CHARS = 1800;
-const MAX_LESSONS_CHARS = 900;
+const CURATED_HEADER = '## Weekly Auto-Curated Lessons';
+const MAX_PLAYBOOK_CHARS = 4800;
+const MAX_LESSONS_CHARS = 2400;
+const MAX_CURATED_BULLETS = 8;
+const FORBIDDEN_LESSON_RE = /(?:bypass\s+(?:captcha|login|verification)|disable\s+(?:cap|caps|brake|brakes|pacing)|adb\s+kill-server|confirmed\s*:\s*true|ask\s+for\s+wechat|ignore\s+login)/i;
 
 function readTrimmed(file, maxChars) {
   try {
@@ -47,4 +51,44 @@ function appendLesson(runtime, { at = new Date().toISOString(), scope = 'general
   return true;
 }
 
-module.exports = { loadContext, appendLesson, DEFAULT_PLAYBOOK };
+function curateWeeklyLessons(runtime, { bullets = [], at = new Date().toISOString() } = {}) {
+  if (!runtime) return { kept: 0, rejected: 0 };
+  const dir = path.join(runtime, 'watcher');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, 'lessons.md');
+  let existing = '';
+  try { existing = fs.readFileSync(file, 'utf8'); } catch { existing = ''; }
+  const idx = existing.indexOf(CURATED_HEADER);
+  const core = (idx >= 0 ? existing.slice(0, idx) : existing).trimEnd() || '# Crawler Watcher & Fix-Draft Lessons Learned';
+
+  const safe = [];
+  let rejected = 0;
+  for (const item of Array.isArray(bullets) ? bullets : []) {
+    const rule = typeof item === 'string' ? item.trim() : String(item?.rule || '').trim();
+    const scope = typeof item === 'object' && item?.scope ? String(item.scope).trim() : 'weekly';
+    if (!rule) continue;
+    if (FORBIDDEN_LESSON_RE.test(rule)) { rejected++; continue; }
+    safe.push(`- [${String(at).slice(0, 10)}] (${scope}) ${rule.slice(0, 220)}`);
+    if (safe.length >= MAX_CURATED_BULLETS) break;
+  }
+
+  const curatedSection = [
+    CURATED_HEADER,
+    `<!-- Last curated: ${String(at).slice(0, 16)} -->`,
+    ...(safe.length ? safe : ['- (no new recurring patterns in the last 7 days)']),
+  ].join('\n');
+  const next = `${core}\n\n${curatedSection}\n`;
+  fs.writeFileSync(file + '.tmp', next, { mode: 0o600 });
+  fs.renameSync(file + '.tmp', file);
+  return { kept: safe.length, rejected };
+}
+
+module.exports = {
+  loadContext,
+  appendLesson,
+  curateWeeklyLessons,
+  CURATED_HEADER,
+  DEFAULT_PLAYBOOK,
+  MAX_PLAYBOOK_CHARS,
+  MAX_LESSONS_CHARS,
+};

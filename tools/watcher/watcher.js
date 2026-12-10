@@ -24,6 +24,8 @@ const {appEnds,uiCode,APP_ENDED_CODES}=require('../../service/store');
 const {APP_ENDS_PER_DAY,phoneDay}=require('../../service/connection_recovery');
 const operator=require('./operator');
 const playbook=require('./playbook');
+const {runWebAuthHealthCheck}=require('./auth-health');
+const {runWeeklyReflection}=require('./reflection');
 const config=require('../settings');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
@@ -351,6 +353,15 @@ class Watcher {
   let incidents=[];try{incidents=fs.readFileSync(path.join(this.dir,'incidents.jsonl'),'utf8').split('\n').filter(Boolean).map(JSON.parse).filter(i=>i.at>=from&&i.at<=to);}catch{}
   return {devices:by,brakes,incidents:incidents.map(i=>({at:stamp(i.at),device:i.device,code:i.code,analysis:i.analysis}))};
  }
+ async webAuthHealth(now){
+  const s=(this.state.webAuthHealth??={});
+  const svc=typeof this.service==='function'?this.service():this.service;
+  await runWebAuthHealthCheck({runtime:this.runtime,service:svc,fetchImpl:this.fetchImpl||fetch,state:s,nowMs:now,journal:(t,b)=>this.journal(t,b)});
+ }
+ async weeklyReflection(now){
+  const s=(this.state.reflection??={});
+  await runWeeklyReflection({runtime:this.runtime,ask:(sys,u,o)=>this.ask(sys,u,o),state:s,nowMs:now,journal:(t,b)=>this.journal(t,b)});
+ }
  async summaries(now){
   const day=localDay(now),key=String(day);
   const local=now-day;
@@ -439,7 +450,9 @@ class Watcher {
   await this.alerts(now);this.save();
   await this.incidents(now);this.save();
   await this.fixDrafts();this.save();
+  await this.webAuthHealth(now);this.save();
   if(this.checkup){await this.checkup.cycle(now);this.save();}
+  await this.weeklyReflection(now);this.save();
   await this.summaries(now);this.save();
   if(this.guard){await this.guard.cycle(now);this.save();}
   this.state.lastCycle=now;this.save();

@@ -95,10 +95,18 @@ class LocalWorker {
         const r=this.store.request(claim.request_id);
         if(['pausing','cancelling'].includes(r.state))this.store.stopped(claim);
         else if(this.closing && e.code==='STOP_REQUESTED')this.store.yield(claim);
-        else {const diagnostics=e.diagnostics,stage=diagnostics?.stage,exceptionType=diagnostics?.exception_type;
+        else {const d=e.diagnostics&&typeof e.diagnostics==='object'?e.diagnostics:null;
+          const cleanStr=(v,n=200)=>typeof v==='string'&&v.trim()?v.trim().replace(/(Bearer\s+|(?:xsec_token|token|password|secret|cookie)\s*[=:]\s*)[^\s&;,"']+/gi,'$1<redacted>').slice(0,n):null;
+          const diag={};
+          if(d){
+            if(['configuration','attachment','capture','foreground','host','activity','navigation','session'].includes(d.stage))diag.stage=d.stage;
+            if(/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(d.exception_type||''))diag.exception_type=d.exception_type;
+            const reason=cleanStr(d.reason,200);if(reason)diag.reason=reason;
+            const detail=cleanStr(d.detail||d.message,200);if(detail)diag.detail=detail;
+            if(typeof d.elapsed_ms==='number'&&Number.isFinite(d.elapsed_ms))diag.elapsed_ms=Math.round(d.elapsed_ms);
+          }
           this.store.fail(claim,{code:e.code||'ADAPTER_FAILED',scope:['item','device','platform'].includes(e.scope)?e.scope:'device',
-            // Keep where an attachment failed and why (12-05: APP_MAIN_PROCESS_MISMATCH had four sources and left no trace).
-            ...(['CAPTURE_FAILED','APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED'].includes(e.code)&&['configuration','attachment','capture','foreground','host'].includes(stage)&&/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(exceptionType||'')?{diagnostics:{stage,exception_type:exceptionType}}:{})});}
+            ...(Object.keys(diag).length?{diagnostics:diag}:{})});}
       }catch(lost){if(lost.code==='DEVICE_COMMAND_ACTIVE'){this.store.quarantine(claim.device_id,'DEVICE_COMMAND_ACTIVE');return;}if(!['LEASE_LOST','ATTEMPT_LOST'].includes(lost.code))throw lost;}
     } finally {clearInterval(interval);clearTimeout(timeout);this.stoppers.delete(claim.attempt_id);
       if(this.pacer){try{const row=this.store.db.prepare('SELECT error FROM attempts WHERE id=?').get(claim.attempt_id);

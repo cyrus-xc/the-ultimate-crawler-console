@@ -24,6 +24,8 @@ const {dayKey}=require('../../service/input_log');
 const MIN=60000,DAY=24*60*MIN,OFFSET=8*60*MIN;
 const TURNS=80,LEFT=[35,10],MAX_MS=60*MIN,PER_DAY=2,FRESH=7*DAY;
 const READS=new Set(['search.posts','profile.posts','profile.get','post.detail','post.metrics','post.comments','place.search','place.posts','link.resolve']);
+const ACTIVITY_OPS=new Set(['follow','dm','post']);
+const ACTIVITY_UI_FIX_CODES=new Set(['FOLLOW_BUTTON_NOT_FOUND','DM_SEND_CONTROL_UNAVAILABLE','PUBLISH_SHEET_UNCONFIRMED','PUBLISH_CONTENT_MISMATCH','PUBLISH_UNCONFIRMED']);
 const MAY_CHANGE=/^(?:adapters\/xhs-phone\/(?:navigation|consumer|projection)\.js|adapters\/xhs-phone\/(?:capture_cli|observer_host)\.py|adapters\/xhs-web\/adapter\.js|adapters\/bili\/adapter\.js|adapters\/youtube\/adapter\.js|adapters\/media-web\/(?:adapter\.js|browser_worker\.py)|adapters\/douyin-web\/(?:adapter\.js|worker\.py)|android\/(?:ui_locator|android_adb|android_clipboard)\.js|service\/(?:store|worker|connection_recovery)\.js|test\/[\w.-]+\.(?:test\.js|py))$/;
 const DEVICE_LABELS={'android:c7dee0b3':'OPPO (GM1910, Chinese XHS App)','android:7e9c701e':'Redmi (English XHS App)','web:xhs:default':'XHS Web','web:douyin:default':'Douyin Web','web:bili:default':'Bilibili Web','web:youtube:default':'YouTube Web','headless:bili':'Bilibili Headless','headless:youtube':'YouTube Headless'};
 const IS_TEST=/^test\//;
@@ -214,7 +216,7 @@ function localAsk(source,effort='medium'){
 function nextRequest(lines,state,now){
  const day=Math.floor((now+OFFSET)/DAY);
  if(Object.values(state.done||{}).filter(d=>Math.floor((d.at+OFFSET)/DAY)===day).length>=PER_DAY)return null;
- return lines.map(parse).find(r=>r?.failure&&r.at>now-FRESH&&!state.done?.[r.at+':'+r.failure]&&READS.has(r.op)&&!PLATFORM_SIGNALS.has(r.failure)&&!/LOGIN|VERIFICATION|CAPTCHA|RESTRICT/.test(r.failure))||null;
+ return lines.map(parse).find(r=>r?.failure&&r.at>now-FRESH&&!state.done?.[r.at+':'+r.failure]&&(READS.has(r.op)||(ACTIVITY_OPS.has(r.op)&&ACTIVITY_UI_FIX_CODES.has(r.failure)))&&!PLATFORM_SIGNALS.has(r.failure)&&!/LOGIN|VERIFICATION|CAPTCHA|RESTRICT/.test(r.failure))||null;
 }
 // base/now/out replay a past failure on the code of that day.
 async function draft({repo,db,inputs=null,request,out,ask,base='HEAD',now=Date.now(),served=null}){
@@ -264,4 +266,4 @@ async function main(){
  }finally{db.close();}
 }
 if(require.main===module)main().catch(error=>{process.stderr.write(String(error.stack||error)+'\n');process.exit(1);});
-module.exports={Desk,evidence,write,judge,draft,nextRequest,localAsk,copyRepo,sandbox,suite,MAY_CHANGE,PER_DAY};
+module.exports={Desk,evidence,write,judge,draft,nextRequest,localAsk,copyRepo,sandbox,suite,MAY_CHANGE,PER_DAY,ACTIVITY_UI_FIX_CODES};
