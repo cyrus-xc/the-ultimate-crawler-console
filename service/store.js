@@ -25,7 +25,10 @@ const REPAIRABLE_UI_CODES=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RES
   // The search entry or box not found (OPPO 12-06 06:21 sat out on UI_CONTROL_AMBIGUOUS).
   'UI_CONTROL_AMBIGUOUS','UI_CONTROL_NOT_FOUND','SEARCH_CONTROL_UNAVAILABLE','SEARCH_INPUT_UNAVAILABLE',
   // A command the gateway refused is the adapter's bug, not the phone's state.
-  'ADB_COMMAND_UNSUPPORTED']);
+  'ADB_COMMAND_UNSUPPORTED',
+  // The computer's clipboard helper port was taken for a moment (OPPO 12-10 05:32): a host-side
+  // conflict, not the phone. The next unit binds it again and fails the same way if it is still taken.
+  'CLIPBOARD_PORT_BUSY']);
 // An App or observer that ended: nothing to do with the item being read.
 const APP_ENDED_CODES=new Set(['APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED']);
 // A search results page whose filter or sort controls are missing.

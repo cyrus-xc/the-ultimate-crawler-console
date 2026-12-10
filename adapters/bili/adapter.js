@@ -126,10 +126,12 @@ function normalizeProfile(data, raw) {
   };
 }
 
+// Bilibili's search and profile lists show plays and danmaku only; likes, coins,
+// favorites and comments are detail-page data (post.detail / post.metrics).
 function normalizeSpaceItem(v) {
   const bvid = typeof v?.bvid === 'string' ? v.bvid : null;
   const plays = numOrNull(v?.play);
-  const comments = numOrNull(v?.comment);
+  const danmaku = numOrNull(v?.video_review);
   return {
     platform: 'bili',
     platform_post_id: bvid || (v?.aid != null ? `av${v.aid}` : null),
@@ -139,8 +141,9 @@ function normalizeSpaceItem(v) {
     description: typeof v?.description === 'string' ? v.description : null,
     cover_url: typeof v?.pic === 'string' ? v.pic : null,
     published_at: isoFromSec(v?.created),
+    metrics: {plays, danmaku},
     plays,
-    comments,
+    danmaku,
     url: bvid ? `https://www.bilibili.com/video/${bvid}` : null,
   };
 }
@@ -159,7 +162,7 @@ function normalizeSearchItem(v) {
     published_at: isoFromSec(v?.pubdate),
     duration_seconds: Number.isFinite(m) && Number.isFinite(sec) ? m * 60 + sec : null,
     author: {user_id: v?.mid != null ? String(v.mid) : null, nickname: typeof v?.author === 'string' ? v.author : null},
-    metrics: {plays: numOrNull(v?.play), likes: numOrNull(v?.like), collects: numOrNull(v?.favorites), comments: numOrNull(v?.review), danmaku: numOrNull(v?.danmaku)},
+    metrics: {plays: numOrNull(v?.play), danmaku: numOrNull(v?.danmaku)},
     plays: numOrNull(v?.play),
     url: bvid ? `https://www.bilibili.com/video/${bvid}` : null,
   };

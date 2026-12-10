@@ -30,7 +30,7 @@ test('Bilibili search rows and comments are normalized', () => {
   assert.equal(v.title, '咖啡店');
   assert.equal(v.cover_url, 'https://i0.hdslb.com/a.jpg');
   assert.equal(v.duration_seconds, 185);
-  assert.deepEqual(v.metrics, {plays: 10, likes: 3, collects: 2, comments: 1, danmaku: 4});
+  assert.deepEqual(v.metrics, {plays: 10, danmaku: 4}, 'a search row shows plays and danmaku only');
   const c = normalizeComment({rpid_str: '55', content: {message: '好看'}, like: 2, rcount: 1, ctime: 1700000000, mid: 8, member: {uname: 'a'}, reply_control: {location: 'IP属地：上海'}});
   assert.equal(c.comment_id, '55');
   assert.equal(c.ip_location, 'IP属地：上海');
@@ -125,4 +125,11 @@ test('YouTube writes the picked subtitle tracks (no --print, which would only si
   assert.ok(!calls[1].includes('--print'));
   assert.deepEqual(data.subtitles, [{language: 'en', auto: false, segments: [{start: 0, end: 0.9, text: 'hello'}], text: 'hello'}]);
   await yt.close();
+});
+
+test('a Bilibili profile list row carries plays and danmaku, not detail-page counts', () => {
+  const {normalizeSpaceItem} = require('../adapters/bili/adapter');
+  const v = normalizeSpaceItem({bvid: 'BV1xx411c7mD', aid: 9, play: 1000, video_review: 30, comment: 7, created: 1700000000});
+  assert.deepEqual(v.metrics, {plays: 1000, danmaku: 30});
+  assert.equal(v.comments, undefined);
 });
