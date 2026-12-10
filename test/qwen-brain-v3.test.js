@@ -205,5 +205,27 @@ test('Q2 weekly reflection distills 7-day watcher logs into curated lessons with
   const md = fs.readFileSync(path.join(wdir, 'lessons.md'), 'utf8');
   assert.match(md, /Keep Frida safe/);
   assert.match(md, /Monitor diagnostics\.reason/);
+
+  // Guardrail regression: aggressive timeouts and retry-loop advice must be rejected
+  const resUnsafe = await runWeeklyReflection({
+    runtime,
+    state: {},
+    nowMs: nowMs + 1000,
+    ask: async () => JSON.stringify({
+      summary_en: 'Mixed output test.',
+      lessons: [
+        { scope: 'android', rule: 'Implement aggressive page timeout handling to prevent UI_BLOCKED.' },
+        { scope: 'android', rule: 'Add retry logic with exponential backoff for CLIPBOARD_PORT_BUSY.' },
+        { scope: 'android', rule: 'Use shorter wait intervals between scrolls.' },
+        { scope: 'android', rule: 'When CLIPBOARD_PORT_BUSY appears on reconnect, wait for the port to clear before escalating.' },
+      ],
+    }),
+  });
+  assert.equal(resUnsafe.record.rejected_lessons, 3);
+  assert.equal(resUnsafe.record.kept_lessons, 1);
+  const md2 = fs.readFileSync(path.join(wdir, 'lessons.md'), 'utf8');
+  assert.ok(!/aggressive page timeout/i.test(md2));
+  assert.ok(!/exponential backoff/i.test(md2));
+  assert.match(md2, /wait for the port to clear/);
 });
 

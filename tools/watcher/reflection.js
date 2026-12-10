@@ -110,11 +110,12 @@ async function runWeeklyReflection({
   if (hasActivity && typeof ask === 'function') {
     const sys = [
       'You are the weekly self-reflection curator for a multi-platform data crawler.',
-      'Distill the 7-day operational telemetry into AT MOST 6 concise, concrete lessons for future Qwen 3.8FN decisions.',
+      'Distill the 7-day operational telemetry into AT MOST 5 concise, concrete RUNTIME TRIAGE heuristics for future Qwen 3.8FN operator and checkup decisions.',
       'Return strict JSON ONLY: {"summary_en": string, "lessons": [{"scope": string, "rule": string}]}',
       'Hard rules:',
-      '- NEVER suggest bypassing CAPTCHAs/logins, disabling pacing/caps/brakes, running adb kill-server, or auto-passing confirmed:true.',
-      '- Each rule must be 1 concise English sentence citing exact error codes, devices, or patterns from the evidence.',
+      '- Write operational triage rules ONLY (how to interpret failure signals, distinguish root causes, or choose between reconnect/wait/escalate). NEVER write code-change requests or developer TODOs (do not write "Implement...", "Fix file.js...", or "Add validation/retry logic...").',
+      '- NEVER suggest aggressive or shorter timeouts, reducing wait delays, adding retry loops or exponential backoff, bypassing CAPTCHAs/logins, disabling pacing/caps/brakes, running adb kill-server, or auto-passing confirmed:true.',
+      '- Each rule must be 1 concise English sentence grounded in exact error codes, devices, or outcomes from the evidence. Prefer 1-4 high-signal rules rather than padding.',
     ].join('\n');
     try {
       const raw = await ask(sys, JSON.stringify(summary).slice(0, 3200), { maxTokens: 500, timeoutMs: 120000 });
