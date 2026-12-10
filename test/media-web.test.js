@@ -106,3 +106,23 @@ test('web devices replace the anonymous headless readers', () => {
   assert.ok(!adapters.has('headless:bili'));
   assert.ok(adapters.get('web:bili:default') instanceof MediaWebAdapter);
 });
+
+test('YouTube writes the picked subtitle tracks (no --print, which would only simulate)', async () => {
+  const fs = require('node:fs'), path = require('node:path');
+  const calls = [];
+  const execFileImpl = (bin, args, opts, cb) => {
+    calls.push(args);
+    if (args.includes('--load-info-json')) {
+      const out = args[args.indexOf('-o') + 1];
+      fs.writeFileSync(`${out}.en.json3`, JSON.stringify({events: [{tStartMs: 0, dDurationMs: 900, segs: [{utf8: 'hello'}]}]}));
+      return cb(null, '', '');
+    }
+    cb(null, JSON.stringify({id: 'v1', view_count: 5, language: 'en', subtitles: {en: []}, automatic_captions: {}}), '');
+  };
+  const yt = new YouTubeAdapter({env: {}, execFileImpl});
+  yt.setCookies([{name: 'LOGIN_INFO', value: 'x', domain: '.youtube.com'}]);
+  const data = await yt.fetchVideoWithSubtitles('v1');
+  assert.ok(!calls[1].includes('--print'));
+  assert.deepEqual(data.subtitles, [{language: 'en', auto: false, segments: [{start: 0, end: 0.9, text: 'hello'}], text: 'hello'}]);
+  await yt.close();
+});

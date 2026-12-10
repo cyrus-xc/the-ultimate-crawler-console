@@ -337,8 +337,8 @@ class YouTubeAdapter {
         fsx.writeFileSync(infoFile, JSON.stringify(info));
         try {
           await this.runYtDlp(['--load-info-json', infoFile, '--skip-download', '--write-subs', '--write-auto-subs', '--sub-format', 'json3',
-            '--sub-langs', tracks.map(t => t.language).join(','), '-o', pathx.join(dir, 'sub'), '--print', '%(id)s'], signal, 90000).catch(err => {
-            if (err.code !== 'UPSTREAM_ERROR') throw err;  // --print is not JSON: success lands here
+            '--sub-langs', tracks.map(t => t.language).join(','), '-o', pathx.join(dir, 'sub')], signal, 90000).catch(err => {
+            if (err.code !== 'UPSTREAM_ERROR') throw err;  // nothing is printed (not JSON): success lands here
           });
         } catch (err) {
           if (signal?.aborted) throw err;
