@@ -3,7 +3,7 @@ import random
 import secrets
 from datetime import datetime
 
-from . import cards, scenery, stylize, text, themes
+from . import cards, scenery, stylize, text, themes, vision
 from .client import ServiceError
 from .common import TZ, posts_root, slug, write_json
 from .schedule import logical_day
@@ -23,7 +23,7 @@ def choose_image_kind(persona, history, rng):
 
 
 def make_draft(persona, when=None, *, root=None, rng=None, chat_fn=text.chat, http_get=scenery.http_get,
-               use_comfy=True, image_kind=None, client=None):
+               use_comfy=True, image_kind=None, client=None, vision_fn=vision.review_image):
     rng = rng or random.Random()
     root = root or posts_root()
     when = (when or datetime.now(TZ)).astimezone(TZ)
@@ -69,7 +69,9 @@ def make_draft(persona, when=None, *, root=None, rng=None, chat_fn=text.chat, ht
              'quote': draft['quote'], 'caption': draft['caption'], 'tags': draft['tags'],
              'image_kind': image['kind'], 'scenery_title': (image.get('source') or {}).get('title'),
              'text_source': info['source']}
-    note = f"{persona['name']} · {draft['theme']} · text:{info['source']} · image:{image['kind']}"
+    vrev = vision_fn(image_path, draft, persona) if callable(vision_fn) else {'ok': True, 'skipped': True}
+    meta['vision_review'] = vrev
+    note = f"{persona['name']} · {draft['theme']} · text:{info['source']} · image:{image['kind']}{vision.format_badge(vrev)}"
     meta['note'] = note
     if client is not None:
         try:
