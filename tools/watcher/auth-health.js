@@ -142,6 +142,8 @@ async function runWebAuthHealthCheck({
         if (res.ok) {
           item.updated = true;
           updatedCount++;
+        } else {
+          item.patch_error = 'HTTP_' + res.status;
         }
       } catch (err) {
         item.patch_error = err.code || err.message;
@@ -149,7 +151,8 @@ async function runWebAuthHealthCheck({
     }
     results.push(item);
   }
-  state.lastDay = day;
+  const hasPatchFailure = results.some((r) => Boolean(r.patch_error));
+  if (!hasPatchFailure) state.lastDay = day;
   state.checkedAt = nowMs;
   state.results = results;
   if (typeof journal === 'function') {

@@ -157,6 +157,19 @@ test('Q4 auth-health checks Chromium Cookies DB metadata read-only and PATCHes /
   // Same CST day -> skips duplicate probe
   const r2 = await runWebAuthHealthCheck({ runtime, service: { url: 'http://127.0.0.1:18323', token: 'tok' }, state, nowMs: nowMs + 3600e3 });
   assert.equal(r2.checked, false);
+
+  // Transient patch failure must NOT lock lastDay so next cycle retries cleanly
+  const retryState = {};
+  const rFail = await runWebAuthHealthCheck({
+    runtime,
+    service: { url: 'http://127.0.0.1:18323', token: 'tok' },
+    state: retryState,
+    nowMs,
+    fetchImpl: async () => { throw new Error('fetch failed'); },
+  });
+  assert.equal(rFail.checked, true);
+  assert.equal(rFail.updatedCount, 0);
+  assert.equal(retryState.lastDay, undefined, 'failed PATCH must leave lastDay unset for retry');
 });
 
 test('Q2 weekly reflection distills 7-day watcher logs into curated lessons without touching core rules', async (t) => {
