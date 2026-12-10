@@ -347,7 +347,7 @@ class YouTubeAdapter {
           const file = pathx.join(dir, `sub.${track.language}.json3`);
           let segments = null;
           try { segments = json3Segments(JSON.parse(fsx.readFileSync(file, 'utf8'))); } catch { /* track not delivered */ }
-          data.subtitles.push({language: track.language.replace(/-orig$/, ''), auto: track.auto, segments, text: segments ? segments.map(s => s.text).join('\n') : null});
+          data.subtitles.push({language: track.language.replace(/-orig$/, ''), auto: track.auto, segments, text: segments ? segments.map(s => s.text).join(track.auto ? ' ' : '\n') : null});
         }
       }
       return data;
