@@ -23,6 +23,7 @@ const {loadProfile}=require('../../service/pacer');
 const {appEnds,uiCode,APP_ENDED_CODES}=require('../../service/store');
 const {APP_ENDS_PER_DAY,phoneDay}=require('../../service/connection_recovery');
 const operator=require('./operator');
+const playbook=require('./playbook');
 const config=require('../settings');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
@@ -31,7 +32,8 @@ const stamp=ms=>new Date(ms+OFFSET).toISOString().slice(0,16).replace('T',' ');
 const AGENT='crawler',FIX_PER_DAY=3,LLM_PER_HOUR=6;
 // Feishu readers know the phones by name, and must see who decided: the local
 // model, or the fixed rule while it gives no usable answer.
-const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web'};
+const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web','web:douyin:default':'Douyin web','web:bili:default':'Bilibili web','web:youtube:default':'YouTube web','headless:bili':'Bilibili headless','headless:youtube':'YouTube headless'};
+const BAD_ACCOUNT_AUTH=new Set(['expired','verification_required','restricted','banned']);
 const nameOf=id=>NAMES[id]?`${NAMES[id]} (${id})`:id;
 function explainAlert(code){
  const [kind,detail='']=code.split(':');
@@ -41,7 +43,10 @@ function explainAlert(code){
   PHONE_NEEDS_REPAIR:`stopped (${detail||'unknown'}); this error is not on the automatic-fix list.`,
   PACING_STOPPED:`resting for the rest of the day after a platform signal (${detail}).`,
   WARMUP_FAILED:`warm-up failed (${detail}).`,
-  PHONE_DISCONNECTED:'not connected for 30+ minutes: the PC cannot see it over USB. Check the cable and power, and that USB is set to "File transfer" with USB debugging on (not MIDI / charging only).'}[kind])||code;
+  PHONE_DISCONNECTED:'not connected for 30+ minutes: the PC cannot see it over USB. Check the cable and power, and that USB is set to "File transfer" with USB debugging on (not MIDI / charging only).',
+  DEVICE_FAULT:`platform/device fault (${detail||'unknown'}); human review or re-login needed.`,
+  DEVICE_DOWN:`unavailable/quarantined (${detail||'unknown'}) for 15+ minutes.`,
+  ACCOUNT_AUTH:`account auth state is ${detail||'invalid'}; human login/verification check needed.`}[kind])||code;
 }
 const SELF_FIX=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBSERVED','UI_BLOCKED_BY_OVERLAY',
  'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','QUICK_FILTER_RESET_UNAVAILABLE',
@@ -186,7 +191,7 @@ class Watcher {
  // The model's decision for one stopped phone, or null when it gives none.
  async decide(d,seq,now,options,reconnectsToday=0){
   const facts=operator.caseFacts(this.db,{device:d.id,seq,now,reconnectsToday,reconnectLimit:FIX_PER_DAY});
-  const {system,user}=operator.prompt(facts,options);
+  const {system,user}=operator.prompt(facts,options,this.playbookContext());
   const decision=operator.parseDecision(await this.ask(system,user,{maxTokens:400,timeoutMs:60000}),options,facts);
   this.append('operator.jsonl',JSON.stringify({agent:AGENT,at:now,device:d.id,seq,options,facts,decision,by:decision?this.state.model?.served||'local':'rule'})+'\n');
   // A failure that keeps coming back needs our code changed, not another
@@ -202,6 +207,7 @@ class Watcher {
   (this.state.codeRequests??={})[request.failure+':'+request.op]=now;
   this.append('code-requests.jsonl',JSON.stringify({agent:AGENT,at:now,...request})+'\n');
  }
+ playbookContext(){return playbook.loadContext({runtime:this.runtime});}
  get modelName(){return operator.modelName(this.state.model?.served);}
  async selfFix(d,plan,now){
   const {seq,code,fixes}=plan,decision=await this.decide(d,seq,now,this.guard?['reconnect','rest']:['reconnect'],fixes.n);
@@ -254,6 +260,24 @@ class Watcher {
    const w=this.has('phone_warmup')?this.db.prepare("SELECT state,error FROM phone_warmup WHERE device_id=? AND day=?").get(d.id,day):null;
    if(w?.state==='failed')codes.push('WARMUP_FAILED:'+(w.error||'UNKNOWN'));
    if(codes.length)wanted[d.id]=codes.join(',');
+  }
+  // Non-android devices (web & headless) and v7 accounts table monitoring
+  const downSince=(this.state.nonAndroidDown??={});
+  for(const d of this.db.prepare("SELECT id,kind,health,quarantined,faults FROM devices WHERE kind IN ('web','headless')").all()){
+   let faults={};try{faults=JSON.parse(d.faults||'{}');}catch{}
+   const faultVals=Object.values(faults);
+   if(faultVals.length){wanted[d.id]='DEVICE_FAULT:'+faultVals[0];delete downSince[d.id];}
+   else if(d.quarantined||d.health!=='ready'){
+    downSince[d.id]??=now;
+    if(now-downSince[d.id]>=15*MIN)wanted[d.id]='DEVICE_DOWN:'+(d.quarantined?'quarantined':d.health);
+   }else delete downSince[d.id];
+  }
+  if(this.has('accounts')){
+   for(const acc of this.db.prepare('SELECT id,device_id,auth_state FROM accounts').all()){
+    if(!BAD_ACCOUNT_AUTH.has(acc.auth_state))continue;
+    if(acc.device_id&&wanted[acc.device_id])continue;
+    wanted[acc.device_id||acc.id]='ACCOUNT_AUTH:'+acc.auth_state;
+   }
   }
   for(const [id,value] of Object.entries(wanted)){
    if(this.state.alerts[id]===value)continue;
@@ -339,8 +363,9 @@ class Watcher {
     device_names:NAMES};
    const noted=this.checkup?this.checkup.notes(day):[];
    // Feishu is read by partners: summaries and reports go out in English.
-   const answer=await this.ask('You review a Xiaohongshu crawler day for partners, in English, at most 5 short lines: throughput per device against yesterday, failures by meaning (platform signal or our own UI miss), anything to check tomorrow. '+
-    'Use only the numbers given; do not invent causes. If nothing stands out, say so in one line.',JSON.stringify(input));
+   const pb=this.playbookContext();
+   const answer=await this.ask('You review a multi-platform crawler day (XHS phones/web, Douyin, Bilibili, YouTube) for partners, in English, at most 5 short lines: throughput per device against yesterday, failures by meaning (platform signal or our own UI miss), anything to check tomorrow. '+
+    'Use only the numbers given; do not invent causes. If nothing stands out, say so in one line.'+(pb?'\n\n'+pb:''),JSON.stringify(input));
    const text=`Crawler watcher daily summary (${stamp(now).slice(0,10)})\n`+Object.entries(stats.devices).map(([d,s])=>`- ${d}: ${s.items} items, ${s.ok} succeeded, errors ${JSON.stringify(s.codes)}`).join('\n')+`\n- Brakes ${stats.brakes}, detections ${stats.incidents.length}`+noted.map(n=>`\n- Noted: ${n}`).join('')+`\n\n${answer||''}`;
    this.journal('일일 요약',text);await this.feishu(text);
    this.state.summaries[key]=true;
@@ -391,13 +416,20 @@ class Watcher {
   try{names=fs.readdirSync(root).sort();}catch{return;}
   const seen=(this.state.fixDrafts??={});
   for(const id of names){
-   if(seen[id])continue;
    let r;try{r=JSON.parse(fs.readFileSync(path.join(root,id,'report.json'),'utf8'));}catch{continue;}
    if(r?.schema!=='fix_draft_v1')continue;
+   const stageKey=r.deploy_status?`${r.status}:${r.deploy_status}`:r.status;
+   if(seen[id]===stageKey)continue;
    const who=operator.modelName(r.model),where=`${r.request.failure} during ${r.request.op} on ${nameOf(r.request.device)} (${r.times} times in 14 days)`;
-   if(r.status==='draft'&&!await this.feishu(`Fix draft by ${who}, not live: ${where}\nCause: ${r.cause}\nChange: ${r.change}\nFiles: ${r.files.join(', ')}\nAll tests pass, and its new test fails without the change. It can still be wrong, so a person or Claude must review it before it is used (runtime/fix-drafts/${id}).`))continue;
-   this.journal(`수정 초안 ${r.status} · ${r.request.failure}`,`- ${where}\n- ${r.reason||r.cause||r.missing||'-'}\n- ${id}, ${r.turns??0}단계, ${r.seconds}초`);
-   seen[id]=r.status;
+   if(r.deploy_status==='auto_deployed'){
+    if(!await this.feishu(`Auto-deployed Tier-1 fix by ${who} (${String(r.deploy_commit||'').slice(0,7)}): ${where}\nCause: ${r.cause}\nChange: ${r.change}\nFiles: ${(r.files||[]).join(', ')}\nCanary is watching the next 3 attempts and will auto-revert on regression (runtime/fix-drafts/${id}).`))continue;
+   }else if(r.deploy_status==='canary_reverted'){
+    if(!await this.feishu(`Canary auto-reverted Tier-1 fix (${String(r.deploy_commit||'').slice(0,7)} -> ${String(r.canary?.revert_commit||'').slice(0,7)}): ${where}\nReason: ${r.canary?.verdict?.reason||'regression detected'} (runtime/fix-drafts/${id}).`,{all:true}))continue;
+   }else if(r.status==='draft'&&!seen[id]){
+    if(!await this.feishu(`Fix draft by ${who}, not live: ${where}\nCause: ${r.cause}\nChange: ${r.change}\nFiles: ${(r.files||[]).join(', ')}\nAll tests pass, and its new test fails without the change. It can still be wrong, so a person or supervisor (Tier ${r.tier||2}) must review it before it is used (runtime/fix-drafts/${id}).`))continue;
+   }
+   this.journal(`수정 초안 ${stageKey} · ${r.request.failure}`,`- ${where}\n- ${r.reason||r.cause||r.missing||'-'}\n- ${id}, ${r.turns??0}단계, ${r.seconds}초`);
+   seen[id]=stageKey;
   }
  }
  async cycle(){

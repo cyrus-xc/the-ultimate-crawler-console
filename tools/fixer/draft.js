@@ -16,18 +16,21 @@
 const config=require('../settings');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),{spawnSync}=require('node:child_process');
 const {GLOSSARY,PLATFORM_SIGNALS}=require('../watcher/facts');
+const playbook=require('../watcher/playbook');
+const deploy=require('./deploy');
 const {uiCode}=require('../../service/store');
 const {dayKey}=require('../../service/input_log');
 
 const MIN=60000,DAY=24*60*MIN,OFFSET=8*60*MIN;
 const TURNS=80,LEFT=[35,10],MAX_MS=60*MIN,PER_DAY=2,FRESH=7*DAY;
-const READS=new Set(['search.posts','profile.posts','post.detail','post.comments','place.search']);
-const MAY_CHANGE=/^(?:adapters\/xhs-phone\/(?:navigation|consumer|projection)\.js|adapters\/xhs-phone\/(?:capture_cli|observer_host)\.py|adapters\/xhs-web\/adapter\.js|android\/(?:ui_locator|android_adb|android_clipboard)\.js|service\/(?:store|worker|connection_recovery)\.js|test\/[\w.-]+\.(?:test\.js|py))$/;
+const READS=new Set(['search.posts','profile.posts','profile.get','post.detail','post.metrics','post.comments','place.search','place.posts','link.resolve']);
+const MAY_CHANGE=/^(?:adapters\/xhs-phone\/(?:navigation|consumer|projection)\.js|adapters\/xhs-phone\/(?:capture_cli|observer_host)\.py|adapters\/xhs-web\/adapter\.js|adapters\/bili\/adapter\.js|adapters\/youtube\/adapter\.js|adapters\/media-web\/(?:adapter\.js|browser_worker\.py)|adapters\/douyin-web\/(?:adapter\.js|worker\.py)|android\/(?:ui_locator|android_adb|android_clipboard)\.js|service\/(?:store|worker|connection_recovery)\.js|test\/[\w.-]+\.(?:test\.js|py))$/;
+const DEVICE_LABELS={'android:c7dee0b3':'OPPO (GM1910, Chinese XHS App)','android:7e9c701e':'Redmi (English XHS App)','web:xhs:default':'XHS Web','web:douyin:default':'Douyin Web','web:bili:default':'Bilibili Web','web:youtube:default':'YouTube Web','headless:bili':'Bilibili Headless','headless:youtube':'YouTube Headless'};
 const IS_TEST=/^test\//;
 const parse=text=>{try{return JSON.parse(text);}catch{return null;}};
 const stamp=ms=>new Date(ms+OFFSET).toISOString().slice(0,16).replace('T',' ');
 
-const SYSTEM=`You maintain a Node.js crawler that drives Android phones. You get the production record of one failure that keeps coming back and must fix its cause in the code.
+const SYSTEM=`You maintain a Node.js multi-platform crawler (Android XHS phones, XHS/Douyin/Bilibili/YouTube web and headless adapters). You get the production record of one failure that keeps coming back and must fix its cause in the code.
 Work like a careful engineer: find the code path with grep and read_file, understand why the failure happens, then make the smallest change that fixes the cause, in the style of the code around it.
 The record shows what happened, not why. If the record and the code together do not show the cause, call give_up and say which information is missing; that is a good answer, a guess is not.
 Add one test that fails without your change to the matching file in test/. Run that test file, then finish.
@@ -145,7 +148,7 @@ function evidence(db,{device,failure,op,now,inputs=null}){
  const brief=r=>r&&{operation:r.op,result:r.state==='succeeded'?'ok':r.code,seconds:Math.round((r.finished-r.started)/1000)};
  const seen=db.prepare("SELECT payload,created FROM events WHERE type='device.incident' AND created BETWEEN ? AND ? ORDER BY seq");
  return {
-  failure,meaning:GLOSSARY[failure]||null,operation:op,device:device==='android:c7dee0b3'?'OPPO (GM1910, Chinese App)':device==='android:7e9c701e'?'Redmi (English App)':device,
+  failure,meaning:GLOSSARY[failure]||null,operation:op,device:DEVICE_LABELS[device]||device,
   in_14_days:{this_failure:hits.length,same_operation_ok:own.filter(r=>r.op===op&&r.state==='succeeded').length,other_devices_same_failure:rows.filter(r=>r.device!==device&&r.op===op&&r.code===failure).length},
   latest:hits.slice(-5).map(r=>{const i=own.indexOf(r);return {at:stamp(r.finished),seconds:Math.round((r.finished-r.started)/1000),error:{...r.e,code:r.e?.code},pages_already_read:!!r.pages,
    last_inputs_since_start:lastInputs(inputs,device,r.started,r.finished),
@@ -157,7 +160,8 @@ function evidence(db,{device,failure,op,now,inputs=null}){
 // ---- one fix ----
 async function write({ask,desk,tree,run,facts,request,log=()=>{},now=Date.now}){
  const started=now();let reviewed=false,done=null,gaveUp=null,turn=0;
- const messages=[{role:'system',content:SYSTEM},{role:'user',content:'Production record of the failure (times are local):\n'+JSON.stringify(facts,null,1)+(request?`\nThe watcher's reading, which may be wrong: ${request}`:'')}];
+ const pb=playbook.loadContext();const sys=pb?SYSTEM+'\n\n'+pb:SYSTEM;
+ const messages=[{role:'system',content:sys},{role:'user',content:'Production record of the failure (times are local):\n'+JSON.stringify(facts,null,1)+(request?`\nThe watcher's reading, which may be wrong: ${request}`:'')}];
  for(;turn<TURNS&&!done&&!gaveUp&&now()-started<MAX_MS;turn++){
   if(LEFT.includes(TURNS-turn)&&!(reviewed&&TURNS-turn===LEFT[0]))messages.push({role:'user',content:HURRY(TURNS-turn)});
   // The last steps only take an answer.
@@ -222,8 +226,10 @@ async function draft({repo,db,inputs=null,request,out,ask,base='HEAD',now=Date.n
   fs.writeFileSync(path.join(out,'evidence.json'),JSON.stringify(facts,null,1),{mode:0o600});
   const started=Date.now();
   const result=!before.ok?{status:'base_failing',reason:before.failed.slice(0,4).join('; ')||before.out.slice(-300)}:await write({ask,desk:new Desk(tree,run),tree,run,facts,request:request.request,log});
-  fs.writeFileSync(path.join(out,'change.diff'),git(tree,'diff'),{mode:0o600});
-  const report={schema:'fix_draft_v1',at:Date.now(),model:served,base:commit,request,times:facts.in_14_days.this_failure,seconds:Math.round((Date.now()-started)/1000),...result};
+  const diffText=git(tree,'diff');
+  fs.writeFileSync(path.join(out,'change.diff'),diffText,{mode:0o600});
+  const tierInfo=deploy.classifyTier({files:result.files||[],diffText,reviewed:!!result.reviewed,status:result.status});
+  const report={schema:'fix_draft_v1',at:Date.now(),model:served,base:commit,request,times:facts.in_14_days.this_failure,seconds:Math.round((Date.now()-started)/1000),...result,tier:tierInfo.tier,tier_reasons:tierInfo.reasons};
   fs.writeFileSync(path.join(out,'report.json.tmp'),JSON.stringify(report,null,1),{mode:0o600});fs.renameSync(path.join(out,'report.json.tmp'),path.join(out,'report.json'));
   return report;
  }finally{fs.rmSync(tree,{recursive:true,force:true});}
@@ -232,20 +238,30 @@ async function draft({repo,db,inputs=null,request,out,ask,base='HEAD',now=Date.n
 async function main(){
  const repo=path.resolve(__dirname,'..','..'),runtime=path.resolve(process.env.CRAWLER_RUNTIME_DIR||path.join(repo,'runtime')),dir=path.join(runtime,'fix-drafts');
  const file=path.join(dir,'state.json');
- const now=Date.now(),read=p=>{try{return fs.readFileSync(p,'utf8');}catch{return '';}},state=parse(read(file))||{done:{}};
- const request=nextRequest(read(path.join(runtime,'watcher','code-requests.jsonl')).split('\n').filter(Boolean),state,now);
- if(!request)return;
- const source=config.localModel(config.settings());if(!source)return;
- const served=parse(read(path.join(runtime,'watcher','status.json')))?.model||{};if(served.up===false)return;
+ const now=Date.now(),read=p=>{try{return fs.readFileSync(p,'utf8');}catch{return '';}},state=parse(read(file))||{done:{},auto_deploys:{}};
  const db=new (require('better-sqlite3'))(path.join(runtime,'queue.db'),{readonly:true,fileMustExist:true});
- const id=`${stamp(now).slice(0,16).replace(/[-:]/g,'').replace(' ','-')}-${request.failure}`;
- const report=await draft({repo,db,inputs:path.join(runtime,'input-log'),request,out:path.join(dir,id),ask:localAsk(source),served:served.name||null,now});
- // Our own suite fails in the sandbox: no draft can be judged. The request stays
- // open and the failed job shows in the three-hourly check.
- if(report.status==='base_failing'){fs.rmSync(path.join(dir,id),{recursive:true,force:true});throw Error('the test suite fails in the sandbox before any change: '+report.reason);}
- // A model that went away did not answer: the request stays open.
- if(report.status!=='model_unavailable'){state.done={...state.done,[request.at+':'+request.failure]:{at:now,id,status:report.status}};fs.writeFileSync(file+'.tmp',JSON.stringify(state),{mode:0o600});fs.renameSync(file+'.tmp',file);}
- process.stdout.write(`${id}: ${report.status}${report.reason?' ('+report.reason+')':''}\n`);
+ try{
+  const canaryCheck=deploy.checkCanary({repo,db,dir,now});
+  if(canaryCheck.status==='promoted'||canaryCheck.status==='canary_reverted')process.stdout.write(`canary: ${canaryCheck.status}\n`);
+  const request=nextRequest(read(path.join(runtime,'watcher','code-requests.jsonl')).split('\n').filter(Boolean),state,now);
+  if(!request)return;
+  const source=config.localModel(config.settings());if(!source)return;
+  const served=parse(read(path.join(runtime,'watcher','status.json')))?.model||{};if(served.up===false)return;
+  const id=`${stamp(now).slice(0,16).replace(/[-:]/g,'').replace(' ','-')}-${request.failure}`;
+  const report=await draft({repo,db,inputs:path.join(runtime,'input-log'),request,out:path.join(dir,id),ask:localAsk(source),served:served.name||null,now});
+  // Our own suite fails in the sandbox: no draft can be judged. The request stays
+  // open and the failed job shows in the three-hourly check.
+  if(report.status==='base_failing'){fs.rmSync(path.join(dir,id),{recursive:true,force:true});throw Error('the test suite fails in the sandbox before any change: '+report.reason);}
+  // Guarded Tier 1 auto-deploy (with canary auto-revert on regression).
+  let deployInfo=null;
+  if(report.status==='draft'&&report.tier===1){
+   deployInfo=deploy.maybeAutoDeploy({repo,dir,draftId:id,report,state,now});
+   if(deployInfo.deployed){state.auto_deploys={...(state.auto_deploys||{}),[id]:{at:now,commit:deployInfo.commit}};}
+  }
+  // A model that went away did not answer: the request stays open.
+  if(report.status!=='model_unavailable'){state.done={...state.done,[request.at+':'+request.failure]:{at:now,id,status:report.status,tier:report.tier,deployed:!!deployInfo?.deployed}};fs.mkdirSync(dir,{recursive:true,mode:0o700});fs.writeFileSync(file+'.tmp',JSON.stringify(state),{mode:0o600});fs.renameSync(file+'.tmp',file);}
+  process.stdout.write(`${id}: ${report.status} (tier ${report.tier}${deployInfo?.deployed?', auto-deployed '+deployInfo.commit.slice(0,7):''})${report.reason?' ('+report.reason+')':''}\n`);
+ }finally{db.close();}
 }
 if(require.main===module)main().catch(error=>{process.stderr.write(String(error.stack||error)+'\n');process.exit(1);});
 module.exports={Desk,evidence,write,judge,draft,nextRequest,localAsk,copyRepo,sandbox,suite,MAY_CHANGE,PER_DAY};

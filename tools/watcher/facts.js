@@ -28,6 +28,11 @@ const GLOSSARY={
  FILTER_RESET_UNAVAILABLE:'Our adapter did not find a filter control: our UI miss.',
  APP_MAIN_PROCESS_MISMATCH:'The XHS App had restarted under us at attachment: our side, not a platform signal.',
  OBSERVER_DETACHED:'Our screen observer stopped: our side.',
+ CLIPBOARD_PORT_BUSY:'The host clipboard helper port was temporarily busy: our side, not a platform signal.',
+ RATE_LIMITED:'The platform rate-limited requests on this device; back off instead of retrying immediately.',
+ PLATFORM_RATE_LIMITED:'The platform rate-limited requests on this device; back off instead of retrying immediately.',
+ CRAWLER_TIMEOUT:'A page or API read exceeded its timeout without completing.',
+ ACCOUNT_LOGIN_EXPIRED:'The logged-in platform account session expired; human re-login required.',
 };
 const PLATFORM_SIGNALS=new Set(['VERIFICATION_REQUIRED','CRAWLER_VERIFICATION_REQUIRED','LOGIN_OR_VERIFICATION_REQUIRED',
  'XHS_ACCESS_RESTRICTED','XHS_NOTE_IDS_ALTERED','CRAWLER_ACCESS_RESTRICTED','ACCESS_RESTRICTED','PHONE_CAPTCHA']);

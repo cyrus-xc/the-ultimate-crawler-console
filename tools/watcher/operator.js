@@ -51,15 +51,15 @@ function caseFacts(db,{device,seq,now,reconnectsToday=0,reconnectLimit}){
  };
 }
 
-function prompt(facts,options){
- const system='You operate the phones of a Xiaohongshu data crawler. One phone stopped because of something on our side (not a platform signal), and you decide what happens now. '+
+function prompt(facts,options,playbook=''){
+ const system='You operate the phones of a multi-platform data crawler (XHS phones). One phone stopped because of something on our side (not a platform signal), and you decide what happens now. '+
   'The facts were computed by code and are correct; use only them and invent nothing.\n'+
   `Actions open to you now: ${options.map(o=>`"${o}" (${ACTIONS[o]})`).join('; ')}.\n`+
   (options.includes('rest')?'How to decide:\n'+
   '- reconnect: the normal answer. A stop whose previous stop was more than 2 hours earlier is a one-off.\n'+
   '- rest: the previous stop was less than 2 hours before this one and there were fewer than about 10 good reads between them, so returning it at once did not hold.\n':'')+
   'code_change: null when this failure came fewer than twice before (same_failure_before_14_days.times). Otherwise one sentence naming the step of our adapter that keeps failing, from the failure, its meaning and the operation; null if the facts do not show which step.\n'+
-  'Return only JSON: {"action":"one of the actions","why":"one plain English sentence for partners that cites a number from the facts","code_change":null or "one sentence"}';
+  'Return only JSON: {"action":"one of the actions","why":"one plain English sentence for partners that cites a number from the facts","code_change":null or "one sentence"}'+ (playbook?'\n\n'+playbook:'');
  return {system,user:JSON.stringify(facts)};
 }
 // null when the answer is unusable: the caller then follows the fixed rule.

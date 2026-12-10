@@ -132,14 +132,16 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
       if(planRoute&&req.method==='GET'){
         if(!pacer)throw problem('PACING_UNAVAILABLE',503);
         const id=decodeURIComponent(planRoute[1]);
-        if(!store.devices().some(d=>d.id===id))throw problem('DEVICE_NOT_FOUND',404);
+        const device=store.devices().find(d=>d.id===id);
+        if(!device)throw problem('DEVICE_NOT_FOUND',404);
         const plan=pacer.plan(id),now=plan.now,day=Math.floor((now+8*3600000)/86400000)*86400000-8*3600000;
         const counts={};
         if(webActivity)for(const kind of ['follow','dm','post'])counts[kind]={done:store.db.prepare("SELECT count(*) n FROM activities WHERE kind=? AND device_id=? AND state='done' AND done_at>=? AND coalesce(json_extract(payload,'$.dry_run'),0)=0").get(kind,id,day).n,
           target:kind==='post'?null:webActivity.target(id,kind,day)};
         const warm=warmup?.latest?.(id);
         const {kinds,fan_follow_min}=webActivity?.settingsFor(id)||{};
-        return send(200,{device_id:id,...plan,used_ms:warm?.elapsed_ms??null,counts,activity:{...(kinds?{kinds}:{}),...(fan_follow_min!==undefined?{fan_follow_min}:{})}});
+        const enabled=Boolean(webActivity?.capable?.(device));
+        return send(200,{device_id:id,...plan,used_ms:warm?.elapsed_ms??null,counts,activity:{enabled,...(kinds?{kinds}:{}),...(fan_follow_min!==undefined?{fan_follow_min}:{})}});
       }
       if(url.pathname==='/v1/dm/threads'&&req.method==='GET'){
         if(!webActivity)throw problem('ACTIVITY_UNAVAILABLE',503);

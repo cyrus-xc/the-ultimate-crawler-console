@@ -13,10 +13,12 @@ const {GLOSSARY,PLATFORM_SIGNALS}=require('./facts');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR,EVERY=3*HOUR;
 const RETRY=30*MIN;          // how long a check waits for the model before it goes without
-const SERVICES={'ultimate-crawler.service':'the crawler itself'};
+const SERVICES={'ultimate-crawler.service':'the crawler itself','local-llm-proxy.service':'the local Qwen LLM proxy'};
+const OPTIONAL_SERVICES={'xhs-outreach.service':'the outreach and pipeline alerts service'};
 const TIMERS={'crawler-posts-tick.timer':'post drafting','crawler-fix-draft.timer':'the fix drafts'};
 const JOBS={'crawler-posts-tick.service':'post drafting','crawler-fix-draft.service':'the fix drafts'};
-const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web','web:douyin:default':'Douyin web'};
+const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web','web:douyin:default':'Douyin web','web:bili:default':'Bilibili web','web:youtube:default':'YouTube web','headless:bili':'Bilibili headless','headless:youtube':'YouTube headless'};
+const BAD_AUTH=new Set(['expired','verification_required','restricted','banned']);
 const nameOf=id=>NAMES[id]||id;
 const parse=text=>{try{return JSON.parse(text);}catch{return null;}};
 const times=n=>n===1?'once':`${n} times`;
@@ -26,13 +28,14 @@ function parseUnits(text){
  return String(text).split(/\n\s*\n/).map(b=>Object.fromEntries(b.split('\n').filter(l=>l.includes('=')).map(l=>[l.slice(0,l.indexOf('=')),l.slice(l.indexOf('=')+1)]))).filter(u=>u.Id)
   .map(u=>({id:u.Id,enabled:u.UnitFileState==='enabled',active:u.ActiveState,result:u.Result||null,ended:/^@\d+/.test(u.ExecMainExitTimestamp||'')?+u.ExecMainExitTimestamp.slice(1)*1000:null}));
 }
-const readUnits=()=>new Promise(resolve=>execFile('systemctl',['--user','show','--timestamp=unix','-p','Id,UnitFileState,ActiveState,Result,ExecMainExitTimestamp',...Object.keys(SERVICES),...Object.keys(TIMERS),...Object.keys(JOBS)],
+const readUnits=()=>new Promise(resolve=>execFile('systemctl',['--user','show','--timestamp=unix','-p','Id,UnitFileState,ActiveState,Result,ExecMainExitTimestamp',...Object.keys(SERVICES),...Object.keys(OPTIONAL_SERVICES),...Object.keys(TIMERS),...Object.keys(JOBS)],
  {timeout:15000},(error,stdout)=>resolve(error&&!stdout?null:parseUnits(stdout))));
 
 function unitFindings(units,from,now){
  const out=[];
  for(const u of units||[]){
   if(SERVICES[u.id]&&u.active!=='active')out.push({key:'service:'+u.id,must:true,lasting:true,kind:'service_down',what:`${SERVICES[u.id]} is not running (${u.id}: ${u.active})`});
+  if(OPTIONAL_SERVICES[u.id]&&u.enabled&&u.active!=='active')out.push({key:'service:'+u.id,must:true,lasting:true,kind:'service_down',what:`${OPTIONAL_SERVICES[u.id]} is not running (${u.id}: ${u.active})`});
   if(TIMERS[u.id]&&u.enabled&&u.active!=='active')out.push({key:'timer:'+u.id,must:true,lasting:true,kind:'schedule_stopped',what:`the schedule of ${TIMERS[u.id]} is stopped (${u.id}: ${u.active})`});
   if(JOBS[u.id]&&u.result&&u.result!=='success'&&u.ended>from&&u.ended<=now)out.push({key:`job:${u.id}:${u.ended}`,must:true,kind:'job_failed',what:`the last run of ${JOBS[u.id]} failed (${u.id}: ${u.result})`});
  }
@@ -48,11 +51,21 @@ function gather(db,{now,from,units=null}){
  for(const d of all){
   const own=rows.filter(r=>r.device===d.id),win=own.filter(r=>r.at>from),last=own.at(-1);
   devices[nameOf(d.id)]={health:d.quarantined?'quarantined':d.health,reads:win.length,worked:win.filter(r=>r.state==='succeeded').length,reads_24h:own.filter(r=>r.at>now-DAY).length};
-  // The phones have their own real-time alerts; the web accounts had none.
+  // The phones have their own real-time alerts; watch web and headless devices too.
   if(d.kind==='web'&&(d.quarantined||d.health!=='ready')&&!(last?.at>now-HOUR))
    findings.push({key:'web:'+d.id,must:true,lasting:true,kind:'web_down',what:`the ${nameOf(d.id)} account is ${d.quarantined?'stopped':d.health} and has read nothing for over an hour`+(last?.code?` (last error ${last.code})`:'')});
-  if(d.health==='ready'&&!d.quarantined&&d.kind!=='headless'&&d.id!=='web:douyin:default'&&own.length&&!own.some(r=>r.at>now-DAY)&&rows.filter(r=>r.at>now-DAY).length>=20)
+  if(d.kind==='headless'&&(d.quarantined||d.health!=='ready'))
+   findings.push({key:'headless:'+d.id,must:true,lasting:true,kind:'headless_down',what:`${nameOf(d.id)} is ${d.quarantined?'stopped':d.health}`+(last?.code?` (last error ${last.code})`:'')});
+  if(d.health==='ready'&&!d.quarantined&&d.kind!=='headless'&&!['web:douyin:default','web:bili:default','web:youtube:default'].includes(d.id)&&own.length&&!own.some(r=>r.at>now-DAY)&&rows.filter(r=>r.at>now-DAY).length>=20)
    findings.push({key:'idle:'+d.id,kind:'no_reads',what:`${nameOf(d.id)} is ready but has read nothing for 24 hours while the others worked`,numbers:{reads_by_others_24h:rows.filter(r=>r.at>now-DAY).length}});
+ }
+ // v7 accounts table: flag any account whose auth_state needs human action.
+ const accounts={};
+ if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").get()){
+  for(const acc of db.prepare('SELECT id,platform,device_id,auth_state,last_verified_at FROM accounts ORDER BY id').all()){
+   accounts[acc.id]={platform:acc.platform,device:acc.device_id,auth_state:acc.auth_state};
+   if(BAD_AUTH.has(acc.auth_state))findings.push({key:'account:'+acc.id,must:true,lasting:true,kind:'account_auth',device:acc.device_id,what:`account ${acc.id} (${nameOf(acc.device_id||acc.platform)}) auth_state is ${acc.auth_state}; human check/re-login needed`});
+  }
  }
  // Our own failures that keep coming back. A platform signal has its own alert.
  const groups=new Map();
@@ -82,17 +95,17 @@ function gather(db,{now,from,units=null}){
  }
  const waiting=db.prepare("SELECT count(*) n,min(queued_at) oldest FROM requests WHERE state IN ('queued','waiting_resources')").get();
  if(waiting.n&&waiting.oldest<now-4*HOUR)findings.push({key:'queue',lasting:true,kind:'work_waiting',what:`${waiting.n} read request(s) are waiting, the oldest for ${Math.floor((now-waiting.oldest)/HOUR)} hours`,numbers:{waiting:waiting.n}});
- return {window_hours:Math.round((now-from)/HOUR*10)/10,devices,waiting:waiting.n,findings};
+ return {window_hours:Math.round((now-from)/HOUR*10)/10,devices,...(Object.keys(accounts).length?{accounts}:{}),waiting:waiting.n,findings};
 }
 
-function prompt(facts){
- const system='You run the overall check of a Xiaohongshu data crawler (two phones and a web account). Code found the items below since the last check; they are correct, use only them and invent nothing. '+
+function prompt(facts,playbook=''){
+ const system='You run the overall check of a multi-platform data crawler (XHS phones & web, Douyin web, Bilibili web/headless, YouTube web/headless). Code found the items below since the last check; they are correct, use only them and invent nothing. '+
   'For each finding decide whether people should be told now.\n'+
   '- tell true: something stays broken or was lost unless a person or a code change deals with it. That is so when the same failure keeps coming back (in_14_days or same_result_30_days is 4 or more), when nothing worked after the last failure, or when approved work was not done.\n'+
   '- tell false: a small number beside many that worked, and it worked again afterwards. It still goes into the daily summary.\n'+
   'code_change: only for a finding with a failure code that came 4 times or more: one sentence naming the step of our adapter that keeps failing, from the code, its meaning and the operation; do not say how to fix it, and never ask for retries. Otherwise null.\n'+
-  'Return only JSON: {"findings":[{"id":1,"tell":true,"why":"one plain English sentence for partners that cites a number from that finding","code_change":null}]} with one entry for every finding.';
- const user=JSON.stringify({hours_since_last_check:facts.window_hours,devices:facts.devices,findings:facts.findings.map((f,i)=>({id:i+1,kind:f.kind,what:f.what,...(f.must?{always_told:true}:{}),...(f.numbers||{})}))});
+  'Return only JSON: {"findings":[{"id":1,"tell":true,"why":"one plain English sentence for partners that cites a number from that finding","code_change":null}]} with one entry for every finding.'+(playbook?'\n\n'+playbook:'');
+ const user=JSON.stringify({hours_since_last_check:facts.window_hours,devices:facts.devices,...(facts.accounts?{accounts:facts.accounts}:{}),findings:facts.findings.map((f,i)=>({id:i+1,kind:f.kind,what:f.what,...(f.must?{always_told:true}:{}),...(f.numbers||{})}))});
  return {system,user};
 }
 // One decision per finding, or null when the answer is unusable. A finding the
@@ -122,7 +135,7 @@ class Checkup {
   for(const f of facts.findings)if(s.told[f.key]&&f.ref&&s.told[f.key].ref!==f.ref)s.notes[f.key+':'+f.ref]??={at:now,what:f.what};
   let decision=null;
   if(fresh.length){
-   const {system,user}=prompt({...facts,findings:fresh});
+   const {system,user}=prompt({...facts,findings:fresh},this.w.playbookContext?.()||'');
    decision=parseDecision(await this.w.ask(system,user,{maxTokens:300+150*fresh.length,timeoutMs:120000}),fresh);
    // A busy model gets half an hour; a check is never skipped because of it.
    if(!decision&&this.w.state.model?.up!==false&&now-(s.waiting??=now)<RETRY)return;
