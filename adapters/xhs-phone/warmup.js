@@ -4,10 +4,10 @@ const {makeTransport}=require('./consumer');
 const {XhsNavigation,label}=require('./navigation');
 
 const XHS='com.xingin.xhs';
-const denied=/访问已被限制|检测到异常访问|安全验证|验证码|请先登录|账号已退出登录/;
+const denied=/访问已被限制|检测到异常访问|安全验证|验证码|请先登录|账号已退出登录|Security Restrictions|Account abnormal|Verification required/i;
 const feedTabs=/^(?:已选定\s*)?(首页|Home|홈)$/i;
 const discoverTabs=/^(?:已选定\s*)?(发现|Discover|Explore|발견)$/i;
-const cardKind=/^(视频|图文|图片|笔记)(?:[,，]|\s+)/;
+const cardKind=/^(视频|图文|图片|笔记|Video|Note|Image|Photo)(?:[,，]|\s+)/i;
 const commentEntry=/^(?:共\s*)?\d+\s*条评论$|^查看全部\s*\d*\s*条?评论$|^Comments?$/i;
 const commentPanel=/^(全部评论|评论区|共\s*[\d.,万亿]+\s*条评论|All comments|[\d.,]+\s*comments?(?:\(s\))?)$/i;
 const liked=/^(?:已点赞|取消点赞|Liked|Unlike)(?:\s|$)/i;
@@ -44,7 +44,7 @@ function feedCards(nodes){
   // child. The latter must be the full card, with its centre inside the label.
   const target=node.clickable==='true'?node:nodes[index+1];
   if(!target?.center||target.clickable!=='true')continue;
-  if(target!==node&&(!/FrameLayout$/.test(target.class||'')||!/来自|作者/.test(label(node))||!label(node).includes('赞')||
+  if(target!==node&&(!/FrameLayout$/.test(target.class||'')||!/来自|作者|from\s+/i.test(label(node))||!/赞|likes?/i.test(label(node))||
     target.width<node.width*.8||target.height<node.height*.65||
     Math.abs(target.center[0]-node.center[0])>node.width*.1||Math.abs(target.center[1]-node.center[1])>node.height*.25))continue;
   targets.set(target.center.join(','),{target,kind});
@@ -140,22 +140,23 @@ async function browseFeed(adb,{guard,dwell,random,motion=Math.random,likeOk=()=>
   nodes=await ui();
   // The first read after a tap can still show the feed or a bare cover while
   // the post opens: look again before calling the post unconfirmed.
-  for(let look=0;look<2&&!video(nodes)&&card.kind!=='视频'&&(feed(nodes)||!detail(nodes));look++){
+  const isVideoKind=/^(?:视频|Video)$/i.test(card.kind||'');
+  for(let look=0;look<2&&!video(nodes)&&!isVideoKind&&(feed(nodes)||!detail(nodes));look++){
    await adb.wait(600+Math.round(motion()*600));nodes=await ui();
   }
-  if(video(nodes)||card.kind==='视频'){
+  if(video(nodes)||isVideoKind){
    unplaced=0;
    const onVideo=()=>!feed(nodes)&&(video(nodes)||detail(nodes));
-   while(onVideo()){
+   const maxVideos=3+Math.floor(motion()*5);
+   for(let watched=0;watched<maxVideos&&onVideo();watched++){
     await dwell(duration(3,15));
     nodes=await ui();
     if(!onVideo())break;
-    if(random()<.05){
+    if(random()<.08){
      const like=videoLike(nodes);
      if(like&&likeOk())await tap(like);
     }
-    await swipe(nodes);
-    nodes=await ui();
+    if(watched+1<maxVideos){await swipe(nodes);nodes=await ui();}
    }
    await swipe(await returnToFeed(nodes));
    continue;

@@ -203,7 +203,8 @@ class Store {
     // Devices in post-brake recovery (active pace_ceiling) take work last within their kind.
     const recovering=new Set();
     try{for(const r of this.db.prepare('SELECT device_id FROM device_pacing WHERE pace_ceiling IS NOT NULL AND ceiling_until>?').all(now))recovering.add(r.device_id);}catch{}
-    const preferWeb=payload?.priority==='background'&&['profile.posts','post.detail'].includes(payload?.operation)&&!payload?.params?.native_request?.representation;
+    const boundedProfile=payload?.operation==='profile.posts'&&Number.isFinite(payload?.params?.max_items)&&payload.params.max_items>0&&!payload?.params?.native_request?.profile_walk;
+    const preferWeb=!payload?.params?.native_request?.representation&&payload?.priority!=='campaign'&&(boundedProfile||(payload?.priority==='background'&&['profile.posts','post.detail'].includes(payload?.operation)));
     const kindRank=d=>preferWeb?(d.kind==='web'?0:1):(d.kind==='android'?0:1);
     return [...devices].sort((a,b)=>kindRank(a)-kindRank(b)||(recovering.has(a.id)?1:0)-(recovering.has(b.id)?1:0)||(used.get(a.id)||0)-(used.get(b.id)||0)||a.id.localeCompare(b.id));
   }

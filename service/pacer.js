@@ -76,7 +76,7 @@ class Pacer {
   // device can search less than the others (OPPO back on search 12-06) and
   // keeps the shared spacing.
   const ops=(base,extra)=>{const out={...(base||{})};for(const [op,c] of Object.entries(extra))out[op]={...(out[op]||{}),...c};return out;};
-  const caps=(o,base)=>o?{...(o.daily_cap?{daily_cap:o.daily_cap}:{}),...(o.hourly_cap?{hourly_cap:o.hourly_cap}:{}),...(o.rate?{rate:o.rate}:{}),...(o.runs?{runs:o.runs}:{}),...(o.op_caps?{op_caps:ops(base,o.op_caps)}:{})}:{};
+  const caps=(o,base)=>o?{...(o.daily_cap?{daily_cap:o.daily_cap}:{}),...(o.hourly_cap?{hourly_cap:o.hourly_cap}:{}),...(o.rate?{rate:o.rate}:{}),...(o.runs?{runs:o.runs}:{}),...(o.speed?{speed:{...(profile?.speed||{}),...o.speed}}:{}),...(o.op_caps?{op_caps:ops(base,o.op_caps)}:{})}:{};
   const own={...profile,...caps(profile?.devices?.[id],profile?.op_caps)};
   return {...own,...caps(this.probation(id),own.op_caps)};
  }
@@ -112,6 +112,13 @@ class Pacer {
  // not held back by the device's exclude_ops; probation still applies.
  excludes(id,op,now=this.now(),{pinned=false,priority='normal'}={}){
   if(this.reserved(id,now,priority))return true;
+  // Stagger phone campaign reads 45s after a web campaign read to avoid same-IP burst correlation.
+  if(priority==='campaign'&&String(id).startsWith('android:')){
+   try{
+    const w=this.store.db.prepare("SELECT max(a.finished) t FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.device_id='web:xhs:default' AND json_extract(r.payload,'$.priority')='campaign' AND a.finished IS NOT NULL").get();
+    if(w?.t&&now-w.t>=0&&now-w.t<45000)return true;
+   }catch{}
+  }
   if(this.probation(id,now)?.exclude_ops?.includes(op)||(!pinned&&this.deviceExcludes(id,op)))return true;
   const cap=this.opCap(id,op);if(!cap)return false;
   if(now<(this.opNext(id)[op]||0))return true;
@@ -223,7 +230,8 @@ class Pacer {
   if(!sp)return 1;
   const row=this.store.db.prepare('SELECT pace,pace_prev,pace_since,pace_ceiling,ceiling_until,pace_freeze,last_brake_at FROM device_pacing WHERE device_id=?').get(id);
   if(!row)return 1;
-  let pace=row.pace||1;
+  let pace=Math.min(sp.max,row.pace||1);
+  if(row.pace&&row.pace>sp.max+1e-9){this.store.db.prepare('UPDATE device_pacing SET pace=? WHERE device_id=?').run(pace,id);}
   if(!row.pace_since){this.store.db.prepare('UPDATE device_pacing SET pace=?,pace_since=? WHERE device_id=?').run(pace,now,id);return pace;}
   if(now-row.pace_since>=sp.clean_h*HOUR&&now>=(row.pace_freeze||0)){
    const cap=row.ceiling_until>now?row.pace_ceiling/(1+sp.step):sp.max;
@@ -270,6 +278,12 @@ class Pacer {
  }
  ready(id,now=this.now()){return this.state(id,now).state==='ready';}
  inBreak(id,now=this.now()){return this.state(id,now).state==='break';}
+ coolDown(id,ms,now=this.now()){
+  if(!ms||ms<=0)return;
+  const row=this.row(id,now),until=Math.round(now+ms);
+  this.store.db.prepare('UPDATE device_pacing SET break_until=max(break_until,?),next_at=max(next_at,?) WHERE device_id=?').run(until,until,id);
+  this.store.event(null,'device.cooldown',{device_id:id,until,reason:'activity_cooldown'});
+ }
  started(id,op=null,now=this.now()){
   const row=this.row(id,now),run=this.runFor(id,op);
   this.store.db.prepare('UPDATE device_pacing SET count=count+1,burst_left=burst_left-1 WHERE device_id=?').run(id);

@@ -52,6 +52,9 @@ const REVIEW={
  discovery_bypass:'service/discovery_sessions.js (enforce pacer sleep/brake gate on discovery sessions)',
  repeat_trust_signal:'config/pacing.json devices.<id> recovery caps & independent device IP',
  crawl_only_account:'PHONE_ACTIVITY / config/activity.json (enable organic follow/post & higher searchShare)',
+ profile_burst_6h:'config/pacing.json (android.speed.max, android.rate.per_hour, preferredDevices web routing)',
+ dm_crawl_overlap:'config/activity.json (dm_crawl_cooldown_min & daily DM cap)',
+ recent_fast_input:'adapters/xhs-phone/navigation.js (swipe/overshoot waits triggered guard FAST_INPUT)',
  session_expiry:null,notice_only:null,our_ui_miss:null,
 };
 
@@ -88,6 +91,10 @@ function incidentFacts(incident,seq,inputs,ctx={}){
   trust_signals_48h:ctx.trustSignals48h??0,
   social_activities_7d:ctx.socialActivities7d??null,
   profile_posts_share_3d:ctx.profilePostsShare3d??null,
+  profile_posts_6h:ctx.profilePosts6h??0,
+  open_links_6h:ctx.openLinks6h??0,
+  dm_sent_2h:ctx.dmSent2h??0,
+  fast_input_12h:ctx.fastInput12h??0,
  };
  const candidates=[];
  const add=(id,evidence)=>candidates.push({id,evidence,review:REVIEW[id]});
@@ -119,6 +126,12 @@ function incidentFacts(incident,seq,inputs,ctx={}){
   add('repeat_trust_signal',`${facts.trust_signals_48h} platform trust signals on this device in the last 48 h (elevated account/device risk)`);
  if(facts.platform_signal&&facts.social_activities_7d===0&&facts.profile_posts_share_3d!==null&&facts.profile_posts_share_3d>=0.9)
   add('crawl_only_account',`0 organic social activities in 7 d while ${Math.round(facts.profile_posts_share_3d*100)}% of reads are profile.posts`);
+ if(facts.platform_signal&&(facts.profile_posts_6h>=35||facts.open_links_6h>=40))
+  add('profile_burst_6h',`${facts.profile_posts_6h} profile.posts and ${facts.open_links_6h} deep links in the last 6 h`);
+ if(facts.platform_signal&&facts.dm_sent_2h>=1&&((facts.items_today??0)>=30||facts.profile_posts_6h>=15))
+  add('dm_crawl_overlap',`${facts.dm_sent_2h} cold DM(s) sent within 2 h while crawling (${facts.profile_posts_6h} profile.posts in 6 h, ${facts.items_today??0} items today)`);
+ if(facts.platform_signal&&facts.fast_input_12h>=1)
+  add('recent_fast_input',`${facts.fast_input_12h} guard FAST_INPUT gesture warning(s) on this device in the last 12 h`);
  // Confidence by rule, not by the model: one behavioural cause stands out, or
  // several compete, or nothing in the evidence explains a platform signal.
  const behavioural=candidates.filter(c=>REVIEW[c.id]);
@@ -135,6 +148,9 @@ const factLine=f=>[
  ...(f.items_today!==null?[`${f.items_today} items today`+(f.daily_cap?` of ${f.daily_cap}`:'')]:[]),
  ...(f.trust_signals_48h>1?[`${f.trust_signals_48h} trust signals in 48 h (discovery: ${f.discovery_trust_signals_48h}, bypasses: ${f.discovery_bypass_48h})`]:[]),
  ...(f.social_activities_7d===0&&f.profile_posts_share_3d>=0.9?[`0 social activities in 7 d, ${Math.round(f.profile_posts_share_3d*100)}% profile.posts`]:[]),
+ ...(f.profile_posts_6h>=20||f.open_links_6h>=25?[`6 h load: ${f.profile_posts_6h} profile.posts, ${f.open_links_6h} deep links`]:[]),
+ ...(f.dm_sent_2h>=1?[`${f.dm_sent_2h} DM(s) sent in prior 2 h`]:[]),
+ ...(f.fast_input_12h>=1?[`${f.fast_input_12h} FAST_INPUT hit(s) in 12 h`]:[]),
 ].join('; ');
 
 // The prompt: glossary, facts, candidates, and past reviewed cases. The model

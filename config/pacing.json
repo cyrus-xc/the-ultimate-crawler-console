@@ -111,7 +111,45 @@
       },
       "devices": {
         "android:7e9c701e": {
-          "daily_cap": 200
+          "daily_cap": 200,
+          "hourly_cap": 16,
+          "speed": {
+            "max": 1.0
+          },
+          "rate": {
+            "ops": [
+              "profile.get",
+              "profile.posts"
+            ],
+            "per_hour": 24,
+            "spread": [
+              0.5,
+              1.7
+            ]
+          },
+          "runs": {
+            "profile.posts": {
+              "run": [
+                3,
+                6
+              ],
+              "break_s": [
+                120,
+                240
+              ]
+            },
+            "profile.get": {
+              "run": [
+                3,
+                6
+              ],
+              "break_s": [
+                120,
+                240
+              ]
+            }
+          },
+          "why": "2026-12-12 steady-state cap after 12-11 Security Restrictions: lock speed.max=1.0, hourly_cap=16, profile rate 24/h, run 3-6 to prevent 50+/evening bursts"
         },
         "android:c7dee0b3": {
           "daily_cap": 120,
@@ -122,7 +160,43 @@
               "hourly": 2
             }
           },
-          "why": "steady-state caps (120/day, 40/h); active 5-day trust recovery lives under android.probation through 2026-12-16 CST"
+          "why": "steady-state caps (120/day, 40/h); active 5-day trust recovery lives under android.probation through 2026-12-16 CST",
+          "speed": {
+            "max": 1.0
+          },
+          "rate": {
+            "ops": [
+              "profile.get",
+              "profile.posts"
+            ],
+            "per_hour": 24,
+            "spread": [
+              0.5,
+              1.7
+            ]
+          },
+          "runs": {
+            "profile.posts": {
+              "run": [
+                3,
+                6
+              ],
+              "break_s": [
+                120,
+                240
+              ]
+            },
+            "profile.get": {
+              "run": [
+                3,
+                6
+              ],
+              "break_s": [
+                120,
+                240
+              ]
+            }
+          }
         }
       },
       "probation": {
@@ -170,6 +244,54 @@
             }
           },
           "why": "2026-12-11 5-day trust recovery after 6 XHS_NOTE_IDS_ALTERED hits (4 via discovery bypass); auto-returns to steady caps after 2026-12-16 CST"
+        },
+        "android:7e9c701e": {
+          "until": "2026-12-17T23:59:59+08:00",
+          "daily_cap": 40,
+          "hourly_cap": 8,
+          "speed": {
+            "max": 1.0
+          },
+          "rate": {
+            "ops": [
+              "profile.get",
+              "profile.posts"
+            ],
+            "per_hour": 12,
+            "spread": [
+              0.6,
+              1.8
+            ]
+          },
+          "runs": {
+            "profile.posts": {
+              "run": [
+                2,
+                4
+              ],
+              "break_s": [
+                120,
+                240
+              ]
+            },
+            "profile.get": {
+              "run": [
+                2,
+                4
+              ],
+              "break_s": [
+                120,
+                240
+              ]
+            }
+          },
+          "op_caps": {
+            "search.posts": {
+              "daily": 4,
+              "hourly": 2
+            }
+          },
+          "why": "2026-12-12 5-day recovery probation after 12-11 Security Restrictions (Account abnormal); auto-returns to steady-state caps after 2026-12-17 CST"
         }
       }
     },
@@ -202,20 +324,20 @@
               "daily": 30
             }
           },
-          "daily_cap": 130,
-          "hourly_cap": 16,
+          "daily_cap": 160,
+          "hourly_cap": 20,
           "rate": {
             "ops": [
               "profile.get",
               "profile.posts"
             ],
-            "per_hour": 16,
+            "per_hour": 20,
             "spread": [
               0.4,
               1.6
             ]
           },
-          "why": "2026-12-11: safe headroom boost (100->130/day, 12->16/h, wake before 07:43 CST) so fast web (2.6s/profile, 0 detections) absorbs background profile reads while OPPO recovers; reserve 10 campaign + 30 normal unchanged"
+          "why": "2026-12-12: fast web (1-3s/profile, 0 detections) absorbs normal+background profile reads (160/day, 20/h; reserve 10 campaign + 30 normal unchanged -> 120 background)"
         }
       },
       "op_caps": {

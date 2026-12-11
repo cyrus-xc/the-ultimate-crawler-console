@@ -533,6 +533,11 @@ class XhsSocial {
    const after=await this.readNote(nickname,opened);
    if(!after)break;read++;
   }
+  if(read===0&&read_notes>0){
+   // Creator grid may be video-only (skipped by uiautomator); still browse the grid naturally before tapping Follow.
+   nodes=await this.ui();
+   await this.scroll(nodes,1);await this.pause(2500,6000);
+  }
   nodes=await this.profileTop(nickname);
   state=followState(nodes);
   if(!state)fail('FOLLOW_CONTROL_UNAVAILABLE');

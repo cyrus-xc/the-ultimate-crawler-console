@@ -266,8 +266,16 @@ class WebActivity {
    const p=approvedPost(true);
    if(p)return {kind:'post',activity:this.get(p.id)};
   }
-  // Opening messages 1-3 days (drawn per creator) after the follow.
-  if(active&&this.allows(deviceId,'dm')&&done('dm',day).n<this.target(deviceId,'dm',day)&&spaced('dm')){
+  // Opening messages 1-3 days (drawn per creator) after the follow; defer if phone just crawled within dm_crawl_cooldown_min.
+  const coolMin=Number(this.settingsFor(deviceId)?.dm_crawl_cooldown_min||0);
+  let crawlCooling=false;
+  if(phone&&coolMin>0){
+   try{
+    const lastCrawl=this.store.db.prepare("SELECT max(finished) t FROM attempts WHERE device_id=? AND state='succeeded' AND finished IS NOT NULL").get(deviceId)?.t||0;
+    if(lastCrawl&&now-lastCrawl>=0&&now-lastCrawl<coolMin*MIN)crawlCooling=true;
+   }catch{}
+  }
+  if(active&&!crawlCooling&&this.allows(deviceId,'dm')&&done('dm',day).n<this.target(deviceId,'dm',day)&&spaced('dm')){
    const [d0,d1]=this.plan.dm_after_days||[1,3];
    for(const row of this.store.db.prepare(`SELECT id FROM activities WHERE kind='dm' AND device_id=? AND state='approved' AND json_extract(payload,'$.reply') IS NULL ORDER BY id`).all(deviceId)){
     const m=this.get(row.id),uid=m.payload.user_id;
@@ -413,6 +421,9 @@ class WebActivity {
      }
      this.store.db.prepare(`UPDATE activities SET state='done',done_at=?,result=? WHERE id=?`).run(this.now(),JSON.stringify(data),a.id);
      this.store.event(null,'activity.done',{activity_id:a.id,kind:a.kind,device_id:device.id});
+     const postCool=Number(this.settingsFor(device.id)?.dm_crawl_cooldown_min||0);
+     if(device.kind==='android'&&['dm','follow'].includes(a.kind)&&postCool>0&&typeof this.pacer?.coolDown==='function')
+      this.pacer.coolDown(device.id,postCool*MIN,this.now());
     }
    }catch(error){
     const code=error.code||'ACTIVITY_FAILED';

@@ -92,24 +92,26 @@ test('Q1+Q2 preferredDevices prioritizes web for background profile reads and pu
   store.db.prepare('UPDATE device_pacing SET pace_ceiling=1.0, ceiling_until=? WHERE device_id=?').run(nowRef.v + 3 * DAY, OPPO);
 
   const devs = store.devices();
-  // Normal priority: android first, clean Redmi before recovering OPPO
-  const normalOrder = store.preferredDevices(devs, { priority: 'normal', operation: 'profile.posts', params: {} }).map((d) => d.id);
-  assert.equal(normalOrder[0], REDMI);
-  assert.equal(normalOrder[1], OPPO);
-  assert.equal(normalOrder[2], WEB);
+  // Campaign priority: android first, clean Redmi before recovering OPPO
+  const campOrder = store.preferredDevices(devs, { priority: 'campaign', operation: 'profile.posts', params: {} }).map((d) => d.id);
+  assert.equal(campOrder[0], REDMI);
+  assert.equal(campOrder[1], OPPO);
+  assert.equal(campOrder[2], WEB);
 
-  // Background profile.posts: fast Web first (2.6s), then clean Redmi, then recovering OPPO
-  const bgOrder = store.preferredDevices(devs, { priority: 'background', operation: 'profile.posts', params: {} }).map((d) => d.id);
-  assert.equal(bgOrder[0], WEB);
-  assert.equal(bgOrder[1], REDMI);
-  assert.equal(bgOrder[2], OPPO);
+  // Normal & background profile.posts: fast Web first (1-3s), then clean Redmi, then recovering OPPO
+  for (const prio of ['normal', 'background', undefined]) {
+    const order = store.preferredDevices(devs, { priority: prio, operation: 'profile.posts', params: prio === 'background' ? {} : { max_items: 13 } }).map((d) => d.id);
+    assert.equal(order[0], WEB, `priority=${prio} profile.posts must prefer web`);
+    assert.equal(order[1], REDMI);
+    assert.equal(order[2], OPPO);
+  }
 
   // Verify live per-device caps & recovery settings from config/pacing.json
   const webSet = pacer.settings(WEB);
   const oppoSet = pacer.settings(OPPO);
-  assert.equal(webSet.daily_cap, 130);
-  assert.equal(webSet.hourly_cap, 16);
-  assert.equal(webSet.rate.per_hour, 16);
+  assert.equal(webSet.daily_cap, 160);
+  assert.equal(webSet.hourly_cap, 20);
+  assert.equal(webSet.rate.per_hour, 20);
   assert.equal(oppoSet.daily_cap, 35);
   assert.equal(oppoSet.hourly_cap, 8);
   assert.deepEqual(oppoSet.runs['profile.posts'].run, [2, 4]);

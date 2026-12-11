@@ -363,6 +363,20 @@ class Watcher {
    const tot=rRows.reduce((acc,x)=>acc+Number(x.n||0),0);
    const prof=rRows.filter(x=>x.op==='profile.posts').reduce((acc,x)=>acc+Number(x.n||0),0);
    ctx.profilePostsShare3d=tot>=5?Math.round((prof/tot)*100)/100:null;
+   const since6h=at-6*3600000,since2h=at-2*3600000,since12h=at-12*3600000;
+   ctx.profilePosts6h=Number(this.db.prepare("SELECT count(*) n FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.device_id=? AND a.started BETWEEN ? AND ? AND json_extract(r.payload,'$.operation')='profile.posts'").get(device,since6h,at)?.n??0);
+   try{ctx.openLinks6h=this.inputs(device,since6h,at).filter(e=>e.kind==='open_link').length;}catch{ctx.openLinks6h=0;}
+   if(this.has('activities')){
+    ctx.dmSent2h=Number(this.db.prepare("SELECT count(*) n FROM activities WHERE device_id=? AND kind='dm' AND state='done' AND done_at BETWEEN ? AND ?").get(device,since2h,at)?.n??0);
+   }
+   let fi=0;
+   try{
+    for(const line of fs.readFileSync(path.join(this.dir,'guard.jsonl'),'utf8').split('\n').filter(Boolean).slice(-120)){
+     const g=JSON.parse(line);
+     if(g.device===device&&g.at>=since12h&&g.at<=at&&Array.isArray(g.hits)&&g.hits.some(h=>h.code==='FAST_INPUT'))fi++;
+    }
+   }catch{}
+   ctx.fastInput12h=fi;
   }catch{}
   return ctx;
  }

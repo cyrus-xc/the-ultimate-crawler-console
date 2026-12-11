@@ -510,10 +510,12 @@ class XhsNavigation {
     const [y0,y1]=direction<0?[high,low]:[low,high];
     await this.action(()=>{control.guard?.();return this.adb.shell('input','swipe',Math.round(x),Math.round(y0),Math.round(x+drift),Math.round(y1),String(Math.round(between(r,280,650))));});
     if(direction>0&&r()<.07){
-      // Small correction back, as when a thumb overshoots.
+      // Small correction back, as when a thumb overshoots (varied X + >=1.5s wait to avoid FAST_INPUT / identical-X bot fingerprint).
       const back=height*between(r,.08,.16),y=height*between(r,.35,.55);
-      await this.adb.wait(Math.round(between(r,300,700)));
-      await this.action(()=>{control.guard?.();return this.adb.shell('input','swipe',Math.round(x),Math.round(y),Math.round(x+between(r,-20,20)),Math.round(y+back),String(Math.round(between(r,250,420))));});
+      const xShift=(r()<.5?-1:1)*between(r,25,65);
+      const xBack=Math.min(width*.8,Math.max(width*.2,x+xShift));
+      await this.adb.wait(Math.round(between(r,1500,3200)));
+      await this.action(()=>{control.guard?.();return this.adb.shell('input','swipe',Math.round(xBack),Math.round(y),Math.round(xBack+between(r,-25,25)),Math.round(y+back),String(Math.round(between(r,280,480))));});
     }
     if(direction>0&&(this.untilRead??=3+Math.floor(r()*4))>0)this.untilRead--;
     const read=direction>0&&this.untilRead===0;

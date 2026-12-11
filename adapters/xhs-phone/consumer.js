@@ -349,6 +349,8 @@ class PhoneConsumer {
       let detail;
       try{
        profileNeedsRestore=true;
+       // Natural dwell on the profile grid before opening a note deep-link (avoids 3s profile->item deep-link burst).
+       await adb.wait(Math.round(6000+this.random()*8000));
        const detailResult=await capture('image_detail',{note_id:id},()=>nav.openNote(id));
        detail=envelope(detailResult,'post.detail',{post_id:id});noteFailures=0;
       }catch(error){
