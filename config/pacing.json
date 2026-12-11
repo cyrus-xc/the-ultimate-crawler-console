@@ -42,8 +42,26 @@
         }
       },
       "daily_cap": 400,
-      "op_caps": {"search.posts": {"daily": 12, "hourly": 4, "gap_min": [4, 10],
-        "rest_after": {"codes": ["SEARCH_NEXT_PAGE_UNAVAILABLE", "PHONE_PAGE_RESPONSE_UNOBSERVED"], "min": [20, 40]}}},
+      "op_caps": {
+        "search.posts": {
+          "daily": 12,
+          "hourly": 4,
+          "gap_min": [
+            4,
+            10
+          ],
+          "rest_after": {
+            "codes": [
+              "SEARCH_NEXT_PAGE_UNAVAILABLE",
+              "PHONE_PAGE_RESPONSE_UNOBSERVED"
+            ],
+            "min": [
+              20,
+              40
+            ]
+          }
+        }
+      },
       "start_stagger_s": [
         5,
         45
@@ -104,10 +122,56 @@
               "hourly": 2
             }
           },
-          "why": "caps: VERIFICATION_REQUIRED 12-01 07:38; search back on 12-06 after the GM1910 search fixes (live OPPO search 07:40 passed), 4 a day until 3 clean days (12-09), then the phones' 12"
+          "why": "steady-state caps (120/day, 40/h); active 5-day trust recovery lives under android.probation through 2026-12-16 CST"
         }
       },
-      "probation": {}
+      "probation": {
+        "android:c7dee0b3": {
+          "until": "2026-12-16T23:59:59+08:00",
+          "daily_cap": 35,
+          "hourly_cap": 8,
+          "rate": {
+            "ops": [
+              "profile.get",
+              "profile.posts"
+            ],
+            "per_hour": 12,
+            "spread": [
+              0.6,
+              1.8
+            ]
+          },
+          "runs": {
+            "profile.posts": {
+              "run": [
+                2,
+                4
+              ],
+              "break_s": [
+                120,
+                240
+              ]
+            },
+            "profile.get": {
+              "run": [
+                2,
+                4
+              ],
+              "break_s": [
+                120,
+                240
+              ]
+            }
+          },
+          "op_caps": {
+            "search.posts": {
+              "daily": 4,
+              "hourly": 2
+            }
+          },
+          "why": "2026-12-11 5-day trust recovery after 6 XHS_NOTE_IDS_ALTERED hits (4 via discovery bypass); auto-returns to steady caps after 2026-12-16 CST"
+        }
+      }
     },
     "web": {
       "gap_s": {
@@ -126,8 +190,44 @@
       ],
       "daily_cap": 100,
       "hourly_cap": 12,
-      "devices": {"web:xhs:default": {"reserve": {"why": "12-06: campaign link reads (xhslink resolves only on web) waited behind food and backfill reads and were cancelled; the last 10 of the day are kept for campaign work", "campaign": {"daily": 10}, "normal": {"why": "12-06 pm: background reads (backfill, catalog refresh) had the web at 90 of 100 by 14:46 and the food session's search waited 6 h; background work stops at 60, leaving 30 for normal work before the campaign 10", "daily": 30}}}},
-      "op_caps": {"search.posts": {"daily": 10, "hourly": 3, "gap_min": [6, 15]}},
+      "devices": {
+        "web:xhs:default": {
+          "reserve": {
+            "why": "12-06: campaign link reads (xhslink resolves only on web) waited behind food and backfill reads and were cancelled; the last 10 of the day are kept for campaign work",
+            "campaign": {
+              "daily": 10
+            },
+            "normal": {
+              "why": "12-06 pm: background reads (backfill, catalog refresh) had the web at 90 of 100 by 14:46 and the food session's search waited 6 h; background work stops at 60, leaving 30 for normal work before the campaign 10",
+              "daily": 30
+            }
+          },
+          "daily_cap": 130,
+          "hourly_cap": 16,
+          "rate": {
+            "ops": [
+              "profile.get",
+              "profile.posts"
+            ],
+            "per_hour": 16,
+            "spread": [
+              0.4,
+              1.6
+            ]
+          },
+          "why": "2026-12-11: safe headroom boost (100->130/day, 12->16/h, wake before 07:43 CST) so fast web (2.6s/profile, 0 detections) absorbs background profile reads while OPPO recovers; reserve 10 campaign + 30 normal unchanged"
+        }
+      },
+      "op_caps": {
+        "search.posts": {
+          "daily": 10,
+          "hourly": 3,
+          "gap_min": [
+            6,
+            15
+          ]
+        }
+      },
       "start_stagger_s": [
         5,
         30
@@ -138,13 +238,19 @@
           "07:00"
         ]
       },
-      "sleep_jitter_min": 20,
-      "sleep_shift_min": 80,
+      "sleep_jitter_min": 15,
+      "sleep_shift_min": 20,
       "rate": {
         "why": "12-06: web read 12 profiles in 4-5 minutes, then waited out the hour; reads are now spread over the hour like the phones' (2-8 min apart at speed 1)",
-        "ops": ["profile.get", "profile.posts"],
+        "ops": [
+          "profile.get",
+          "profile.posts"
+        ],
         "per_hour": 12,
-        "spread": [0.4, 1.6]
+        "spread": [
+          0.4,
+          1.6
+        ]
       },
       "speed": {
         "why": "12-06: ceiling 1.5 (was 3); clean days stop raising the pace there, so volume never creeps toward a verification",

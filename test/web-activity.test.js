@@ -105,7 +105,7 @@ test('follows not run within two days expire, and the same creator can be propos
 test('after the daily cap the web account browses now and then, not continuously',async t=>{
  const f=fixture(t);
  f.store.db.prepare('INSERT OR REPLACE INTO device_pacing(device_id,day,count,burst_left,next_at,break_until) VALUES (?,?,?,?,?,?)')
-  .run(web,Math.floor((f.now()+8*HOUR)/(24*HOUR))*24*HOUR-8*HOUR,100,10,0,0);
+  .run(web,Math.floor((f.now()+8*HOUR)/(24*HOUR))*24*HOUR-8*HOUR,f.pacer.settings(web).daily_cap,10,0,0);
  assert.equal(f.pacer.state(web).state,'daily_cap');
  f.activity.tick();await settle(f.activity);
  assert.equal(f.calls.length,1);

@@ -49,6 +49,9 @@ const REVIEW={
  link_burst:'android.rate.per_hour (profile reads an hour)',
  no_break:'android.burst / android.break_s (items before a break, break length)',
  long_day:'devices.<id>.daily_cap',
+ discovery_bypass:'service/discovery_sessions.js (enforce pacer sleep/brake gate on discovery sessions)',
+ repeat_trust_signal:'config/pacing.json devices.<id> recovery caps & independent device IP',
+ crawl_only_account:'PHONE_ACTIVITY / config/activity.json (enable organic follow/post & higher searchShare)',
  session_expiry:null,notice_only:null,our_ui_miss:null,
 };
 
@@ -80,6 +83,11 @@ function incidentFacts(incident,seq,inputs,ctx={}){
   item_gap_median_s:median(gapsS),longest_pause_min:longestGapMin,
   items_today:ctx.countToday??null,daily_cap:ctx.dailyCap??null,
   overlay_seen:incident.overlay||null,screen_is_result_list:resultPage,filter_sheet_open:!!incident.panel,
+  discovery_trust_signals_48h:ctx.discoveryTrustSignals48h??0,
+  discovery_bypass_48h:ctx.discoveryBypass48h??0,
+  trust_signals_48h:ctx.trustSignals48h??0,
+  social_activities_7d:ctx.socialActivities7d??null,
+  profile_posts_share_3d:ctx.profilePostsShare3d??null,
  };
  const candidates=[];
  const add=(id,evidence)=>candidates.push({id,evidence,review:REVIEW[id]});
@@ -105,6 +113,12 @@ function incidentFacts(incident,seq,inputs,ctx={}){
   add('no_break',`${before.length} items in 30 min, no pause longer than ${longestGapMin} min`);
  if(facts.daily_cap&&facts.items_today!==null&&facts.items_today>=0.8*facts.daily_cap)
   add('long_day',`${facts.items_today} items today of a ${facts.daily_cap} cap`);
+ if(facts.platform_signal&&(facts.discovery_bypass_48h>0||facts.discovery_trust_signals_48h>0))
+  add('discovery_bypass',`${facts.discovery_trust_signals_48h} discovery platform signal(s) and ${facts.discovery_bypass_48h} sleep/brake discovery bypass(es) in the last 48 h`);
+ if(facts.platform_signal&&facts.trust_signals_48h>=2)
+  add('repeat_trust_signal',`${facts.trust_signals_48h} platform trust signals on this device in the last 48 h (elevated account/device risk)`);
+ if(facts.platform_signal&&facts.social_activities_7d===0&&facts.profile_posts_share_3d!==null&&facts.profile_posts_share_3d>=0.9)
+  add('crawl_only_account',`0 organic social activities in 7 d while ${Math.round(facts.profile_posts_share_3d*100)}% of reads are profile.posts`);
  // Confidence by rule, not by the model: one behavioural cause stands out, or
  // several compete, or nothing in the evidence explains a platform signal.
  const behavioural=candidates.filter(c=>REVIEW[c.id]);
@@ -119,6 +133,8 @@ const factLine=f=>[
  `${f.stalled_pages_30min} stalled pages`,
  `${f.swipes_30min} swipes (max ${f.swipes_max_per_min}/min), gesture gap p10 ${f.gesture_gap_p10_s??'-'} s`,
  ...(f.items_today!==null?[`${f.items_today} items today`+(f.daily_cap?` of ${f.daily_cap}`:'')]:[]),
+ ...(f.trust_signals_48h>1?[`${f.trust_signals_48h} trust signals in 48 h (discovery: ${f.discovery_trust_signals_48h}, bypasses: ${f.discovery_bypass_48h})`]:[]),
+ ...(f.social_activities_7d===0&&f.profile_posts_share_3d>=0.9?[`0 social activities in 7 d, ${Math.round(f.profile_posts_share_3d*100)}% profile.posts`]:[]),
 ].join('; ');
 
 // The prompt: glossary, facts, candidates, and past reviewed cases. The model

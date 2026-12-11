@@ -196,10 +196,16 @@ class Store {
   // Dispatch policy v2: phones first; within a kind the device that has worked
   // least in the last 24 hours, then stable ID order. (v1 was ID order alone:
   // Redmi took every item and OPPO sat idle for days, 12-01 to 12-05.)
-  preferredDevices(devices) {
+  preferredDevices(devices, payload=null) {
     if(devices.length<2)return [...devices];
-    const used=new Map(this.db.prepare('SELECT device_id,count(*) n FROM attempts WHERE started>=? GROUP BY device_id').all(this.now()-86400000).map(r=>[r.device_id,r.n]));
-    return [...devices].sort((a,b)=>(a.kind==='android'?0:1)-(b.kind==='android'?0:1)||(used.get(a.id)||0)-(used.get(b.id)||0)||a.id.localeCompare(b.id));
+    const now=this.now();
+    const used=new Map(this.db.prepare('SELECT device_id,count(*) n FROM attempts WHERE started>=? GROUP BY device_id').all(now-86400000).map(r=>[r.device_id,r.n]));
+    // Devices in post-brake recovery (active pace_ceiling) take work last within their kind.
+    const recovering=new Set();
+    try{for(const r of this.db.prepare('SELECT device_id FROM device_pacing WHERE pace_ceiling IS NOT NULL AND ceiling_until>?').all(now))recovering.add(r.device_id);}catch{}
+    const preferWeb=payload?.priority==='background'&&['profile.posts','post.detail'].includes(payload?.operation)&&!payload?.params?.native_request?.representation;
+    const kindRank=d=>preferWeb?(d.kind==='web'?0:1):(d.kind==='android'?0:1);
+    return [...devices].sort((a,b)=>kindRank(a)-kindRank(b)||(recovering.has(a.id)?1:0)-(recovering.has(b.id)?1:0)||(used.get(a.id)||0)-(used.get(b.id)||0)||a.id.localeCompare(b.id));
   }
   compatible(d,p) {
     return (!p.params.native_request?.representation||d.kind===(p.params.native_request.representation==='ui_identity'?'android':'web')) && p.routing.kinds.includes(d.kind) && (!p.routing.device_ids.length||p.routing.device_ids.includes(d.id)) &&
@@ -294,7 +300,7 @@ class Store {
           if(candidates.some(d=>d.quarantined)){this.state(r.id,'waiting_resources','DEVICE_QUARANTINED');continue;}
           this.db.prepare("UPDATE units SET state='failed',error=? WHERE request_id=? AND state='queued'").run(canonical({code:'NO_AVAILABLE_DEVICE'}),r.id);this.settle(r.id);continue;
         }
-        const free=this.preferredDevices(healthy.filter(d=>!d.owner && (deviceIds===null || deviceIds.includes(d.id)) && (!this.modes||this.modes.accepts(d.id,p)) && (!accepts||accepts(d.id,p))));
+        const free=this.preferredDevices(healthy.filter(d=>!d.owner && (deviceIds===null || deviceIds.includes(d.id)) && (!this.modes||this.modes.accepts(d.id,p)) && (!accepts||accepts(d.id,p))), p);
         let unit,device,waitingReason;
         for(const queued of units){
           const excluded=parse(queued.excluded);

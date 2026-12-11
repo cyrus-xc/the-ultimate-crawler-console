@@ -307,13 +307,14 @@ class Watcher {
    const near=found.some(f=>f.device===e.device_id&&Math.abs(f.at-e.at)<2*MIN);
    if(e.type==='device.incident'&&e.kind==='dialog_dismissed'&&e.dialog==='xhs_notice')found.push({at:e.at,device:e.device_id,code:'XHS_NOTICE',labels:e.labels});
    else if(e.type==='device.login_required'&&!near)found.push({at:e.at,device:e.device_id,code:e.code||'LOGIN_REQUIRED'});
+   else if(e.type==='discovery.failed'&&DETECTION.has(e.code)&&!near)found.push({at:e.at,device:e.device_id,code:e.code,op:e.operation||'discovery',labels:e.ui_labels});
   }
   for(const incident of found){
    const seq=this.sequence(incident.device,incident.at);
    const record={agent:AGENT,...incident,sequence:seq};
    // Code first: facts, candidate causes, confidence. The model only picks a
    // candidate (or "unknown") and words it; out-of-bounds answers are dropped.
-   const result=incidentFacts(incident,seq,this.inputs(incident.device,incident.at-30*MIN,incident.at+MIN),this.pacingContext(incident.device,seq));
+   const result=incidentFacts(incident,seq,this.inputs(incident.device,incident.at-30*MIN,incident.at+MIN),this.pacingContext(incident.device,seq,incident.at));
    const {system,user}=factPrompt(incident,result,this.reviewedIncidents());
    const picked=parseAnswer(await this.ask(system,user,{maxTokens:300}),result);
    const analysis=picked?{...picked,by:'model'}:fallback(result);
@@ -334,16 +335,42 @@ class Watcher {
   }
  }
  // Spacing rule and day cap of the device, for the facts.
- pacingContext(device,seq){
+ pacingContext(device,seq,at=this.now()){
   let profile=null;try{profile=loadProfile(process.env.CRAWLER_PACING_PROFILE||'human_v1');}catch{}
   const kind=device.startsWith('web:')?'web':'android',p=profile?.[kind]||{};
-  return {searchGapMin:p.op_caps?.['search.posts']?.gap_min?.[0]??null,dailyCap:p.devices?.[device]?.daily_cap??p.daily_cap??null,countToday:seq.pacing?.count_today??null};
+  const ctx={searchGapMin:p.op_caps?.['search.posts']?.gap_min?.[0]??null,dailyCap:p.devices?.[device]?.daily_cap??p.daily_cap??null,countToday:seq.pacing?.count_today??null};
+  try{
+   const since48=at-48*3600000,since7d=at-7*86400000,since3d=at-3*86400000;
+   let discTrust=0,trust48=0,bypass48=0;
+   if(this.has('events')){
+    const evs=this.db.prepare("SELECT type,created,payload FROM events WHERE created BETWEEN ? AND ? AND type IN ('discovery.failed','device.incident','lease.acquired')").all(since48,at+60000);
+    const sleepSpec=p.sleep?.[device];
+    const inSleep=ts=>{if(!sleepSpec)return false;const d=new Date(ts+8*3600000);const m=d.getUTCHours()*60+d.getUTCMinutes();const toM=t=>{const [h,mi]=t.split(':').map(Number);return h*60+mi;};const a=toM(sleepSpec[0]),b=toM(sleepSpec[1]);return a<b?(m>=a&&m<b):(m>=a||m<b);};
+    for(const r of evs){
+     let pl={};try{pl=JSON.parse(r.payload||'{}');}catch{}
+     if(pl.device_id!==device)continue;
+     if(r.type==='discovery.failed'&&DETECTION.has(pl.code)){discTrust++;trust48++;}
+     else if(r.type==='device.incident'&&pl.kind==='platform_signal'&&DETECTION.has(pl.code))trust48++;
+     else if(r.type==='lease.acquired'&&String(pl.owner||'').startsWith('discovery:')&&inSleep(r.created))bypass48++;
+    }
+   }
+   ctx.discoveryTrustSignals48h=discTrust;ctx.trustSignals48h=trust48;ctx.discoveryBypass48h=bypass48;
+   if(this.has('activities')){
+    const aRow=this.db.prepare("SELECT count(*) n FROM activities WHERE device_id=? AND state='done' AND kind IN ('follow','dm','post') AND done_at>=?").get(device,since7d);
+    ctx.socialActivities7d=Number(aRow?.n??0);
+   }
+   const rRows=this.db.prepare("SELECT json_extract(r.payload,'$.operation') op, count(*) n FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.device_id=? AND a.state='succeeded' AND a.started>=? GROUP BY 1").all(device,since3d);
+   const tot=rRows.reduce((acc,x)=>acc+Number(x.n||0),0);
+   const prof=rRows.filter(x=>x.op==='profile.posts').reduce((acc,x)=>acc+Number(x.n||0),0);
+   ctx.profilePostsShare3d=tot>=5?Math.round((prof/tot)*100)/100:null;
+  }catch{}
+  return ctx;
  }
  // Past cases a person reviewed, given to the model as context only.
  reviewedIncidents(){try{return JSON.parse(fs.readFileSync(path.join(__dirname,'reviewed-incidents.json'),'utf8'));}catch{return [];}}
  newEvents(){
   if(!this.state.eventCursor)this.state.eventCursor=this.db.prepare('SELECT coalesce(max(seq),0) n FROM events').get().n;
-  const rows=this.db.prepare("SELECT seq,type,created,payload FROM events WHERE seq>? AND type IN ('device.incident','device.login_required') ORDER BY seq LIMIT 200").all(this.state.eventCursor);
+  const rows=this.db.prepare("SELECT seq,type,created,payload FROM events WHERE seq>? AND type IN ('device.incident','device.login_required','discovery.failed') ORDER BY seq LIMIT 200").all(this.state.eventCursor);
   return rows.map(r=>{this.state.eventCursor=r.seq;let p={};try{p=JSON.parse(r.payload);}catch{}return {...p,type:r.type,at:r.created};});
  }
  dayStats(from,to){

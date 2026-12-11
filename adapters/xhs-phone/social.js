@@ -75,7 +75,17 @@ const INBOX_HEADERS=[['赞和收藏','新增关注','评论和@'],['Likes & Save
 const INBOX_HEADER_DESC=/^(?:赞和收藏|新增关注|评论和@|Likes & Saves|New followers|Comments & @)\s*(?:按钮|Button)$/;
 const INBOX_END=['你可能感兴趣的人','Recommended for You'];
 const INBOX_TAB=/^(?:消息|Messages?)/i;
-const isInbox=nodes=>INBOX_HEADERS.some(set=>set.every(t=>nodes.some(n=>label(n)===t)));
+const INBOX_TOP_TITLE=/^(?:消息|Messages)$/i;
+const INBOX_TOP_ACTION=/^(?:Create|发现群聊|创建群聊|发起群聊)(?:按钮|\s*Button)?$/i;
+const inboxTopNodes=nodes=>{
+ const {height}=viewport(nodes);
+ return nodes.filter(n=>{const r=rect(n);return r&&r[3]<=height*.18&&(INBOX_TOP_TITLE.test(label(n))||INBOX_TOP_ACTION.test(label(n))||INBOX_TOP_ACTION.test(n['content-desc']||''));});
+};
+const isInboxTopBar=nodes=>{
+ const top=inboxTopNodes(nodes);
+ return top.some(n=>INBOX_TOP_TITLE.test(label(n)))&&top.some(n=>INBOX_TOP_ACTION.test(label(n))||INBOX_TOP_ACTION.test(n['content-desc']||''));
+};
+const isInbox=nodes=>INBOX_HEADERS.some(set=>set.every(t=>nodes.some(n=>label(n)===t)))||isInboxTopBar(nodes);
 // The publish flow on both builds: GM1910 (Chinese) and the Redmi's English
 // build (dumped 12-02: release / Choose from album / Drafts / Photos / closure /
 // Next (1) / Filter / Next / Add a title / Add text / Post notes).
@@ -184,7 +194,7 @@ function parseXhsTime(text,now=Date.now()){
 // "你可能感兴趣的人" / "Recommended for You" recommendations (or the tab bar).
 function inboxThreads(nodes,now=Date.now()){
  const {width,height}=viewport(nodes);
- const header=Math.max(0,...nodes.filter(n=>INBOX_HEADER_DESC.test(n['content-desc']||'')).map(n=>rect(n)[3]));
+ const header=Math.max(0,...nodes.filter(n=>INBOX_HEADER_DESC.test(n['content-desc']||'')).map(n=>rect(n)[3]),...inboxTopNodes(nodes).map(n=>rect(n)[3]));
  const stop=Math.min(height,...nodes.filter(n=>INBOX_END.includes(label(n))||['首页','Home'].includes(n['content-desc'])).map(n=>rect(n)[1]));
  const rows=nodes.filter(n=>clickable(n)&&rect(n)[1]>=header&&rect(n)[3]<=stop&&rect(n)[2]-rect(n)[0]>=width*.85&&rect(n)[3]-rect(n)[1]>=120&&rect(n)[3]-rect(n)[1]<=480);
  const seen=new Set(),threads=[];

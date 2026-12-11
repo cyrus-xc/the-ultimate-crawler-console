@@ -76,7 +76,7 @@ class Pacer {
   // device can search less than the others (OPPO back on search 12-06) and
   // keeps the shared spacing.
   const ops=(base,extra)=>{const out={...(base||{})};for(const [op,c] of Object.entries(extra))out[op]={...(out[op]||{}),...c};return out;};
-  const caps=(o,base)=>o?{...(o.daily_cap?{daily_cap:o.daily_cap}:{}),...(o.hourly_cap?{hourly_cap:o.hourly_cap}:{}),...(o.op_caps?{op_caps:ops(base,o.op_caps)}:{})}:{};
+  const caps=(o,base)=>o?{...(o.daily_cap?{daily_cap:o.daily_cap}:{}),...(o.hourly_cap?{hourly_cap:o.hourly_cap}:{}),...(o.rate?{rate:o.rate}:{}),...(o.runs?{runs:o.runs}:{}),...(o.op_caps?{op_caps:ops(base,o.op_caps)}:{})}:{};
   const own={...profile,...caps(profile?.devices?.[id],profile?.op_caps)};
   return {...own,...caps(this.probation(id),own.op_caps)};
  }

@@ -198,7 +198,7 @@ test('an account limited to follows takes no DM, post or topic read, and runs no
 
 test('the real config keeps the OPPO to follows, one or two a day',()=>{
  const {loadPlan}=require('../service/web_activity');const oppo=loadPlan().devices['android:c7dee0b3'];
- assert.deepEqual([oppo.kinds,oppo.follow.min,oppo.follow.max],[['follow'],1,2]);
+ assert.deepEqual([oppo.kinds,oppo.follow.min,oppo.follow.max],[['follow','post'],1,2]);
 });
 
 test('a creator another account followed can be followed again only by the account whose approved DM waits for it',async t=>{

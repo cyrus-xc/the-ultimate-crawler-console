@@ -112,7 +112,7 @@ class PhoneConsumer {
  profileSession(){
   const now=this.now(),r=this.random;
   if(!this.readSession||now-this.readSession.lastAt>SESSION_GAP_MS)
-   this.readSession={searchShare:.3+.4*r(),noteChance:.1+.3*r(),longChance:.08+.1*r(),skew:1+.8*r(),lastAt:now};
+   this.readSession={searchShare:this.deviceId==='android:c7dee0b3'?(.6+.3*r()):(.3+.4*r()),noteChance:.1+.3*r(),longChance:.08+.1*r(),skew:1+.8*r(),lastAt:now};
   this.readSession.lastAt=now;return this.readSession;
  }
  // Seconds to look at one profile: mostly 8-20 s, sometimes 40-90 s (mean
