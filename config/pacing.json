@@ -293,7 +293,8 @@
           },
           "why": "2026-12-12 5-day recovery probation after 12-11 Security Restrictions (Account abnormal); auto-returns to steady-state caps after 2026-12-17 CST"
         }
-      }
+      },
+      "phone_cross_stagger_s": 30
     },
     "web": {
       "gap_s": {

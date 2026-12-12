@@ -119,6 +119,19 @@ class Pacer {
     if(w?.t&&now-w.t>=0&&now-w.t<45000)return true;
    }catch{}
   }
+  // Shared-IP cross-phone stagger (No-LTE guard): prevent two Android phones on the same
+  // office Wi-Fi from hitting XHS simultaneously or within phone_cross_stagger_s seconds.
+  const crossStaggerS=Number(this.profile?.android?.phone_cross_stagger_s||0);
+  if(crossStaggerS>0&&String(id).startsWith('android:')&&op!=='place.posts'){
+   try{
+    const busy=this.store.db.prepare(
+     "SELECT 1 FROM attempts a JOIN devices d ON d.id=a.device_id JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id "+
+     "WHERE d.kind='android' AND a.device_id<>? AND json_extract(r.payload,'$.platform')='xiaohongshu' "+
+     "AND ((a.finished IS NULL AND a.started>? AND a.started<=?) OR (a.finished IS NOT NULL AND a.finished>? AND a.finished<=?)) LIMIT 1"
+    ).get(id,now-10*MIN,now,now-crossStaggerS*1000,now);
+    if(busy)return true;
+   }catch{}
+  }
   if(this.probation(id,now)?.exclude_ops?.includes(op)||(!pinned&&this.deviceExcludes(id,op)))return true;
   const cap=this.opCap(id,op);if(!cap)return false;
   if(now<(this.opNext(id)[op]||0))return true;

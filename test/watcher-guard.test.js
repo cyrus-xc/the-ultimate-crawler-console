@@ -150,18 +150,32 @@ test('when the service cannot pause, the alert says so and asks a person',async 
  assert.equal(w.state.guard.pauses[PHONE],undefined);
 });
 
-test('without a rule hit the model may only recommend a pause, which is reported but not applied',async t=>{
+test('without a rule hit the model may only recommend a pause on near-threshold hours, reported but not applied',async t=>{
  const f=setup(t,{advice:'VERDICT: pause\nWHY: Swipes look evenly spaced.\nSUGGEST: vary the scroll length'});
- f.log(calm(START));
+ f.log(links(START,11));   // 11/15 = 73% of link limit: near-threshold without firing rule
  const w=f.watcher();await w.guard.cycle(START);
  assert.equal(f.modeCalls().length,0,'no mode change');
  const [text]=f.sent();
  assert.match(text,/the local model suggests pausing android:p \(not applied; the fixed rules did not fire\)/);
  assert.ok(!text.includes('<at'),'a suggestion is not an @All alert');
  f.setReply('VERDICT: ok\nWHY: Fine.\nSUGGEST: none');
- f.log(calm(START+HOUR));f.at(START+HOUR);await w.guard.cycle(f.now());
+ f.log(links(START+HOUR,11));f.at(START+HOUR);await w.guard.cycle(f.now());
  assert.equal(f.sent().length,1,'an ok review sends nothing');
- assert.equal(f.llm().length,2,'one model call per phone per hour');
+ assert.equal(f.llm().length,2,'one model call per phone per hour when near threshold');
+});
+
+test('Q3 regression: clean calm hours (<70% of thresholds) take 0-LLM fast path and hit prompts clarify rules already fired',async t=>{
+ const f=setup(t);
+ f.log(calm(START));
+ const w=f.watcher();await w.guard.cycle(START);
+ assert.equal(f.llm().length,0,'calm hour must not burn a Qwen call');
+ const rec=JSON.parse(fs.readFileSync(path.join(f.runtime,'watcher','guard.jsonl'),'utf8').trim());
+ assert.equal(rec.advice.verdict,'ok');
+ assert.equal(rec.advice.by,'rules');
+ // When a rule hit fires, system prompt must state fixed rules ALREADY FIRED
+ f.log(burst(START+HOUR));f.at(START+HOUR);await w.guard.cycle(f.now());
+ assert.equal(f.llm().length,1);
+ assert.match(f.llm()[0].body.messages[0].content,/ALREADY FIRED/);
 });
 
 test('model calls are bounded: idle, off or already-reviewed phones are skipped',async t=>{
@@ -169,10 +183,10 @@ test('model calls are bounded: idle, off or already-reviewed phones are skipped'
  f.log(calm(START).slice(0,5));   // 5 inputs: idle
  const w=f.watcher();await w.guard.cycle(START);
  assert.equal(f.llm().length,0);
- f.log(calm(START+HOUR));f.modes.set(PHONE,{mode:'off'});
+ f.log(links(START+HOUR,11));f.modes.set(PHONE,{mode:'off'});
  f.at(START+HOUR);await w.guard.cycle(f.now());
  assert.equal(f.llm().length,0,'a phone switched off is not reviewed');
- f.modes.set(PHONE,{mode:'mixed'});f.log(calm(START+2*HOUR));
+ f.modes.set(PHONE,{mode:'mixed'});f.log(links(START+2*HOUR,11));
  f.at(START+2*HOUR);await w.guard.cycle(f.now());
  f.at(START+2*HOUR+20*MIN);await w.guard.cycle(f.now());
  assert.equal(f.llm().length,1,'at most one call within the hour');

@@ -277,3 +277,36 @@ test('markAccountValid and recoverDevice without platform clear stale verificati
   assert.equal(acc.auth_state, 'valid');
   assert.equal(acc.last_verified_at, now);
 });
+
+test('Q4 No-LTE shared-IP guard: phone_cross_stagger_s=30 staggers Redmi and OPPO XHS crawls while web and Douyin stay unaffected', (t) => {
+  const { Pacer } = require('../service/pacer');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cross-phone-stagger-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = Date.UTC(2026, 11, 13, 6, 0, 0); // 14:00 CST
+  const store = new Store(path.join(dir, 'q.db'), { now: () => now });
+  t.after(() => store.close());
+  const xhsCaps = [{ platform: 'xiaohongshu', operation: 'profile.posts' }];
+  store.register({ id: 'android:7e9c701e', kind: 'android', serial: '7e9c701e', capabilities: xhsCaps });
+  store.register({ id: 'android:c7dee0b3', kind: 'android', serial: 'c7dee0b3', capabilities: [...xhsCaps, { platform: 'douyin', operation: 'place.posts' }] });
+  store.register({ id: 'web:xhs:default', kind: 'web', capabilities: xhsCaps });
+
+  const pacer = new Pacer(store, {
+    android: { phone_cross_stagger_s: 30, daily_cap: 100, gap_s: { median: 8, sigma: 0.2, min: 5, max: 15 }, burst: [10, 20], break_s: [60, 120], start_stagger_s: [0, 0] },
+    web: { daily_cap: 160, gap_s: { median: 5, sigma: 0.2, min: 3, max: 10 }, burst: [10, 20], break_s: [60, 120], start_stagger_s: [0, 0] },
+    brake: { codes: [] },
+  }, { now: () => now });
+
+  // Redmi claims an XHS profile.posts unit -> in-flight attempt blocks OPPO XHS, NOT web or OPPO Douyin
+  store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'k-cross-1', platform: 'xiaohongshu', operation: 'profile.posts', targets: [{ user_id: 'u1' }] });
+  const c = store.claim('android:7e9c701e');
+  assert.ok(c);
+  assert.equal(pacer.excludes('android:c7dee0b3', 'profile.posts', now), true, 'in-flight Redmi XHS blocks OPPO XHS');
+  assert.equal(pacer.excludes('android:c7dee0b3', 'place.posts', now), false, 'OPPO Douyin POI is unaffected');
+  assert.equal(pacer.excludes('web:xhs:default', 'profile.posts', now), false, 'web:xhs:default runs at full speed');
+
+  // Redmi finishes -> OPPO still staggered for 30s, then unblocks at +31s
+  now += 5000;
+  store.finish(c, 'succeeded');
+  assert.equal(pacer.excludes('android:c7dee0b3', 'profile.posts', now + 15000), true, 'OPPO staggered at +15s');
+  assert.equal(pacer.excludes('android:c7dee0b3', 'profile.posts', now + 31000), false, 'OPPO unblocked after 30s');
+});

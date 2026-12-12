@@ -129,15 +129,17 @@ class Watcher {
   const now=this.now();this.state.llm=this.state.llm.filter(t=>t>now-HOUR);
   if(this.state.llm.length>=LLM_PER_HOUR)return null;
   this.state.llm.push(now);
+  const started=Date.now();
   try{
    const res=await this.fetchImpl(source.base_url.replace(/\/$/,'')+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
     // Reasoning per sources.json ('none' by default): the qwen3.8 served on 12-04
     // spent 400+ tokens thinking even at 'low', leaving these short budgets empty.
     body:JSON.stringify({model:source.model,temperature:0.2,max_tokens:maxTokens,reasoning_effort:source.reasoning_effort||'none',messages:[{role:'system',content:system},{role:'user',content:user}]}),
     signal:AbortSignal.timeout(timeoutMs)});
-   if(!res.ok)return null;const body=await res.json();
+   if(!res.ok){process.stderr.write(`[watcher-llm] HTTP ${res.status} (${Date.now()-started}ms)\n`);return null;}
+   const body=await res.json();
    return String(body.choices?.[0]?.message?.content||'').trim()||null;
-  }catch{return null;}
+  }catch(err){process.stderr.write(`[watcher-llm] failed (${Date.now()-started}ms): ${err?.name||'Error'}: ${err?.message||err}\n`);return null;}
  }
 
  // ---- Feishu ----

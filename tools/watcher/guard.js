@@ -69,6 +69,18 @@ function check(s,rules=HUMAN_BASELINE,{linkLimit=rules.open_link_10min_min,cap=n
   hits.push({code:'FAST_INPUT',text:`10% of gaps between ${s.actions} gestures were under ${s.gap_p10_s}s (limit ${rules.fast_gap_p10_s}s)`});
  return hits;
 }
+// Only call the local model on clean hours (hits=[]) when approaching >=70% of
+// a threshold or after >=3 failed ops, eliminating ~80% of boilerplate 'ok' calls.
+function isNearThreshold(s,rules=HUMAN_BASELINE,{linkLimit=rules.open_link_10min_min,cap=null}={}){
+ const ratio=rules.near_threshold_ratio??0.7;
+ if(s.open_link_max_10min>=Math.max(2,Math.ceil(linkLimit*ratio)))return true;
+ if(s.actions>Math.floor(rules.fast_min_actions*ratio)&&s.gap_p10_s!==null&&s.gap_p10_s<=rules.fast_gap_p10_s/ratio)return true;
+ const opsTotal=Object.values(s.ops||{}).reduce((a,o)=>a+(o?.n||0),0);
+ const opsFailed=Object.values(s.ops||{}).reduce((a,o)=>a+(o?.failed||0),0);
+ if(cap&&opsTotal>=Math.ceil(cap*ratio))return true;
+ if(opsFailed>=3)return true;
+ return false;
+}
 const describe=s=>`${s.inputs} inputs (${Object.entries(s.kinds).map(([k,n])=>k+' '+n).join(', ')||'none'}), gesture gap median ${s.gap_median_s??'-'}s / p10 ${s.gap_p10_s??'-'}s, `+
  `max ${s.open_link_max_10min} deep links in 10 min, items ${Object.entries(s.ops).map(([op,o])=>`${op} ${o.n}${o.failed?` (${o.failed} failed)`:''}`).join(', ')||'none'}`;
 // Only the free text of the model is used, shortened; nothing in it is acted on.
@@ -135,12 +147,15 @@ class Guard {
     speed_level:limits.pace,profile_cap_per_hour:limits.cap,open_link_limit_10min:limits.linkLimit};
    const hits=check(summary,this.rules,limits);
    if(hits.length)await this.pauseFor(d.id,summary,hits,mode,now);
-   else await this.adviseOnly(d.id,summary,now);
+   else await this.adviseOnly(d.id,summary,now,limits);
   }
  }
  ask(summary,hits){
+  const hitNote=hits.length
+   ?'Fixed rules ALREADY FIRED (see rule_hits) and automatically paused this phone. Do NOT claim the fixed rules did not fire or call it a minor non-triggering deviation; explain why the rule_hits occurred and suggest one concrete mitigation. '
+   :'No fixed rule fired yet, but metrics are approaching thresholds; decide whether to advise a pause (reported only, not applied). ';
   return this.w.ask('You check whether a Xiaohongshu phone account was used in a way a platform could see as automated. '+
-   'Fixed rules have already decided any pause; you only explain. Use only the numbers given. Answer in English in exactly three lines:\n'+
+   hitNote+'Use only the numbers given. Answer in English in exactly three lines:\n'+
    'VERDICT: ok or pause\nWHY: one sentence on the pattern\nSUGGEST: one concrete change to how the phone is used (for example longer dwell on each profile, or a search instead of a deep link)',
    JSON.stringify({rule_hits:hits,last_hour:summary,human_baseline:this.rules}),{maxTokens:300});
  }
@@ -165,7 +180,11 @@ class Guard {
   this.w.journal(`가드 일시정지 · ${id}`,text);
   await this.w.feishu(text,{all:true});
  }
- async adviseOnly(id,summary,now){
+ async adviseOnly(id,summary,now,limits=this.limits(id)){
+  if(!isNearThreshold(summary,this.rules,limits)){
+   this.record({device:id,hits:[],summary,advice:{verdict:'ok',why:'All metrics well below 70% of automation thresholds (0-LLM fast path).',suggest:null,by:'rules'}});
+   return;
+  }
   const advice=parseAdvice(await this.ask(summary,[]));
   this.record({device:id,hits:[],summary,advice});
   // The model's pause wish is reported for a person to decide; it is never applied.
@@ -264,4 +283,4 @@ class Guard {
  }
  view(now){return {pauses:Object.fromEntries(Object.entries(this.state.pauses).map(([id,p])=>[id,{until:p.until,codes:p.codes}])),reviewed:this.state.reviews};}
 }
-module.exports={Guard,HUMAN_BASELINE,summarize,check,parseAdvice,burstLimit,profileCap};
+module.exports={isNearThreshold,Guard,HUMAN_BASELINE,summarize,check,parseAdvice,burstLimit,profileCap};
