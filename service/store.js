@@ -591,7 +591,9 @@ class Store {
       this.assertNoCommand(id);
       const faults=parse(d.faults);if(platform)delete faults[platform];
       this.db.prepare("UPDATE devices SET quarantined=0,health='ready',faults=? WHERE id=?").run(canonical(faults),id);
-      if(platform)this.db.prepare("UPDATE accounts SET auth_state='unknown',updated_at=? WHERE device_id=? AND platform=? AND auth_state IN ('expired','verification_required','restricted')").run(this.now(),id,platform);
+      const at=this.now();
+      if(platform)this.db.prepare("UPDATE accounts SET auth_state='valid',last_verified_at=?,updated_at=? WHERE device_id=? AND platform=? AND auth_state IN ('expired','verification_required','restricted','unknown')").run(at,at,id,platform);
+      else if(!Object.keys(faults).length)this.db.prepare("UPDATE accounts SET auth_state='valid',last_verified_at=?,updated_at=? WHERE device_id=? AND auth_state IN ('expired','verification_required','restricted')").run(at,at,id);
       this.event(null,'device.recovered',{device_id:id,platform});
     });
   }
@@ -604,6 +606,10 @@ class Store {
   }
   results(id,after=0,limit=100){this.request(id);return this.db.prepare('SELECT seq,item_key,payload,attempt_id,unit_id FROM results WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit).map(r=>({...r,payload:parse(r.payload)}));}
   events(id,after=0,limit=100){return this.db.prepare('SELECT seq,type,payload,created FROM events WHERE request_id IS ? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit).map(e=>({...e,payload:parse(e.payload)}));}
+  markAccountValid(deviceId,platform='xiaohongshu',at=this.now()) {
+    if(!deviceId||!PLATFORMS.includes(platform))return;
+    this.db.prepare("UPDATE accounts SET auth_state='valid',last_verified_at=?,updated_at=? WHERE device_id=? AND platform=?").run(at,at,deviceId,platform);
+  }
   accounts({platform=null,deviceId=null}={}) {
     const clauses=[],params=[];
     if(platform){if(!PLATFORMS.includes(platform))throw problem('INVALID_PLATFORM',400);clauses.push('platform=?');params.push(platform);}
@@ -729,9 +735,12 @@ class Store {
       if(cleared.length&&confirmed!==true)throw problem('HUMAN_CONFIRMATION_REQUIRED',409);
       const nextQuarantined=unquarantine?0:d.quarantined;
       this.db.prepare("UPDATE devices SET health='ready',quarantined=?,faults=? WHERE id=?").run(nextQuarantined,canonical(nextFaults),id);
+      const at=this.now();
       if(cleared.length){
-        const at=this.now();
-        for(const p of cleared)this.db.prepare("UPDATE accounts SET auth_state='unknown',updated_at=? WHERE device_id=? AND platform=? AND auth_state IN ('expired','verification_required','restricted')").run(at,id,p);
+        for(const p of cleared)this.db.prepare("UPDATE accounts SET auth_state='valid',last_verified_at=?,updated_at=? WHERE device_id=? AND platform=? AND auth_state IN ('expired','verification_required','restricted','unknown')").run(at,at,id,p);
+      }else if(confirmed===true&&clearFaults){
+        if(platform)this.db.prepare("UPDATE accounts SET auth_state='valid',last_verified_at=?,updated_at=? WHERE device_id=? AND platform=? AND auth_state IN ('expired','verification_required','restricted')").run(at,at,id,platform);
+        else this.db.prepare("UPDATE accounts SET auth_state='valid',last_verified_at=?,updated_at=? WHERE device_id=? AND auth_state IN ('expired','verification_required','restricted')").run(at,at,id);
       }
       this.event(null,'device.recovered',{device_id:id,platform,by:String(by||'operator').slice(0,80),reason:String(reason||'manual_recover').slice(0,120),
         previous_health:d.health,previous_quarantined:!!d.quarantined,cleared_faults:cleared,...(cleared.length?{confirmation:'operator'}:{})});

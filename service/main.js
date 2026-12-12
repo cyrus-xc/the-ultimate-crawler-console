@@ -2,6 +2,8 @@
 const fs=require('node:fs'),path=require('node:path');
 const {Store}=require('./store');const {createServer}=require('./server');
 const enabled=value=>value==='true'||value==='1';
+function parsePhoneActivity(raw){return raw==='1'?true:new Set(String(raw||'').split(',').map(x=>x.trim()).filter(x=>x.startsWith('android:')));}
+function phoneActivityEnabled(parsed,deviceId){return parsed===true||(parsed instanceof Set&&parsed.has(deviceId));}
 async function start({env=process.env,listen=true}={}){
  env={...env};
  const root=path.resolve(env.CRAWLER_RUNTIME_DIR||'runtime');fs.mkdirSync(root,{recursive:true,mode:0o700});
@@ -54,6 +56,7 @@ async function start({env=process.env,listen=true}={}){
   const {Scheduler}=require('./scheduler');const adapters=require('./web_adapters').registerWebAdapters(store,{env});
   require('./headless_adapters').registerHeadlessAdapters(store,{env,adapters});
   const {phoneConfig,registerPhoneAdapters,uiCapabilities}=require('./phone_adapters'),phoneSettings=phoneConfig(env);
+  const phoneActivity=parsePhoneActivity(env.PHONE_ACTIVITY);
   const registerPhones=()=>{
    registerPhoneAdapters({store,gateway,adapters,config:phoneSettings,selectorRoot:path.join(root,'selectors'),stateDir:root});
    for(const configured of phoneSettings?.devices||[]){
@@ -67,7 +70,7 @@ async function start({env=process.env,listen=true}={}){
     adapters.set(device.id,{phoneMultiplex:true,version:xhs.version+'+douyin-poi',execute:ctx=>(ctx.claim.payload.operation==='place.search'||ctx.claim.payload.params.native_request?.representation==='ui_identity'||ctx.claim.payload.params.native_request?.kind==='location_page'?utility:ctx.claim.payload.platform==='douyin'?douyin:xhs).execute(ctx),// Follow/DM/publish on phones stay off until PHONE_ACTIVITY=1 (supervised smoke first).
       // No clipboard helper (Redmi: no Chrome) = no Chinese text: no DM, post or topic read.
       textInput:xhs.textInput!==false,
-      activity:env.PHONE_ACTIVITY==='1'&&typeof xhs.activity==='function'?(...args)=>xhs.activity(...args):undefined,close:async()=>{await xhs.close?.();await douyin.close?.();}});
+      activity:phoneActivityEnabled(phoneActivity,device.id)&&typeof xhs.activity==='function'?(...args)=>xhs.activity(...args):undefined,close:async()=>{await xhs.close?.();await douyin.close?.();}});
    }
   };
   registerPhones();if(phoneSettings){registrationTimer=setInterval(()=>{try{registerPhones();}catch{}},5000);registrationTimer.unref();}
@@ -94,7 +97,7 @@ async function start({env=process.env,listen=true}={}){
   if(pacer&&env.CRAWLER_WEB_ACTIVITY!=='0'){
    const {WebActivity}=require('./web_activity');
    webActivity=new WebActivity(store,adapters,{pacer,// PHONE_ACTIVITY=1 for every phone, or a comma list of phone ids.
-    phoneActivity:env.PHONE_ACTIVITY==='1'?true:new Set(String(env.PHONE_ACTIVITY||'').split(',').map(x=>x.trim()).filter(x=>x.startsWith('android:'))),onError:error=>process.stderr.write((error.code||'WEB_ACTIVITY_FAILED')+String.fromCharCode(10))}).start();
+    phoneActivity,onError:error=>process.stderr.write((error.code||'WEB_ACTIVITY_FAILED')+String.fromCharCode(10))}).start();
   }
   server=createServer({store,token,gateway,inventory,scheduler,barrier,displays,provisioner,connectionRecovery,warmup,pacer,webActivity});
   const {DesktopControl}=require('./desktop_control');desktop=new DesktopControl(store,{token,port:Number(env.CRAWLER_VNC_PORT||15910)});desktop.attach(server);
@@ -109,4 +112,4 @@ function run(){return start().then(service=>{
  return service;
 }).catch(error=>{process.stderr.write((error.code||'SERVICE_START_FAILED')+'\n');process.exitCode=1;});}
 if(require.main===module)run();
-module.exports={start,run};
+module.exports={start,run,parsePhoneActivity,phoneActivityEnabled};

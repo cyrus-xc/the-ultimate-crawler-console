@@ -66,8 +66,11 @@ function knownOplusWarning(nodes){
 // Dialogs with one known, harmless dismissal. Never accept an update/install.
 const LATER=/^(?:稍后再说|以后再说|暂不更新|暂不升级)$/;
 const NOTICE_OK=/^(?:知道了|我知道了|好的|Got it|OK|Ok|확인|알겠어요)$/;
+const FEED_CARD=/^(?:笔记|视频|图文|图片|Note|Video|Image|Photo|Post)(?:[,，]|\s{2,})[\s\S]+(?:来自|from )/i;
 const AUTH_WORDS=/验证|验证码|登录|滑块|手机号|密码|Verif|Log ?in|Sign ?in|captcha|password|인증|로그인/i;
 const RISK_WORDS=/异常|风险|频繁|违规|限制|封禁|unusual|frequent|restrict|violat|suspend|비정상|제한/i;
+function isFeedScreen(own){return own.filter(n=>FEED_CARD.test(String(n['content-desc']||label(n)))).length>=2;}
+function isFeedAuthorLabel(own,txt){return own.some(n=>{const d=String(n['content-desc']||label(n));return FEED_CARD.test(d)&&(d.includes('来自'+txt)||d.includes('from '+txt));});}
 const KNOWN_DIALOGS=[
  {id:'oplus_battery_warning',match:knownOplusWarning,
   dismiss:n=>n.package==='com.oplus.battery'&&label(n)==='取消'&&n.class==='android.widget.Button'},
@@ -75,12 +78,18 @@ const KNOWN_DIALOGS=[
   match:nodes=>{const own=nodes.filter(n=>n.package==='com.xingin.xhs');
    return own.some(n=>/^(?:免流量升级|发现新版本|版本更新|立即升级|立即更新|立即安装)$/.test(label(n)))&&own.some(n=>LATER.test(label(n)));},
   dismiss:n=>n.package==='com.xingin.xhs'&&LATER.test(label(n))},
- // An XHS notice with one acknowledge button and nothing to type. A
- // login/verification prompt is never acknowledged here; a risk notice is
- // acknowledged and then reported as a restriction (see ui()).
+ // An XHS notice with one acknowledge button and nothing to type.
+ // Normal feed cards or author nicknames (e.g. a creator literally named '知道了'
+ // on the home feed, 12-12 07:04 OPPO warmup) without risk wording must never
+ // match as a dialog. Real untappable dialogs/risk notices still match so ui()
+ // records them and pauses on risk. Login/verification prompts never match here.
  {id:'xhs_notice',
   match:nodes=>{const own=nodes.filter(n=>n.package==='com.xingin.xhs');
-   return own.filter(n=>NOTICE_OK.test(label(n))).length===1&&!own.some(n=>AUTH_WORDS.test(label(n))||/EditText/.test(n.class||''));},
+   const hits=own.filter(n=>NOTICE_OK.test(label(n)));
+   if(hits.length!==1||own.some(n=>AUTH_WORDS.test(label(n))||/EditText/.test(n.class||'')))return false;
+   const hasRisk=own.some(n=>RISK_WORDS.test(label(n)));
+   if(!hasRisk&&(isFeedScreen(own)||isFeedAuthorLabel(own,label(hits[0]))))return false;
+   return true;},
   dismiss:n=>n.package==='com.xingin.xhs'&&NOTICE_OK.test(label(n))},
 ];
 // Something other than the feed/grid is in front: a foreign window or an

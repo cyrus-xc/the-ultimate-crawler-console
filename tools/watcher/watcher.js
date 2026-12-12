@@ -417,6 +417,7 @@ class Watcher {
    // Feishu is read by partners: summaries and reports go out in English.
    const pb=this.playbookContext();
    const answer=await this.ask('You review a multi-platform crawler day (XHS phones/web, Douyin, Bilibili, YouTube) for partners, in English, at most 5 short lines: throughput per device against yesterday, failures by meaning (platform signal or our own UI miss), anything to check tomorrow. '+
+    'Platforms or devices with 0 items and 0 errors (no queued tasks, e.g. Bilibili or YouTube) are normal idle capacity — do not flag them as missing data or anomalies. '+
     'Use only the numbers given; do not invent causes. If nothing stands out, say so in one line.'+(pb?'\n\n'+pb:''),JSON.stringify(input));
    const text=`Crawler watcher daily summary (${stamp(now).slice(0,10)})\n`+Object.entries(stats.devices).map(([d,s])=>`- ${d}: ${s.items} items, ${s.ok} succeeded, errors ${JSON.stringify(s.codes)}`).join('\n')+`\n- Brakes ${stats.brakes}, detections ${stats.incidents.length}`+noted.map(n=>`\n- Noted: ${n}`).join('')+`\n\n${answer||''}`;
    this.journal('일일 요약',text);await this.feishu(text);

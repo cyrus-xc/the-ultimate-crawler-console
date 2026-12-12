@@ -638,3 +638,24 @@ test('the worker hands the reserved web to campaign work and leaves older food r
  assert.equal(f.store.claim({deviceIds:[WEB],accepts}),null,'the food read waits for tomorrow or another device');
  assert.equal(f.store.request(food.id).state==='succeeded',false);
 });
+
+test('a feed card with author nickname 知道了 does not falsely trigger xhs_notice or crash warmup', async () => {
+  const feedWithNickname = [
+    { text: '', 'content-desc': '笔记  小白菜 来自知道了 351赞', package: 'com.xingin.xhs', center: [270, 600], width: 500, height: 600, clickable: 'true', enabled: 'true' },
+    { text: '知道了', package: 'com.xingin.xhs', center: [180, 920], width: 120, height: 40, clickable: 'false', enabled: 'true' },
+    { text: '351', package: 'com.xingin.xhs', center: [420, 920], width: 60, height: 40, clickable: 'false', enabled: 'true' },
+    { text: '', 'content-desc': '笔记  上海探店 来自吃货小王 120赞', package: 'com.xingin.xhs', center: [810, 600], width: 500, height: 600, clickable: 'true', enabled: 'true' },
+  ];
+  const f = fakeAdb([feedWithNickname]);
+  const nodes = await new XhsNavigation(f.adb, { guard: () => {} }).ui();
+  assert.equal(nodes, feedWithNickname);
+  assert.deepEqual(f.commands, []);
+  assert.deepEqual(f.incidents, []);
+
+  // Even if the author label were clickable on a normal multi-card feed without risk wording, do not treat as dialog.
+  const clickableFeed = feedWithNickname.map((n) => (n.text === '知道了' ? { ...n, clickable: 'true' } : n));
+  const f2 = fakeAdb([clickableFeed]);
+  const nodes2 = await new XhsNavigation(f2.adb, { guard: () => {} }).ui();
+  assert.equal(nodes2, clickableFeed);
+  assert.deepEqual(f2.commands, []);
+});

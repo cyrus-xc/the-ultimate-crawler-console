@@ -387,6 +387,7 @@ class WebActivity {
       this.saveThread(device.id,{user_id:uid,nickname:t.nickname,messages});
      }
      this.store.db.prepare('UPDATE dm_threads SET checked_at=? WHERE device_id=?').run(this.now(),device.id);
+     this.store.markAccountValid?.(device.id,'xiaohongshu',this.now());
      this.store.event(null,'activity.inbox',{device_id:device.id,threads:threads.length,unread:threads.filter(t=>t.unread).length});
     }else{
      const a=job.activity,p=a.payload;
@@ -420,6 +421,7 @@ class WebActivity {
        ON CONFLICT(device_id,user_id) DO UPDATE SET messages=excluded.messages`).run(device.id,p.user_id,p.nickname||null,p.profile_url||null,JSON.stringify(messages),this.now());
      }
      this.store.db.prepare(`UPDATE activities SET state='done',done_at=?,result=? WHERE id=?`).run(this.now(),JSON.stringify(data),a.id);
+     if(['follow','dm','post','topics'].includes(a.kind))this.store.markAccountValid?.(device.id,'xiaohongshu',this.now());
      this.store.event(null,'activity.done',{activity_id:a.id,kind:a.kind,device_id:device.id});
      const postCool=Number(this.settingsFor(device.id)?.dm_crawl_cooldown_min||0);
      if(device.kind==='android'&&['dm','follow'].includes(a.kind)&&postCool>0&&typeof this.pacer?.coolDown==='function')

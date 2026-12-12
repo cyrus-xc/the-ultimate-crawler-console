@@ -52,10 +52,11 @@ test('v7 accounts: android devices are seeded and live auth_state updates on suc
   acc = store.accounts({ deviceId: 'android:7e9c701e' });
   assert.equal(acc[0].auth_state, 'verification_required');
 
-  // Confirmed recovery resets auth_state to unknown until next verified read
+  // Confirmed operator recovery restores auth_state to valid (no stale checkup false alarms)
   store.guardedRecover('android:7e9c701e', { confirmed: true, by: 'operator', reason: 'verified' });
   acc = store.accounts({ deviceId: 'android:7e9c701e' });
-  assert.equal(acc[0].auth_state, 'unknown');
+  assert.equal(acc[0].auth_state, 'valid');
+  assert.ok(acc[0].last_verified_at >= now);
 });
 
 test('watcher and checkup cover 8-device multi-platform fleet (headless down + accounts auth_state + local-llm-proxy)', async (t) => {
@@ -246,3 +247,33 @@ test('maybeAutoDeploy applies clean Tier 1 diff, commits, and canary checkCanary
   assert.match(fs.readFileSync(path.join(repo, 'adapters', 'bili', 'adapter.js'), 'utf8'), /=> 1/);
 });
 
+
+test('parsePhoneActivity / phoneActivityEnabled supports both 1 and comma-separated device ids (OPPO phoneMultiplex fix)', () => {
+  const { parsePhoneActivity, phoneActivityEnabled } = require('../service/main');
+  assert.equal(phoneActivityEnabled(parsePhoneActivity('1'), 'android:c7dee0b3'), true);
+  const list = parsePhoneActivity('android:7e9c701e, android:c7dee0b3');
+  assert.equal(phoneActivityEnabled(list, 'android:7e9c701e'), true);
+  assert.equal(phoneActivityEnabled(list, 'android:c7dee0b3'), true);
+  assert.equal(phoneActivityEnabled(list, 'android:other'), false);
+  assert.equal(phoneActivityEnabled(parsePhoneActivity(''), 'android:c7dee0b3'), false);
+});
+
+test('markAccountValid and recoverDevice without platform clear stale verification_required auth_state', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-auth-sync-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = 1796900000000;
+  const store = new Store(path.join(dir, 'q.db'), { now: () => now });
+  t.after(() => store.close());
+  store.register({ id: 'android:7e9c701e', kind: 'android', serial: '7e9c701e', capabilities: [{ platform: 'xiaohongshu', operation: 'post.detail' }] });
+  store.updateAccount('account:xiaohongshu:android:7e9c701e', { auth_state: 'verification_required' });
+  // Whole-device recoverDevice (platform=null) when no faults remain clears stale auth_state
+  store.recoverDevice('android:7e9c701e', { stopped: true });
+  assert.equal(store.accounts({ deviceId: 'android:7e9c701e' })[0].auth_state, 'valid');
+  // markAccountValid restores valid after authenticated activity (DM/inbox/follow)
+  store.updateAccount('account:xiaohongshu:android:7e9c701e', { auth_state: 'verification_required' });
+  now += 3000;
+  store.markAccountValid('android:7e9c701e', 'xiaohongshu', now);
+  const acc = store.accounts({ deviceId: 'android:7e9c701e' })[0];
+  assert.equal(acc.auth_state, 'valid');
+  assert.equal(acc.last_verified_at, now);
+});
