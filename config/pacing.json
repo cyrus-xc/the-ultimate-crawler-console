@@ -351,7 +351,7 @@
       },
       "op_caps": {
         "search.posts": {
-          "daily": 10,
+          "daily": 14,
           "hourly": 3,
           "gap_min": [
             6,

@@ -229,7 +229,17 @@ class WebActivity {
   const day=localDay(now);
   // Follows past their notice window count as approved by silence.
   // Follows not run within FOLLOW_TTL expire, so stale proposals never pile up.
-  this.store.db.prepare(`UPDATE activities SET state='expired',done_at=? WHERE kind='follow' AND state IN ('proposed','approved') AND created<=?`).run(now,now-FOLLOW_TTL);
+  this.store.db.prepare(`UPDATE activities SET state='expired',done_at=? WHERE kind='follow' AND state='proposed' AND created<=?`).run(now,now-FOLLOW_TTL);
+  // Approved follows pause expiry while their device is actively braked, and receive +24h grace if a brake occurred after creation.
+  const hasPacing=!!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_pacing'").get();
+  if(hasPacing){
+   this.store.db.prepare(`UPDATE activities SET state='expired',done_at=? WHERE kind='follow' AND state='approved'
+    AND NOT EXISTS (SELECT 1 FROM device_pacing p WHERE p.device_id=activities.device_id AND p.brake_until>?)
+    AND ((NOT EXISTS (SELECT 1 FROM device_pacing p WHERE p.device_id=activities.device_id AND p.last_brake_at>=activities.created) AND created<=?)
+      OR (EXISTS (SELECT 1 FROM device_pacing p WHERE p.device_id=activities.device_id AND p.last_brake_at>=activities.created) AND created<=?))`).run(now,now,now-FOLLOW_TTL,now-FOLLOW_TTL-DAY);
+  }else{
+   this.store.db.prepare(`UPDATE activities SET state='expired',done_at=? WHERE kind='follow' AND state='approved' AND created<=?`).run(now,now-FOLLOW_TTL);
+  }
   this.store.db.prepare(`UPDATE activities SET state='approved',decided=?,decided_by='notice' WHERE kind='follow' AND state='proposed' AND auto_at<=?`).run(now,now);
   // A dry run (editor filled, nothing published) is not a post: it neither
   // counts nor spaces the real ones.

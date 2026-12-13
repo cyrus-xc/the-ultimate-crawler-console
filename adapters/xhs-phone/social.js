@@ -97,7 +97,7 @@ const NEXT=/^(?:下一步|Next)$/;
 const nextWith=count=>new RegExp('^(?:下一步\\('+count+'\\)|Next \\('+count+'\\))$');
 const PUBLISH_BUTTON=/^(?:发笔记|Post notes)$/;
 // The App's own word after publishing from an account without a name (P112, 12-08).
-const POSTED=/^Posted\. /;
+const POSTED=/^(?:Posted\.|发布成功|笔记发布成功)/i;
 const TITLE_HINTS=['添加标题','Add a title'],CONTENT_HINTS=['添加正文','Add text'];
 const isPublishSheet=nodes=>nodes.some(n=>ALBUM_ENTRY.test(label(n)));
 const isPicker=nodes=>nodes.some(n=>/^(?:草稿箱|Drafts)$/.test(label(n)))&&nodes.some(n=>PHOTOS_TAB.test(label(n)))&&nodes.some(n=>CLOSE_DESC.test(n['content-desc']||''));
@@ -761,8 +761,16 @@ class XhsSocial {
  async noteOnMe(title,nodes){
   const me=nodes.find(n=>/^(?:我|Me)$/.test(n['content-desc']||'')&&clickable(n));
   if(me)await this.tap(me,1200,2500);
+  const hasTitle=ns=>ns.some(n=>{const t=discoveryTitle(n);return label(n)!==t&&(t===title||(t.includes('…')&&title.startsWith(t.split('…')[0])&&t.split('…')[0].length>=4));});
   const mine=await this.ui();
-  if(mine.some(n=>{const t=discoveryTitle(n);return label(n)!==t&&(t===title||(t.includes('…')&&title.startsWith(t.split('…')[0])&&t.split('…')[0].length>=4));}))return true;
+  if(hasTitle(mine))return true;
+  // Profile header widgets (e.g. 浏览记录/钱包 on Chinese OPPO builds) can push the note grid below the first viewport.
+  if(isProfile(mine)&&!noteCards(mine).length){
+   await this.scroll(mine,1);
+   const scrolled=await this.ui();
+   if(hasTitle(scrolled))return true;
+   return isProfile(scrolled)||noteCards(scrolled).length>0?false:null;
+  }
   return isProfile(mine)?false:null;
  }
  // What the screen showed, kept for the next diagnosis (P75 left none).

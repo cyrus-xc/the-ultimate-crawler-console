@@ -49,6 +49,7 @@ class UiLocator {
  }
  locate(role,nodes){
   let matches=nodes.filter(n=>this.matches(role,n,nodes));
+  if(role==='search.open'&&matches.length>1){const top=matches.filter(n=>inTopBar(n,nodes));if(top.length&&top.length<matches.length)matches=top;}
   if(role==='sort.open'){for(const preferred of ROLES[role].labels){const group=matches.filter(n=>text(n)===preferred);if(group.length){matches=group;break;}}}
   else if((role.startsWith('sort.')&&role!=='sort.reset')||role==='filter.quick_general'){
     const anchors=nodes.filter(n=>SORT_ANCHORS.includes(text(n))&&n.center);

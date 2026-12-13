@@ -175,14 +175,30 @@ class XhsNavigation {
     let edits=onSearchPage(nodes)||[];
     if(!edits.length){
       let search;
+      let retriedHome=false;
       for(let depth=0;depth<5;depth++){
         try{search=this.locator.locate('search.query',nodes);}catch{}
         if(!search){try{search=this.locator.locate('search.open',nodes);}catch{}}
         if(search)break;
+        const onHome=nodes.some(n=>['发现','Discover','Explore'].includes(label(n)));
+        const hasSearchLabel=nodes.some(n=>['搜索','Search','검색'].includes(label(n))&&this.locator.matches('search.open',n,nodes));
+        // Right after launch_app the top bar may still be hydrating or XHS may be on another bottom tab.
+        if(!retriedHome&&(onHome||hasSearchLabel)){
+          retriedHome=true;
+          const homeTab=nodes.find(n=>/^(?:首页|Home)$/i.test(n['content-desc']||label(n))&&n.clickable==='true'&&n.selected!=='true'&&n.center);
+          if(homeTab)await this.tap(homeTab);
+          if(this.adb.wait)await this.adb.wait(600);nodes=await this.ui();
+          try{search=this.locator.locate('search.query',nodes);}catch{}
+          if(!search){try{search=this.locator.locate('search.open',nodes);}catch{}}
+          if(search)break;
+        }
         // A prior detail/profile job may leave XHS away from its search entry.
         // Use bounded normal Back navigation, never guessed icon coordinates.
         // A profile's own notes search is not an entry: go Back past it.
-        if(depth===4||nodes.some(n=>['发现','Discover','Explore'].includes(label(n)))||nodes.some(n=>['搜索','Search','검색'].includes(label(n))&&this.locator.matches('search.open',n,nodes)))failed('SEARCH_CONTROL_UNAVAILABLE');
+        if(depth===4||onHome||hasSearchLabel){
+          this.controlMiss?.('search.open',{code:'SEARCH_CONTROL_UNAVAILABLE'},nodes);
+          failed('SEARCH_CONTROL_UNAVAILABLE');
+        }
         await this.shell('input','keyevent','4');await this.adb.wait(350);nodes=await this.ui();
       }
       for(let attempt=0;attempt<2;attempt++){

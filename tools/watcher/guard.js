@@ -115,9 +115,13 @@ class Guard {
   const row=this.w.has('device_pacing')?this.w.db.prepare('SELECT pace FROM device_pacing WHERE device_id=?').get(id):null;
   return row?.pace||1;
  }
- perHour(){return this.pacer?.profile?.android?.rate?.per_hour||this.rules.profile_cap_per_pace;}
+ perHour(id,now=this.w.now()){
+  const a=this.pacer?.profile?.android;
+  const prob=id&&a?.probation?.[id]&&now<Date.parse(a.probation[id].until)?a.probation[id]:null;
+  return prob?.rate?.per_hour||a?.devices?.[id]?.rate?.per_hour||a?.rate?.per_hour||this.rules.profile_cap_per_pace;
+ }
  // The phone's current service cap and the deep-link burst limit derived from it.
- limits(id){const pace=this.pace(id),perHour=this.perHour();
+ limits(id,now=this.w.now()){const pace=this.pace(id),perHour=this.perHour(id,now);
   return {pace,cap:profileCap(perHour,pace),linkLimit:burstLimit(perHour,pace,this.rules)};}
  async setMode(body){
   const service=this.w.service();if(!service)return {ok:false,code:'SERVICE_UNCONFIGURED'};
@@ -143,7 +147,7 @@ class Guard {
    if(inputs.filter(e=>INPUT_KINDS.has(e.kind)).length<this.rules.min_inputs)continue;
    const ops=this.w.db.prepare(`SELECT a.state,json_extract(r.payload,'$.operation') op FROM attempts a JOIN units u ON u.id=a.unit_id
     JOIN requests r ON r.id=u.request_id WHERE a.device_id=? AND a.finished BETWEEN ? AND ?`).all(d.id,from,now);
-   const limits=this.limits(d.id),summary={...summarize(inputs,ops,{from,to:now,rules:this.rules}),
+   const limits=this.limits(d.id,now),summary={...summarize(inputs,ops,{from,to:now,rules:this.rules}),
     speed_level:limits.pace,profile_cap_per_hour:limits.cap,open_link_limit_10min:limits.linkLimit};
    const hits=check(summary,this.rules,limits);
    if(hits.length)await this.pauseFor(d.id,summary,hits,mode,now);
@@ -155,7 +159,7 @@ class Guard {
    ?'Fixed rules ALREADY FIRED (see rule_hits) and automatically paused this phone. Do NOT claim the fixed rules did not fire or call it a minor non-triggering deviation; explain why the rule_hits occurred and suggest one concrete mitigation. '
    :'No fixed rule fired yet, but metrics are approaching thresholds; decide whether to advise a pause (reported only, not applied). ';
   return this.w.ask('You check whether a Xiaohongshu phone account was used in a way a platform could see as automated. '+
-   hitNote+'Use only the numbers given. Answer in English in exactly three lines:\n'+
+   hitNote+'Use only the numbers given; compare last_hour metrics against human_baseline and the device caps before calling any count high or low. Answer in English in exactly three lines:\n'+
    'VERDICT: ok or pause\nWHY: one sentence on the pattern\nSUGGEST: one concrete change to how the phone is used (for example longer dwell on each profile, or a search instead of a deep link)',
    JSON.stringify({rule_hits:hits,last_hour:summary,human_baseline:this.rules}),{maxTokens:300});
  }
