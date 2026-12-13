@@ -45,10 +45,10 @@
       "op_caps": {
         "search.posts": {
           "daily": 12,
-          "hourly": 4,
+          "hourly": 2,
           "gap_min": [
-            4,
-            10
+            15,
+            25
           ],
           "rest_after": {
             "codes": [
@@ -239,8 +239,12 @@
           },
           "op_caps": {
             "search.posts": {
-              "daily": 4,
-              "hourly": 2
+              "daily": 2,
+              "hourly": 1,
+              "gap_min": [
+                25,
+                40
+              ]
             }
           },
           "why": "2026-12-11 5-day trust recovery after 6 XHS_NOTE_IDS_ALTERED hits (4 via discovery bypass); auto-returns to steady caps after 2026-12-16 CST"
@@ -287,8 +291,12 @@
           },
           "op_caps": {
             "search.posts": {
-              "daily": 4,
-              "hourly": 2
+              "daily": 2,
+              "hourly": 1,
+              "gap_min": [
+                25,
+                40
+              ]
             }
           },
           "why": "2026-12-12 5-day recovery probation after 12-11 Security Restrictions (Account abnormal); auto-returns to steady-state caps after 2026-12-17 CST"

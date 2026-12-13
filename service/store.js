@@ -37,7 +37,8 @@ const SEARCH_FILTER_MISSES=new Set(['QUICK_FILTER_RESET_UNAVAILABLE','FILTER_RES
 // the web crawler's unclassified error (CRAWLER_ACCESS_UNAVAILABLE; captchas,
 // restrictions, rate limits and logins have their own codes). One alone does
 // not take the web out; two in a row do.
-const WEB_LONE_FAILURES=new Set(['CRAWLER_TIMEOUT','CRAWLER_ACCESS_UNAVAILABLE']);
+const WEB_LONE_FAILURES=new Set(['CRAWLER_TIMEOUT','CRAWLER_ACCESS_UNAVAILABLE','PROFILE_STATE_UNAVAILABLE','NOTE_STATE_UNAVAILABLE','SEARCH_STATE_UNAVAILABLE']);
+const WEB_LONE_EXCLUDE_CODES=new Set(['CRAWLER_ACCESS_UNAVAILABLE','PROFILE_STATE_UNAVAILABLE','NOTE_STATE_UNAVAILABLE']);
 // Before capture_cli named it, a Frida script that had ended came back as
 // CAPTURE_FAILED/InvalidOperationError (Redmi 12-06 11:19), which no repair
 // returned: it is an observer that ended.
@@ -401,7 +402,7 @@ class Store {
           // An unclassified error belongs to that note: it is not read on the web
           // again (12-06 15:51: a post.detail sent without its xsec_token left the
           // web unavailable, and campaign short links resolve only on web).
-          if(error.code==='CRAWLER_ACCESS_UNAVAILABLE')this.db.prepare('INSERT OR IGNORE INTO unit_device_exclusions VALUES (?,?)').run(claim.unit_id,claim.device_id);
+          if(WEB_LONE_EXCLUDE_CODES.has(error.code))this.db.prepare('INSERT OR IGNORE INTO unit_device_exclusions VALUES (?,?)').run(claim.unit_id,claim.device_id);
           error={...error,scope:'operation'};
         }
         else this.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(claim.device_id);

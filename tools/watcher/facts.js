@@ -44,6 +44,7 @@ const RESULT_PAGE=/^(?:Top|Latest|Nearby|综合|最新|附近|最热)$/;
 // pacing explains it.
 const REVIEW={
  search_burst:'android.op_caps.search.posts.gap_min (minutes between searches)',
+ deep_search_swipe_burst:'android.op_caps.search.posts (hourly/gap_min: space deep phone searches to avoid swipe bursts)',
  stalled_pages:'android.op_caps.search.posts.rest_after.min (rest after a stalled page)',
  fast_gestures:'adapter scroll rhythm (adapters/xhs-phone/navigation.js swipe/read waits)',
  link_burst:'android.rate.per_hour (profile reads an hour)',
@@ -109,6 +110,8 @@ function incidentFacts(incident,seq,inputs,ctx={}){
  const ruleMin=ctx.searchGapMin??4;
  if(searches.length>=3||(facts.closest_searches_min!==null&&facts.closest_searches_min<ruleMin))
   add('search_burst',`${searches.length} searches in 30 min, closest ${facts.closest_searches_min??'-'} min apart (spacing rule ${ruleMin} min)`);
+ if(facts.platform_signal&&SEARCH_OPS.has(facts.op)&&(facts.swipes_30min>=60||(facts.searches_30min>=2&&facts.swipes_30min>=45)))
+  add('deep_search_swipe_burst',`${facts.searches_30min} deep search(es) with ${facts.swipes_30min} swipes in 30 min (max ${facts.swipes_max_per_min}/min)`);
  const p10=HUMAN_BASELINE.fast_gap_p10_s;
  // The guard's baseline (checked against four days of real input), or a
  // sustained one swipe every 2.4 s; a feed read swipes 10-15 times a minute.

@@ -340,7 +340,10 @@ class Watcher {
  pacingContext(device,seq,at=this.now()){
   let profile=null;try{profile=loadProfile(process.env.CRAWLER_PACING_PROFILE||'human_v1');}catch{}
   const kind=device.startsWith('web:')?'web':'android',p=profile?.[kind]||{};
-  const ctx={searchGapMin:p.op_caps?.['search.posts']?.gap_min?.[0]??null,dailyCap:p.devices?.[device]?.daily_cap??p.daily_cap??null,countToday:seq.pacing?.count_today??null};
+  const prob=p.probation?.[device]&&at<Date.parse(p.probation[device].until)?p.probation[device]:null;
+  const searchGapMin=prob?.op_caps?.['search.posts']?.gap_min?.[0]??p.devices?.[device]?.op_caps?.['search.posts']?.gap_min?.[0]??p.op_caps?.['search.posts']?.gap_min?.[0]??null;
+  const dailyCap=prob?.daily_cap??p.devices?.[device]?.daily_cap??p.daily_cap??null;
+  const ctx={searchGapMin,dailyCap,countToday:seq.pacing?.count_today??null};
   try{
    const since48=at-48*3600000,since7d=at-7*86400000,since3d=at-3*86400000;
    let discTrust=0,trust48=0,bypass48=0;
