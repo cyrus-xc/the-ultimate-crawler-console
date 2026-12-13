@@ -347,6 +347,41 @@
             ]
           },
           "why": "2026-12-12: fast web (1-3s/profile, 0 detections) absorbs normal+background profile reads (160/day, 20/h; reserve 10 campaign + 30 normal unchanged -> 120 background)"
+        },
+        "web:douyin:default": {
+          "why": "2026-12-14: Shanghai F&B Douyin catalog refresh + daily discovery; conservative caps (60/day, 10/h, 6 searches/day) with 02:00-07:00 CST sleep so Douyin stays at 0 blocks and never competes with XHS.",
+          "daily_cap": 60,
+          "hourly_cap": 10,
+          "rate": {
+            "ops": [
+              "profile.get",
+              "profile.posts"
+            ],
+            "per_hour": 10,
+            "spread": [
+              0.5,
+              1.5
+            ]
+          },
+          "reserve": {
+            "why": "Keep 6/day for campaign Douyin reads and 24/day for normal daily discovery so background catalog refresh stops at 30/day.",
+            "campaign": {
+              "daily": 6
+            },
+            "normal": {
+              "daily": 24
+            }
+          },
+          "op_caps": {
+            "search.posts": {
+              "daily": 6,
+              "hourly": 2,
+              "gap_min": [
+                10,
+                20
+              ]
+            }
+          }
         }
       },
       "op_caps": {
@@ -365,6 +400,10 @@
       ],
       "sleep": {
         "web:xhs:default": [
+          "02:00",
+          "07:00"
+        ],
+        "web:douyin:default": [
           "02:00",
           "07:00"
         ]
