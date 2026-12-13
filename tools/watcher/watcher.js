@@ -26,6 +26,7 @@ const operator=require('./operator');
 const playbook=require('./playbook');
 const {runWebAuthHealthCheck}=require('./auth-health');
 const {runWeeklyReflection}=require('./reflection');
+const {probePhoneProxy,NETWORK_SUSPECT_CODES}=require('./phone_proxy');
 const config=require('../settings');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
@@ -48,7 +49,8 @@ function explainAlert(code){
   PHONE_DISCONNECTED:'not connected for 30+ minutes: the PC cannot see it over USB. Check the cable and power, and that USB is set to "File transfer" with USB debugging on (not MIDI / charging only).',
   DEVICE_FAULT:`platform/device fault (${detail||'unknown'}); human review or re-login needed.`,
   DEVICE_DOWN:`unavailable/quarantined (${detail||'unknown'}) for 15+ minutes.`,
-  ACCOUNT_AUTH:`account auth state is ${detail||'invalid'}; human login/verification check needed.`}[kind])||code;
+  ACCOUNT_AUTH:`account auth state is ${detail||'invalid'}; human login/verification check needed.`,
+  PHONE_PROXY_UNREACHABLE:`isolated phone proxy is down/unreachable (${detail||'unknown'}); XHS is blocked by Fail-Closed Kill-Switch. Check QiyunIP node/renewal or /data/adb/xhs-proxy/start.sh — skipped app restart.`}[kind])||code;
 }
 const SELF_FIX=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBSERVED','UI_BLOCKED_BY_OVERLAY',
  'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','QUICK_FILTER_RESET_UNAVAILABLE',
@@ -193,6 +195,20 @@ class Watcher {
   return {fix:{seq:last.seq,code,fixes}};
  }
  // The model's decision for one stopped phone, or null when it gives none.
+ async checkPhoneProxy(d,now,{code=null,force=false}={}){
+  if(!force&&!this.proxyProbe&&process.env.NODE_TEST_CONTEXT)return null;
+  if(force&&code&&!NETWORK_SUSPECT_CODES.has(code))return null;
+  const probe=this.proxyProbe||(process.env.NODE_TEST_CONTEXT?null:probePhoneProxy);
+  if(!probe)return null;
+  const store=(this.state.proxyCheck??={});
+  const prev=store[d.id];
+  if(!force&&prev&&now-prev.at<15*MIN)return prev.ok?{ok:true,sustained:false}:{ok:false,reason:prev.reason,sustained:(prev.streak||0)>=2};
+  let res;try{res=await probe(d.id);}catch{return null;}
+  if(!res||!res.configured)return null;
+  const streak=res.ok?0:(prev?.streak||0)+1;
+  store[d.id]={at:now,ok:res.ok,reason:res.reason||null,streak};
+  return {...res,sustained:streak>=2};
+ }
  async decide(d,seq,now,options,reconnectsToday=0){
   const facts=operator.caseFacts(this.db,{device:d.id,seq,now,reconnectsToday,reconnectLimit:FIX_PER_DAY});
   const {system,user}=operator.prompt(facts,options,this.playbookContext());
@@ -251,7 +267,11 @@ class Watcher {
     const plan=Object.keys(faults).length?{alert:'PHONE_NEEDS_REPAIR:'+Object.values(faults)[0]}:this.fixPlan(d,now);
     if(plan.alert){codes.push(plan.alert);if(plan.ask)explain[d.id]={d,seq:plan.ask};}
     else if(plan.dayRest)await this.dayRest(d,plan.dayRest,now);
-    else if(plan.fix&&!await this.selfFix(d,plan.fix,now))codes.push('SELF_FIX_FAILED:'+plan.fix.code);
+    else if(plan.fix){
+    const pchk=await this.checkPhoneProxy(d,now,{code:plan.fix.code,force:true});
+    if(pchk&&!pchk.ok)codes.push('PHONE_PROXY_UNREACHABLE:'+pchk.reason);
+    else if(!await this.selfFix(d,plan.fix,now))codes.push('SELF_FIX_FAILED:'+plan.fix.code);
+   }
    }
    // Not seen by adb at all (unplugged, off, or USB switched away from file
    // transfer: the OPPO came back as a MIDI device 12-02 23:28 and sat silent
@@ -263,6 +283,10 @@ class Watcher {
    if(p&&p.stopped_day===day)codes.push('PACING_STOPPED:'+(p.reason||'UNKNOWN'));
    const w=this.has('phone_warmup')?this.db.prepare("SELECT state,error FROM phone_warmup WHERE device_id=? AND day=?").get(d.id,day):null;
    if(w?.state==='failed')codes.push('WARMUP_FAILED:'+(w.error||'UNKNOWN'));
+   if(d.health==='ready'&&!d.quarantined){
+    const pchk=await this.checkPhoneProxy(d,now,{force:false});
+    if(pchk&&!pchk.ok&&pchk.sustained)codes.push('PHONE_PROXY_UNREACHABLE:'+pchk.reason);
+   }
    if(codes.length)wanted[d.id]=codes.join(',');
   }
   // Non-android devices (web & headless) and v7 accounts table monitoring
@@ -534,4 +558,4 @@ if(require.main===module){
  watcher.run({onError:e=>process.stderr.write('[watcher] '+(e.code||e.message)+'\n')})
   .then(()=>process.exit(0),e=>{process.stderr.write(String(e)+'\n');process.exit(1);});
 }
-module.exports={Watcher,DETECTION,SELF_FIX};
+module.exports={Watcher,DETECTION,SELF_FIX,explainAlert};

@@ -250,9 +250,18 @@ class WebActivity {
   const active=this.active(deviceId,now);
   // Silent creators first: their waiting DMs are withdrawn before any is picked.
   this.markSilent(now);
-  // Replies a person wrote go out first, whenever the account is on.
+  // Check recent crawl completion for phones so neither opening DMs nor replies fire seconds after crawling.
+  const coolMin=Number(this.settingsFor(deviceId)?.dm_crawl_cooldown_min||0);
+  const replyCoolMin=Number(this.settingsFor(deviceId)?.reply_crawl_cooldown_min??(coolMin>0?Math.min(10,coolMin):0));
+  let lastCrawl=0;
+  if(phone&&(coolMin>0||replyCoolMin>0)){
+   try{lastCrawl=this.store.db.prepare("SELECT max(finished) t FROM attempts WHERE device_id=? AND state='succeeded' AND finished IS NOT NULL").get(deviceId)?.t||0;}catch{}
+  }
+  const crawlCooling=Boolean(phone&&coolMin>0&&lastCrawl&&now-lastCrawl>=0&&now-lastCrawl<coolMin*MIN);
+  const replyCooling=Boolean(phone&&replyCoolMin>0&&lastCrawl&&now-lastCrawl>=0&&now-lastCrawl<replyCoolMin*MIN);
+  // Replies a person wrote go out first, whenever the account is on (after short post-crawl buffer).
   const reply=first('dm',"AND json_extract(payload,'$.reply')=1");
-  if(reply)return {kind:'dm',activity:this.get(reply.id)};
+  if(reply&&!replyCooling)return {kind:'dm',activity:this.get(reply.id)};
   // A topic read waits for the phone's active hours, then goes before the rest.
   if(active){const tp=first('topics');if(tp)return {kind:'topics',activity:this.get(tp.id)};}
   // Check the inbox now and then once messages were sent.
@@ -276,15 +285,7 @@ class WebActivity {
    const p=approvedPost(true);
    if(p)return {kind:'post',activity:this.get(p.id)};
   }
-  // Opening messages 1-3 days (drawn per creator) after the follow; defer if phone just crawled within dm_crawl_cooldown_min.
-  const coolMin=Number(this.settingsFor(deviceId)?.dm_crawl_cooldown_min||0);
-  let crawlCooling=false;
-  if(phone&&coolMin>0){
-   try{
-    const lastCrawl=this.store.db.prepare("SELECT max(finished) t FROM attempts WHERE device_id=? AND state='succeeded' AND finished IS NOT NULL").get(deviceId)?.t||0;
-    if(lastCrawl&&now-lastCrawl>=0&&now-lastCrawl<coolMin*MIN)crawlCooling=true;
-   }catch{}
-  }
+  // Opening messages 1-3 days (drawn per creator) after the follow; deferred above if within dm_crawl_cooldown_min.
   if(active&&!crawlCooling&&this.allows(deviceId,'dm')&&done('dm',day).n<this.target(deviceId,'dm',day)&&spaced('dm')){
    const [d0,d1]=this.plan.dm_after_days||[1,3];
    for(const row of this.store.db.prepare(`SELECT id FROM activities WHERE kind='dm' AND device_id=? AND state='approved' AND json_extract(payload,'$.reply') IS NULL ORDER BY id`).all(deviceId)){
