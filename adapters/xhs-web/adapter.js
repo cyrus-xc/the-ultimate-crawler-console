@@ -2,6 +2,7 @@
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),http=require('node:http');
 const {spawn}=require('node:child_process');const {randomBytes}=require('node:crypto');
 const {createInterface}=require('node:readline');
+const {parseProxySpec,ProxyAuthBridge}=require('./proxy_bridge');
 const error=(code,scope='device')=>Object.assign(Error(code),{code,scope});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const fields=new Set('profile_walk profile_walk_version profile_anchor_ids profile_skip_ids profile_end_policy capture_share select_share kind id keyword xsec_token user_id target seconds comments comment_mode comment_lazy_load_limit sort_by since'.split(' '));
@@ -44,7 +45,16 @@ function cleanupStaleSessionDirs(root,{keepDirs=new Set(),isPidAlive=defaultIsPi
  return removed;
 }
 class XhsWebAdapter{
- constructor({env=process.env,spawnProcess=spawn}={}){this.env={...env};this.spawnProcess=spawnProcess;this.version='xhs-web-queue-v1';this.session=null;this.starting=null;}
+ constructor({env=process.env,spawnProcess=spawn,deviceId='web:xhs:default'}={}){this.env={...env};this.spawnProcess=spawnProcess;this.deviceId=deviceId;this.version='xhs-web-queue-v1';this.session=null;this.starting=null;this.proxyBridge=null;}
+ async resolveProxyEnv(){
+  const raw=String(this.env.XHS_PROXY||'').trim();
+  if(!raw)return this.env;
+  const spec=parseProxySpec(raw);
+  if(!spec.needsBridge)return {...this.env,XHS_PROXY:spec.raw};
+  if(!this.proxyBridge)this.proxyBridge=new ProxyAuthBridge({upstreamUrl:spec.raw});
+  const localUrl=await this.proxyBridge.start();
+  return {...this.env,XHS_PROXY:localUrl};
+ }
  async ensure(){
   if(this.closing)await this.closing;
   if(this.session&&!this.session.exited)return this.session;if(this.starting)return this.starting;
@@ -54,10 +64,12 @@ class XhsWebAdapter{
    const display=this.env.CRAWLER_WAYLAND_DISPLAY,desktop=path.join(this.env.XDG_RUNTIME_DIR||'/run/user/'+process.getuid(),display||'');if(!/^wayland-[0-9]+$/.test(display||'')||!fs.existsSync(desktop)||!fs.statSync(desktop).isSocket())throw error('HIDDEN_DESKTOP_UNAVAILABLE');
    const root=path.resolve(this.env.CRAWLER_RUNTIME_DIR||'runtime');fs.mkdirSync(root,{recursive:true,mode:0o700});const dir=fs.mkdtempSync(path.join(root,'xhs-session-')),ready=path.join(dir,'ready.json'),token=randomBytes(32).toString('hex');
    const removeDir=()=>{try{fs.rmSync(dir,{recursive:true,force:true});}catch{}};
-   let child;
+   let child,childEnv;
+   const browserClass=this.deviceId==='web:xhs:default'?'ultimate-crawler-xhs':'ultimate-crawler-'+String(this.deviceId).replace(/[^a-z0-9_-]/gi,'-');
    try{
-    child=this.spawnProcess(this.env.XHS_CRAWLER_BIN,['serve'],{env:{...this.env,XHS_SESSION_READY:ready,XHS_SESSION_TOKEN:token,XHS_CRAWLER_TABS:'1',XHS_CRAWLER_HEADFUL:'true',XHS_BROWSER_CLASS:'ultimate-crawler-xhs',XHS_CRAWLER_DEBUG_LOG:this.env.XHS_WEB_DEBUG_LOG||'',WAYLAND_DISPLAY:this.env.CRAWLER_WAYLAND_DISPLAY||this.env.WAYLAND_DISPLAY,DISPLAY:''},stdio:this.env.XHS_STDIO==='inherit'?['ignore','inherit','inherit']:['ignore','ignore','ignore'],detached:process.platform!=='win32'});
-   }catch(err){removeDir();throw err;}
+    childEnv=await this.resolveProxyEnv();
+    child=this.spawnProcess(this.env.XHS_CRAWLER_BIN,['serve'],{env:{...childEnv,XHS_SESSION_READY:ready,XHS_SESSION_TOKEN:token,XHS_CRAWLER_TABS:'1',XHS_CRAWLER_HEADFUL:'true',XHS_BROWSER_CLASS:browserClass,XHS_CRAWLER_DEBUG_LOG:this.env.XHS_WEB_DEBUG_LOG||'',WAYLAND_DISPLAY:this.env.CRAWLER_WAYLAND_DISPLAY||this.env.WAYLAND_DISPLAY,DISPLAY:''},stdio:this.env.XHS_STDIO==='inherit'?['ignore','inherit','inherit']:['ignore','ignore','ignore'],detached:process.platform!=='win32'});
+   }catch(err){removeDir();if(this.proxyBridge){const b=this.proxyBridge;this.proxyBridge=null;await b.close().catch(()=>{});}throw err;}
    const session={child,dir,token,exited:false};session.closed=new Promise(resolve=>{const onExit=()=>{session.exited=true;removeDir();if(this.session===session)this.session=null;resolve();};child.once('error',onExit);child.once('close',onExit);});this.session=session;
    try{
     for(let n=0;n<200;n++){if(session.exited)throw error('XHS_SESSION_START_FAILED');if(fs.existsSync(ready)){let data;try{data=JSON.parse(fs.readFileSync(ready,'utf8'));}catch{throw error('XHS_SESSION_READY_INVALID');}if(data.pid!==child.pid||!Number.isInteger(data.port))throw error('XHS_SESSION_READY_INVALID');session.port=data.port;return session;}await pause(50);}
@@ -120,6 +132,6 @@ class XhsWebAdapter{
  }
 
  async close(){if(this.closing)return this.closing;this.closing=this.closeOwned();try{return await this.closing;}finally{this.closing=null;}}
- async closeOwned(){if(this.shareChild){const child=this.shareChild;await new Promise(r=>{child.once('close',r);child.kill('SIGTERM');});}const s=this.session;if(!s)return;this.session=null;if(!s.exited){s.child.kill('SIGTERM');const timer=setTimeout(()=>{try{if(process.platform!=='win32')process.kill(-s.child.pid,'SIGKILL');else s.child.kill('SIGKILL');}catch{}},5000);await s.closed;clearTimeout(timer);}fs.rmSync(s.dir,{recursive:true,force:true});}
+ async closeOwned(){if(this.shareChild){const child=this.shareChild;await new Promise(r=>{child.once('close',r);child.kill('SIGTERM');});}const s=this.session;if(s){this.session=null;if(!s.exited){s.child.kill('SIGTERM');const timer=setTimeout(()=>{try{if(process.platform!=='win32')process.kill(-s.child.pid,'SIGKILL');else s.child.kill('SIGKILL');}catch{}},5000);await s.closed;clearTimeout(timer);}fs.rmSync(s.dir,{recursive:true,force:true});}if(this.proxyBridge){const b=this.proxyBridge;this.proxyBridge=null;await b.close().catch(()=>{});}}
 }
 module.exports={XhsWebAdapter,nativeRequest,checkpoint,error,cleanupStaleSessionDirs};

@@ -21,7 +21,7 @@ const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:defau
 const BAD_AUTH=new Set(['expired','verification_required','restricted','banned']);
 const ACTIVITY_UI_FIX_CODES=new Set(['FOLLOW_BUTTON_NOT_FOUND','DM_SEND_CONTROL_UNAVAILABLE','PUBLISH_SHEET_UNCONFIRMED','PUBLISH_CONTENT_MISMATCH','PUBLISH_UNCONFIRMED']);
 const ACTIVITY_DATA_HINT_CODES=new Set(['INVALID_USER_ID','USER_AMBIGUOUS']);
-const nameOf=id=>NAMES[id]||id;
+const nameOf=id=>{if(NAMES[id])return NAMES[id];const m=String(id||'').match(/^web:xhs:(.+)$/);return m?`XHS web (${m[1]})`:id;};
 const parse=text=>{try{return JSON.parse(text);}catch{return null;}};
 const times=n=>n===1?'once':`${n} times`;
 
@@ -154,7 +154,13 @@ class Checkup {
    lines.push(`- ${f.what}`+(d.why?`\n  ${this.w.modelName}: ${d.why}`:'')+(asked?`\n  Our code to look at: ${d.code_change}`:''));
   });
   const over=Object.entries(s.told).filter(([k,v])=>v.lasting&&!open.has(k));
-  for(const [,v] of over)lines.push(`- Over: ${v.what}`);
+  for(const [k,v] of over){
+   let live='';
+   const dm=k.match(/^(?:web|headless):(.+)$/);
+   const dev=dm?facts.devices[nameOf(dm[1])]:null;
+   if(dev)live=` (now ${dev.health}, ${dev.worked}/${dev.reads} reads ok in last ${facts.window_hours} h)`;
+   lines.push(`- Resolved${live}: previous alert cleared — ${v.what}`);
+  }
   const by=!fresh.length?null:decision?this.w.state.model?.served||'local':'rule';
   if(lines.length&&!await this.w.feishu(`Crawler check${by==='rule'?' by the fixed rule (the local model gave no usable answer)':by?' by '+this.w.modelName:''}, last ${facts.window_hours} h\n${lines.join('\n')}`))return;   // sent again next cycle
   for(const r of requests)this.w.codeRequest(now,r);

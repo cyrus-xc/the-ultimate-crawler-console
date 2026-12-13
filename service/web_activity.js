@@ -65,7 +65,7 @@ class WebActivity {
  capable(d){const on=this.phoneActivity;return !!this.adapters.get(d.id)?.activity&&(d.kind==='web'||d.kind==='android'&&(on===true||on instanceof Set&&on.has(d.id)));}
  // "kinds" in config/activity.json: the only activities an account runs (a new
  // account starts with follows). Without it, all.
- allows(id,kind){const k=this.settingsFor(id)?.kinds;return !Array.isArray(k)||k.includes(kind);}
+ allows(id,kind){const cfg=this.settingsFor(id);if(!cfg&&/^web:xhs:(?!default$)/.test(id))return false;const k=cfg?.kinds;return !Array.isArray(k)||k.includes(kind);}
  device(id){
   const d=this.store.devices().find(x=>x.id===id);
   if(!d||!['web','android'].includes(d.kind)||!this.capable(d))throw problem('ACTIVITY_DEVICE_REQUIRED',404);

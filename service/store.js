@@ -13,6 +13,14 @@ const WEB_DEVICE_PLATFORM = {
   'web:douyin:default': 'douyin',
   ...Object.fromEntries(PLATFORMS.map(p => [`web:${p}:default`, p])),
 };
+function webDevicePlatform(id) {
+  if (typeof id !== 'string') return null;
+  if (WEB_DEVICE_PLATFORM[id]) return WEB_DEVICE_PLATFORM[id];
+  const m = id.match(/^web:([a-z0-9_-]+):([a-z0-9_-]+)$/);
+  if (!m) return null;
+  const platform = m[1] === 'xhs' ? 'xiaohongshu' : m[1];
+  return PLATFORMS.includes(platform) ? platform : null;
+}
 // UI-observation failures that leave a phone unavailable without a platform or
 // transport fault. Manual repair may restore them after an idle check.
 // Transient phone failures a guarded connection repair may return to service:
@@ -106,7 +114,7 @@ class Store {
       this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS device_clipboard_port ON devices(clipboard_port)');
       const seedAt=this.now();
       for(const d of this.db.prepare("SELECT id,kind,capabilities FROM devices WHERE kind IN ('web','android')").all()){
-        const platforms=d.kind==='web'?[WEB_DEVICE_PLATFORM[d.id]].filter(Boolean):[...new Set((parse(d.capabilities)||[]).map(c=>c?.platform).filter(p=>PLATFORMS.includes(p)))];
+        const platforms=d.kind==='web'?[webDevicePlatform(d.id)].filter(Boolean):[...new Set((parse(d.capabilities)||[]).map(c=>c?.platform).filter(p=>PLATFORMS.includes(p)))];
         for(const platform of platforms){
           this.db.prepare(`INSERT OR IGNORE INTO accounts(id,platform,handle,device_id,auth_state,metadata_json,created_at,updated_at)
             VALUES (?,?,?,?,?,'{}',?,?)`).run(`account:${platform}:${d.id}`,platform,d.id,d.id,'unknown',seedAt,seedAt);
@@ -157,7 +165,7 @@ class Store {
   devices(){return this.db.prepare('SELECT d.*,l.owner,l.expires,l.attempt_id FROM devices d LEFT JOIN leases l ON l.device_id=d.id ORDER BY d.id').all()
     .map(d=>({...d,capabilities:parse(d.capabilities),faults:parse(d.faults)}));}
   register({id,kind,serial=null,capabilities=[]}) {
-    const webPlatform=kind==='web'?WEB_DEVICE_PLATFORM[id]:null;
+    const webPlatform=kind==='web'?webDevicePlatform(id):null;
     if(!identifier(id) || !DEVICE_KINDS.includes(kind) || (kind==='android' && !identifier(serial)) ||
       (kind==='web' && !webPlatform) || (kind==='headless' && (serial!==null || !/^headless:[a-z0-9_-]+(?::[a-z0-9_-]+)?$/.test(id))) || !Array.isArray(capabilities) ||
       capabilities.some(c=>!PLATFORMS.includes(c.platform)||!OPERATIONS.includes(c.operation))) throw problem('INVALID_DEVICE');
@@ -809,4 +817,4 @@ function appEnds(db,id,since){
     .filter(a=>APP_ENDED_CODES.has(uiCode(parse(a.error)))).length;
 }
 
-module.exports={Store,TERMINAL,REPAIRABLE_UI_CODES,APP_ENDED_CODES,uiCode,appEnds};
+module.exports={Store,TERMINAL,REPAIRABLE_UI_CODES,APP_ENDED_CODES,uiCode,appEnds,webDevicePlatform};

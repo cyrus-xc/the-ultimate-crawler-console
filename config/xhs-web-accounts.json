@@ -1,0 +1,60 @@
+{
+  "require_distinct_proxy": true,
+  "warmup_defaults": {
+    "daily_cap": 60,
+    "hourly_cap": 8,
+    "rate": {
+      "ops": [
+        "profile.get",
+        "profile.posts"
+      ],
+      "per_hour": 8,
+      "spread": [
+        0.4,
+        1.6
+      ]
+    },
+    "op_caps": {
+      "search.posts": {
+        "daily": 5,
+        "hourly": 1,
+        "gap_min": [
+          15,
+          30
+        ]
+      }
+    }
+  },
+  "accounts": [
+    {
+      "id": "web:xhs:acct2",
+      "label": "XHS Web #2",
+      "enabled": false,
+      "profile": "runtime/crawler-accounts/web-xhs-acct2/browser-profile",
+      "cookies": "runtime/crawler-accounts/web-xhs-acct2/cookies.json",
+      "proxy": "",
+      "allow_shared_ip": false,
+      "warmup_until": null,
+      "sleep": [
+        "01:00",
+        "06:30"
+      ],
+      "notes": "Set a distinct domestic residential proxy (e.g. socks5://... or http://user:pass@host:port), optionally set warmup_until (ISO timestamp 7 days after first login), flip enabled to true, restart ultimate-crawler, then QR-login via Workbench -> Web Crawler."
+    },
+    {
+      "id": "web:xhs:acct3",
+      "label": "XHS Web #3",
+      "enabled": false,
+      "profile": "runtime/crawler-accounts/web-xhs-acct3/browser-profile",
+      "cookies": "runtime/crawler-accounts/web-xhs-acct3/cookies.json",
+      "proxy": "",
+      "allow_shared_ip": false,
+      "warmup_until": null,
+      "sleep": [
+        "03:00",
+        "08:30"
+      ],
+      "notes": "Set a distinct domestic residential proxy, optionally set warmup_until, flip enabled to true, restart ultimate-crawler, then QR-login via Workbench -> Web Crawler."
+    }
+  ]
+}

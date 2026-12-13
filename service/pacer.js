@@ -115,7 +115,7 @@ class Pacer {
   // Stagger phone campaign reads 45s after a web campaign read to avoid same-IP burst correlation.
   if(priority==='campaign'&&String(id).startsWith('android:')){
    try{
-    const w=this.store.db.prepare("SELECT max(a.finished) t FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.device_id='web:xhs:default' AND json_extract(r.payload,'$.priority')='campaign' AND a.finished IS NOT NULL").get();
+    const w=this.store.db.prepare("SELECT max(a.finished) t FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.device_id LIKE 'web:xhs:%' AND json_extract(r.payload,'$.priority')='campaign' AND a.finished IS NOT NULL").get();
     if(w?.t&&now-w.t>=0&&now-w.t<45000)return true;
    }catch{}
   }
@@ -390,4 +390,19 @@ class Pacer {
  }
  inUse(id,now=this.now()){const use=this.usage(id,now);return !use||use.blocks.some(([from,to])=>now>=from&&now<to);}
 }
-module.exports={Pacer,loadProfile,localDay,seeded};
+function applyWebAccountPacing(profile,webAccountsConfig){
+ if(!profile||!webAccountsConfig||!Array.isArray(webAccountsConfig.accounts))return profile;
+ const enabled=webAccountsConfig.accounts.filter(a=>a&&a.enabled===true&&typeof a.id==='string');
+ if(!enabled.length)return profile;
+ const out=JSON.parse(JSON.stringify(profile));
+ out.web=out.web||{};out.web.devices=out.web.devices||{};out.web.sleep=out.web.sleep||{};out.web.probation=out.web.probation||{};
+ const def=out.web.devices['web:xhs:default']||{};
+ const steadyBase={daily_cap:def.daily_cap||160,hourly_cap:def.hourly_cap||20,...(def.rate?{rate:def.rate}:{}),...(def.reserve?{reserve:def.reserve}:{})};
+ for(const acct of enabled){
+  if(!out.web.devices[acct.id])out.web.devices[acct.id]={...steadyBase,...(acct.pacing||{})};
+  if(Array.isArray(acct.sleep)&&acct.sleep.length===2&&!out.web.sleep[acct.id])out.web.sleep[acct.id]=acct.sleep;
+  if(acct.warmup_until&&!out.web.probation[acct.id])out.web.probation[acct.id]={until:acct.warmup_until,...(webAccountsConfig.warmup_defaults||{}),...(acct.warmup||{})};
+ }
+ return out;
+}
+module.exports={Pacer,loadProfile,applyWebAccountPacing,localDay,seeded};

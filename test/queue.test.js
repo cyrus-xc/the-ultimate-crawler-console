@@ -32,10 +32,11 @@ test('two physical devices parallelize while each remains exclusive',t=>{
   assert.notEqual(a.device_id,b.device_id);assert.equal(s.claim(),null);assert.throws(()=>s.externalLease(a.device_id,'manual'),{code:'DEVICE_BUSY'});
   done(s,a);done(s,b);assert.equal(s.request(r.id).state,'succeeded');
 });
-test('web resources are distinct and only one per platform',t=>{
+test('web resources are distinct per platform and reject unknown or malformed web ids',t=>{
   const s=setup(t);for(const [name,platform] of [['xhs','xiaohongshu'],['douyin','douyin']])s.register({id:`web:${name}:default`,kind:'web',capabilities:[{platform,operation:'post.detail'}]});
   s.submit(input());s.submit(input({idempotency_key:'douyin',platform:'douyin'}));const a=s.claim(),b=s.claim();assert.notEqual(a.device_id,b.device_id);assert.equal(s.claim(),null);
-  assert.throws(()=>s.register({id:'web:xhs:second',kind:'web'}),{code:'INVALID_DEVICE'});
+  assert.throws(()=>s.register({id:'web:unknown:second',kind:'web'}),{code:'INVALID_DEVICE'});
+  assert.throws(()=>s.register({id:'web:xhs',kind:'web'}),{code:'INVALID_DEVICE'});
 });
 test('busy healthy peer receives failed device unfinished unit after its own work',t=>{
   const s=setup(t);phone(s,1);phone(s,2);const r=s.submit(input());const a=s.claim(),b=s.claim();

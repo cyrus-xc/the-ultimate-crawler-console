@@ -36,7 +36,7 @@ const AGENT='crawler',FIX_PER_DAY=3,LLM_PER_HOUR=6;
 // model, or the fixed rule while it gives no usable answer.
 const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web','web:douyin:default':'Douyin web','web:bili:default':'Bilibili web','web:youtube:default':'YouTube web','headless:bili':'Bilibili headless','headless:youtube':'YouTube headless'};
 const BAD_ACCOUNT_AUTH=new Set(['expired','verification_required','restricted','banned']);
-const nameOf=id=>NAMES[id]?`${NAMES[id]} (${id})`:id;
+const nameOf=id=>{if(NAMES[id])return `${NAMES[id]} (${id})`;const m=String(id||'').match(/^web:xhs:(.+)$/);return m?`XHS web (${m[1]}) (${id})`:id;};
 function explainAlert(code){
  const [kind,detail='']=code.split(':');
  return ({SELF_FIX_LIMIT:`stopped: the automatic fix was already used ${FIX_PER_DAY}/${FIX_PER_DAY} times today; last error ${detail}. It stays stopped until a person looks or tomorrow.`,

@@ -64,7 +64,7 @@ test('what must be told is told even when the model says no, and its end is told
  assert.equal(f.sent.length,1);assert.match(f.sent[0],/the crawler itself is not running/);assert.match(f.sent[0],/a post on OPPO was sent, but the crawler could not see it afterwards: a title\. It may be online/);assert.ok(!/failed with PUBLISH/.test(f.sent[0]));
  f.later(3*HOUR);await f.check();assert.equal(f.sent.length,1,'told once while it lasts');
  down=false;f.later(3*HOUR);await f.check();
- assert.equal(f.sent.length,2);assert.match(f.sent[1],/Over: the crawler itself is not running/);
+ assert.equal(f.sent.length,2);assert.match(f.sent[1],/Resolved: previous alert cleared — the crawler itself is not running/);
 });
 
 test('a busy model gets half an hour, then everything is told by the fixed rule',async t=>{

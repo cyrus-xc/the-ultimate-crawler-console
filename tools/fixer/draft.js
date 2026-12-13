@@ -150,7 +150,7 @@ function evidence(db,{device,failure,op,now,inputs=null}){
  const brief=r=>r&&{operation:r.op,result:r.state==='succeeded'?'ok':r.code,seconds:Math.round((r.finished-r.started)/1000)};
  const seen=db.prepare("SELECT payload,created FROM events WHERE type='device.incident' AND created BETWEEN ? AND ? ORDER BY seq");
  return {
-  failure,meaning:GLOSSARY[failure]||null,operation:op,device:DEVICE_LABELS[device]||device,
+  failure,meaning:GLOSSARY[failure]||null,operation:op,device:DEVICE_LABELS[device]||(/^web:xhs:(.+)$/.test(device||'')?`XHS Web (${device.slice(8)})`:device),
   in_14_days:{this_failure:hits.length,same_operation_ok:own.filter(r=>r.op===op&&r.state==='succeeded').length,other_devices_same_failure:rows.filter(r=>r.device!==device&&r.op===op&&r.code===failure).length},
   latest:hits.slice(-5).map(r=>{const i=own.indexOf(r);return {at:stamp(r.finished),seconds:Math.round((r.finished-r.started)/1000),error:{...r.e,code:r.e?.code},pages_already_read:!!r.pages,
    last_inputs_since_start:lastInputs(inputs,device,r.started,r.finished),

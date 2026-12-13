@@ -79,7 +79,7 @@ async function start({env=process.env,listen=true}={}){
    connectionRecovery=new ConnectionRecovery(store,gateway,inventory,{hasDisplay:id=>displays.usesDevice(id)}).start();
   }
   // CRAWLER_PACING_PROFILE (config/pacing.json) enables per-device pacing.
-  if(env.CRAWLER_PACING_PROFILE){const {Pacer,loadProfile}=require('./pacer');pacer=new Pacer(store,loadProfile(env.CRAWLER_PACING_PROFILE));}
+  if(env.CRAWLER_PACING_PROFILE){const {Pacer,loadProfile,applyWebAccountPacing}=require('./pacer');const {loadXhsWebAccounts}=require('./web_adapters');pacer=new Pacer(store,applyWebAccountPacing(loadProfile(env.CRAWLER_PACING_PROFILE),loadXhsWebAccounts({env})));}
   scheduler=new Scheduler(store,adapters,{pacer});scheduler.start();
   if(gateway){
    const {PhoneWarmup}=require('./phone_warmup');
