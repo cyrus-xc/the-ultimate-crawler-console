@@ -201,7 +201,7 @@
       },
       "probation": {
         "android:c7dee0b3": {
-          "until": "2026-12-16T23:59:59+08:00",
+          "until": "2026-12-23T05:00:00+08:00",
           "daily_cap": 35,
           "hourly_cap": 8,
           "rate": {
@@ -247,7 +247,13 @@
               ]
             }
           },
-          "why": "2026-12-11 5-day trust recovery after 6 XHS_NOTE_IDS_ALTERED hits (4 via discovery bypass); auto-returns to steady caps after 2026-12-16 CST"
+          "why": "2026-12-14: exclude search.posts for 7d after 12-16 brake release (29-swipe search triggered XHS_NOTE_IDS_ALTERED even on new Shanghai Unicom IP); rebuild account trust via profile.posts + post.detail + organic activity through 2026-12-23 CST",
+          "exclude_ops": [
+            "search.posts"
+          ],
+          "speed": {
+            "max": 1.0
+          }
         },
         "android:7e9c701e": {
           "until": "2026-12-17T23:59:59+08:00",
@@ -349,8 +355,8 @@
           "why": "2026-12-12: fast web (1-3s/profile, 0 detections) absorbs normal+background profile reads (160/day, 20/h; reserve 10 campaign + 30 normal unchanged -> 120 background)"
         },
         "web:douyin:default": {
-          "why": "2026-12-14: Shanghai F&B Douyin catalog refresh + daily discovery; conservative caps (60/day, 10/h, 6 searches/day) with 02:00-07:00 CST sleep so Douyin stays at 0 blocks and never competes with XHS.",
-          "daily_cap": 60,
+          "why": "2026-12-14 Day-1 tune (37/37 100% ok): 68/day, 10/h, 3 searches/h so am/pm 3-sort discovery and 3x10 stale refreshes all fit cleanly with 02:00-07:00 CST sleep.",
+          "daily_cap": 68,
           "hourly_cap": 10,
           "rate": {
             "ops": [
@@ -364,21 +370,21 @@
             ]
           },
           "reserve": {
-            "why": "Keep 6/day for campaign Douyin reads and 24/day for normal daily discovery so background catalog refresh stops at 30/day.",
+            "why": "Keep 6/day for campaign Douyin reads and 14/day for pm normal discovery so 3x10 background refreshes + am discovery (43/day) all clear under 48 before pm discovery (56/68 total).",
             "campaign": {
               "daily": 6
             },
             "normal": {
-              "daily": 24
+              "daily": 14
             }
           },
           "op_caps": {
             "search.posts": {
               "daily": 6,
-              "hourly": 2,
+              "hourly": 3,
               "gap_min": [
-                10,
-                20
+                8,
+                16
               ]
             }
           }

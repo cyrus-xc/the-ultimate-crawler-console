@@ -120,6 +120,28 @@ test('a missing foreground process during attachment retries only once',async t=
  f.worker.dispatch();await Promise.all(f.worker.active.values());
  assert.equal(restarts,1);assert.equal(f.store.devices()[0].health,'unavailable');assert.equal(f.store.devices()[0].owner,null);
 });
+test('the observer host naming a restarted App process gets the one attachment restart',async t=>{
+ // OPPO 12-08 11:19 and 12-14 09:38: capture_cli.attach raises its own named
+ // code, so the failure arrived as APP_MAIN_PROCESS_MISMATCH/ProcessNotFound.
+ const f=fixture(t);let restarts=0,attempts=0;
+ f.runtime.restartApp=async()=>{restarts++;return {pid:2,endpoint:'127.0.0.1:4000'};};
+ f.consumer.capture=async options=>{
+  f.captures.push(options);
+  if(++attempts===1)throw Object.assign(Error('APP_MAIN_PROCESS_MISMATCH'),{code:'APP_MAIN_PROCESS_MISMATCH',scope:'device',diagnostics:{exception_type:'ProcessNotFound',stage:'attachment'}});
+  await options.trigger();
+  return {captured_at_ms:1000,status:200,operation:options.operation,request:{query:[]},effective_sort:'general',response:{data:{items:[{id:id(1),desc:'body'}],has_more:false}}};
+ };
+ f.worker.dispatch();await Promise.all(f.worker.active.values());
+ assert.equal(f.store.request(f.request.id).state,'succeeded');assert.equal(restarts,1);
+ assert.deepEqual(f.captures.map(c=>c.pid),[1,2]);assert.equal(f.events.filter(x=>x==='submit').length,1);
+});
+test('an attachment that reached another package is not restarted',async t=>{
+ const f=fixture(t);let restarts=0;
+ f.runtime.restartApp=async()=>{restarts++;return {pid:2,endpoint:'127.0.0.1:4000'};};
+ f.consumer.capture=async()=>{throw Object.assign(Error('APP_MAIN_PROCESS_MISMATCH'),{code:'APP_MAIN_PROCESS_MISMATCH',scope:'device',diagnostics:{exception_type:'OtherPackage',stage:'attachment'}});};
+ f.worker.dispatch();await Promise.all(f.worker.active.values());
+ assert.equal(restarts,0);assert.equal(f.store.devices()[0].health,'unavailable');
+});
 test('attachment transport loss renews the runtime once before dispatching any UI action',async t=>{
  const f=fixture(t);let attempts=0;
  f.runtime.restartApp=async()=>{f.events.push('restart');return {pid:2,endpoint:'127.0.0.1:4001'};};

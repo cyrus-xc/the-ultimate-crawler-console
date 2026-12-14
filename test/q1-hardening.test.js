@@ -18,7 +18,7 @@ const DAY = 24 * HOUR;
 
 test('Q1.1 guard.limits uses probation & device rate.per_hour instead of global 60/h', (t) => {
   const duringProb = Date.UTC(2026, 11, 13, 10, 0, 0); // 2026-12-13 18:00 CST (inside probation)
-  const afterProb = Date.UTC(2026, 11, 20, 10, 0, 0);  // 2026-12-20 18:00 CST (steady-state)
+  const afterProb = Date.UTC(2026, 11, 25, 10, 0, 0);  // 2026-12-25 18:00 CST (steady-state after OPPO 12-23 probation)
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ucc-q1-guard-'));
   const store = new Store(path.join(tmp, 'queue.db'), { now: () => duringProb });
   store.register({ id: 'android:7e9c701e', kind: 'android', serial: '7e9c701e', capabilities: [] });
