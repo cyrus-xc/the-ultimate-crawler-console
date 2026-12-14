@@ -24,8 +24,8 @@ function loadProfile(name,file=path.join(__dirname,'..','config','pacing.json'))
 
 const HEADLESS_DEFAULT={gap_s:{median:1,sigma:0.3,min:0.5,max:3},burst:[50,100],break_s:[5,15],daily_cap:5000,start_stagger_s:[0,1]};
 class Pacer {
- constructor(store,profile,{random=Math.random,now=()=>store.now()}={}){
-  Object.assign(this,{store,profile,random,now});
+ constructor(store,profile,{random=Math.random,now=()=>store.now(),rhythmPlanFile=null}={}){
+  Object.assign(this,{store,profile,random,now,rhythmPlanFile:rhythmPlanFile===undefined?null:rhythmPlanFile,_rhythmCache:{at:0,data:null}});
   this.brakeCodes=new Set(profile.brake.codes);
   store.db.exec(`CREATE TABLE IF NOT EXISTS device_pacing (
     device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
@@ -66,19 +66,94 @@ class Pacer {
   const s=settings.median*Math.exp(settings.sigma*z);
   return Math.min(settings.max,Math.max(settings.min,s))*1000;
  }
- settings(id){
+ inRecoveryTier(id,now=this.now()){
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
   const profile=kind==='android'?this.profile.android:kind==='headless'?(this.profile.headless||HEADLESS_DEFAULT):this.profile.web;
-  // Each account's own day/hour caps (devices), then probation after a
-  // platform signal (e.g. OPPO's verification on 12-01): lower caps until a
-  // set time, then the device's own settings again.
-  // op_caps there override the profile's per operation and per field, so a
-  // device can search less than the others (OPPO back on search 12-06) and
-  // keeps the shared spacing.
+  const rec=profile?.devices?.[id]?.recovery_tier;
+  if(!rec||!rec.clean_hours)return null;
+  const row=this.store.db.prepare('SELECT last_brake_at,brake_until FROM device_pacing WHERE device_id=?').get(id);
+  const ref=Math.max(row?.last_brake_at||0,row?.brake_until||0);
+  if(ref>0&&now-ref<rec.clean_hours*HOUR)return rec;
+  return null;
+ }
+ settings(id,now=this.now()){
+  const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
+  const profile=kind==='android'?this.profile.android:kind==='headless'?(this.profile.headless||HEADLESS_DEFAULT):this.profile.web;
   const ops=(base,extra)=>{const out={...(base||{})};for(const [op,c] of Object.entries(extra))out[op]={...(out[op]||{}),...c};return out;};
-  const caps=(o,base)=>o?{...(o.daily_cap?{daily_cap:o.daily_cap}:{}),...(o.hourly_cap?{hourly_cap:o.hourly_cap}:{}),...(o.rate?{rate:o.rate}:{}),...(o.runs?{runs:o.runs}:{}),...(o.speed?{speed:{...(profile?.speed||{}),...o.speed}}:{}),...(o.op_caps?{op_caps:ops(base,o.op_caps)}:{})}:{};
+  const caps=(o,base)=>o?{
+   ...(o.daily_cap?{daily_cap:o.daily_cap}:{}),
+   ...(Array.isArray(o.daily_cap_range)?{daily_cap_range:o.daily_cap_range}:{}),
+   ...(o.hourly_cap?{hourly_cap:o.hourly_cap}:{}),
+   ...(Array.isArray(o.hourly_cap_range)?{hourly_cap_range:o.hourly_cap_range}:{}),
+   ...(o.rate?{rate:o.rate}:{}),
+   ...(o.runs?{runs:o.runs}:{}),
+   ...(o.speed?{speed:{...(profile?.speed||{}),...o.speed}}:{}),
+   ...(o.op_caps?{op_caps:ops(base,o.op_caps)}:{})
+  }:{};
   const own={...profile,...caps(profile?.devices?.[id],profile?.op_caps)};
-  return {...own,...caps(this.probation(id),own.op_caps)};
+  const prob=this.probation(id,now);
+  const withProb={...own,...caps(prob,own.op_caps)};
+  const rec=this.inRecoveryTier(id,now);
+  const merged={...withProb,...caps(rec,withProb.op_caps)};
+  const isRec=Boolean(rec||(prob&&(prob.daily_cap||prob.daily_cap_range)));
+  return {...merged,_tier:isRec?'recovery':'steady'};
+ }
+ loadRhythmPlan(now=this.now()){
+  if(!this.rhythmPlanFile)return null;
+  if(this._rhythmCache&&now-this._rhythmCache.at<60000)return this._rhythmCache.data;
+  let data=null;
+  try{data=JSON.parse(fs.readFileSync(this.rhythmPlanFile,'utf8'));}catch{data=null;}
+  this._rhythmCache={at:now,data};
+  return data;
+ }
+ deviceRhythm(id,now=this.now()){
+  const plan=this.loadRhythmPlan(now);
+  const d=plan?.devices?.[id];
+  if(!d||Number(d.day)!==localDay(now))return null;
+  return d;
+ }
+ effectiveDailyCap(id,now=this.now()){
+  const s=this.settings(id,now);
+  const range=Array.isArray(s.daily_cap_range)&&s.daily_cap_range.length===2?s.daily_cap_range:null;
+  if(!range)return {cap:s.daily_cap,source:'fixed',tier:s._tier||'steady',reason:null};
+  const lo=Math.min(range[0],range[1]),hi=Math.max(range[0],range[1]);
+  const day=localDay(now);
+  const q=this.deviceRhythm(id,now);
+  if(q&&Number.isFinite(q.daily_cap)){
+   const clamped=Math.max(lo,Math.min(hi,Math.round(q.daily_cap)));
+   return {cap:clamped,source:'qwen',tier:s._tier||'steady',reason:q.reason||null};
+  }
+  // Seeded triangular distribution centered inside [lo, hi] so every calendar day gets a distinct human cap.
+  const u=(seeded(id+':dcap:'+day)+seeded(id+':dcap:'+day+':b'))/2;
+  return {cap:Math.max(lo,Math.min(hi,Math.round(lo+u*(hi-lo)))),source:'rng',tier:s._tier||'steady',reason:null};
+ }
+ effectiveHourlyCap(id,now=this.now()){
+  const s=this.settings(id,now);
+  const range=Array.isArray(s.hourly_cap_range)&&s.hourly_cap_range.length===2?s.hourly_cap_range:null;
+  if(!range)return s.hourly_cap||0;
+  const lo=Math.min(range[0],range[1]),hi=Math.max(range[0],range[1]);
+  const day=localDay(now),hour=Math.floor((now-day)/HOUR)%24;
+  const q=this.deviceRhythm(id,now);
+  if(q&&Array.isArray(q.hourly_weights)&&q.hourly_weights.length===24&&Number.isFinite(q.hourly_weights[hour])){
+   // Map weight ~[0.5..1.4] smoothly across [lo..hi] + tiny seeded jitter so no two hours look identical.
+   const w=Math.max(0.5,Math.min(1.4,q.hourly_weights[hour]));
+   const norm=(w-0.5)/0.9;
+   const jitter=(seeded(id+':hcap:'+day+':'+hour)-0.5)*2;
+   return Math.max(lo,Math.min(hi,Math.round(lo+norm*(hi-lo)+jitter)));
+  }
+  const u=seeded(id+':hcap:'+day+':'+hour);
+  return Math.max(lo,Math.min(hi,Math.round(lo+u*(hi-lo))));
+ }
+ effectiveGapMultiplier(id,now=this.now()){
+  const q=this.deviceRhythm(id,now);
+  if(!q||!Number.isFinite(q.gap_multiplier))return 1;
+  return Math.max(0.85,Math.min(1.35,q.gap_multiplier));
+ }
+ effectiveBurstFactors(id,now=this.now()){
+  const st=this.deviceRhythm(id,now)?.burst_style;
+  if(st==='cautious_slow')return {burst:0.7,brk:1.25};
+  if(st==='short_snappy')return {burst:0.75,brk:0.85};
+  return {burst:1,brk:1};
  }
  // Operations a device does not take until its adapter is fixed there
  // (devices.<id>.exclude_ops; OPPO's search misses its 重置 control, 12-05).
@@ -100,7 +175,7 @@ class Pacer {
   const r=(kind==='android'?this.profile.android:this.profile.web)?.devices?.[id]?.reserve||{};
   return (r.campaign?.daily||0)+(priority==='background'?r.normal?.daily||0:0);
  }
- reserved(id,now=this.now(),priority='normal'){const n=this.kept(id,priority);return n>0&&this.row(id,now).count>=this.settings(id).daily_cap-n;}
+ reserved(id,now=this.now(),priority='normal'){const n=this.kept(id,priority);return n>0&&this.row(id,now).count>=this.effectiveDailyCap(id,now).cap-n;}
  probation(id,now=this.now()){
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
   const p=(kind==='android'?this.profile.android:this.profile.web)?.probation?.[id];
@@ -279,10 +354,12 @@ class Pacer {
   }
   // Between usage sessions the App is closed: no collection, no browsing.
   if(row.rest_until&&now<row.rest_until)return {state:'rest',until:row.rest_until};
-  if(row.count>=settings.daily_cap)return {state:'daily_cap',until:localDay(now)+DAY};
+  const dcap=this.effectiveDailyCap(id,now).cap;
+  if(row.count>=dcap)return {state:'daily_cap',until:localDay(now)+DAY};
   // Spread the day's items over the waking hours instead of spending them all
   // right after midnight.
-  if(settings.hourly_cap){const times=this.hourTimes(id,now);if(times.length>=settings.hourly_cap)return {state:'hourly_cap',until:times[times.length-settings.hourly_cap]+HOUR};}
+  const hcap=this.effectiveHourlyCap(id,now);
+  if(hcap){const times=this.hourTimes(id,now);if(times.length>=hcap)return {state:'hourly_cap',until:times[times.length-hcap]+HOUR};}
   const cap=this.rateCap(id,now);
   if(cap){const times=this.rateTimes(id,now);if(times.length>=cap)return {state:'rate_cap',until:times[times.length-cap]+HOUR};}
   if(now<row.break_until)return {state:'break',until:row.break_until};
@@ -318,15 +395,17 @@ class Pacer {
  finished(id,code=null,now=this.now(),op=null){
   const settings=this.settings(id),row=this.row(id,now),brake=this.profile.brake;
   const pace=this.pace(id,now),speed=ms=>Math.round(ms/pace);
-  let gap=Math.max(3000,speed(this.gap(settings.gap_s)));
+  const gMul=this.effectiveGapMultiplier(id,now);
+  let gap=Math.max(3000,Math.round(speed(this.gap(settings.gap_s))*gMul));
   // Profile reads are spread over the hour (rate x speed level), unevenly:
   // never a burst of profiles even when the hourly allowance is unused.
   const rate=this.rateFor(id,op);
-  if(rate)gap=Math.max(gap,speed(HOUR/rate.per_hour*this.between(rate.spread||[0.4,1.6])));
+  if(rate)gap=Math.max(gap,Math.round(speed(HOUR/rate.per_hour*this.between(rate.spread||[0.4,1.6]))*gMul));
+  const bf=this.effectiveBurstFactors(id,now);
   const update={next_at:Math.round(now+gap),burst_left:row.burst_left,break_until:row.break_until};
   if(row.burst_left<=0){
-   update.break_until=Math.round(now+speed(this.between(settings.break_s)*1000));
-   update.burst_left=Math.round(this.between(settings.burst));
+   update.break_until=Math.round(now+speed(this.between(settings.break_s)*1000*bf.brk));
+   update.burst_left=Math.max(2,Math.round(this.between(settings.burst)*bf.burst));
   }
   const run=this.runFor(id,op);
   const runEnded=run&&row.run_op===op&&row.run_left!==null&&row.run_left<=0;
@@ -374,11 +453,11 @@ class Pacer {
   this.paceBrake(id,now);
  }
  view(id,now=this.now()){
-  const settings=this.settings(id),row=this.row(id,now),state=this.state(id,now);
-  // reason is the brake's code while the brake holds; afterwards it is only
-  // history (12-06: a rest showed VERIFICATION_REQUIRED from a 12-01 brake).
+  const row=this.row(id,now),state=this.state(id,now),dc=this.effectiveDailyCap(id,now),hc=this.effectiveHourlyCap(id,now);
   const braked=state.state==='brake';
-  return {...state,count:row.count,cap:settings.daily_cap,stopped:row.stopped_day===localDay(now),reason:braked?row.reason:null,
+  return {...state,count:row.count,cap:dc.cap,cap_source:dc.source,tier:dc.tier,hourly_cap:hc,
+   ...(dc.reason?{rhythm_reason:dc.reason}:{}),
+   stopped:row.stopped_day===localDay(now),reason:braked?row.reason:null,
    last_brake:row.last_brake_at?{reason:row.reason,at:row.last_brake_at}:null,pace:this.pace(id,now)};
  }
  // Today's rhythm for one device, for the console and the activity scheduler.

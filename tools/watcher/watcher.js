@@ -27,6 +27,8 @@ const playbook=require('./playbook');
 const {runWebAuthHealthCheck}=require('./auth-health');
 const {runWeeklyReflection}=require('./reflection');
 const {probePhoneProxy,NETWORK_SUSPECT_CODES}=require('./phone_proxy');
+const {planDailyRhythm}=require('./behavior_planner');
+const {triagePhoneError,TRIAGE_CODES}=require('./vision_triage');
 const config=require('../settings');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
@@ -45,6 +47,7 @@ function explainAlert(code){
   SELF_FIX_FAILED:`stopped: the automatic fix did not bring it back (${detail}).`,
   FAILED_IN_ROW_3:`stopped: 3 failures in a row (${detail}); not fixed automatically.`,
   PHONE_NEEDS_REPAIR:`stopped (${detail||'unknown'}); this error is not on the automatic-fix list.`,
+  PHONE_VISION_CAPTCHA:`stopped (${detail||'unknown'}): local Vision confirmed a security verification / login wall on screen. Automatic dismiss was blocked; human clearance required.`,
   PACING_STOPPED:`resting for the rest of the day after a platform signal (${detail}).`,
   WARMUP_FAILED:`warm-up failed (${detail}).`,
   PHONE_DISCONNECTED:'not connected for 30+ minutes: the PC cannot see it over USB. Check the cable and power, and that USB is set to "File transfer" with USB debugging on (not MIDI / charging only).',
@@ -316,7 +319,7 @@ class Watcher {
  // ---- cycle ----
  async alerts(now){
   const day=localDay(now),wanted={},explain={};
-  for(const d of this.db.prepare("SELECT id,health,quarantined,faults FROM devices WHERE kind='android'").all()){
+  for(const d of this.db.prepare("SELECT id,serial,health,quarantined,faults FROM devices WHERE kind='android'").all()){
    const codes=[];
    if(d.health==='unavailable'&&!d.quarantined){
     let faults={};try{faults=JSON.parse(d.faults||'{}');}catch{}
@@ -326,7 +329,11 @@ class Watcher {
     else if(plan.fix){
     const pchk=await this.checkPhoneProxy(d,now,{code:plan.fix.code,force:true});
     if(pchk&&!pchk.ok)codes.push('PHONE_PROXY_UNREACHABLE:'+pchk.reason);
-    else{const r=await this.selfFix(d,plan.fix,now);if(r===false)codes.push('SELF_FIX_FAILED:'+plan.fix.code);}
+    else{
+     const vt=await this.triageIncidentVision(d,plan.fix.code,now);
+     if(vt?.class==='security_captcha')codes.push('PHONE_VISION_CAPTCHA:'+plan.fix.code);
+     else{const r=await this.selfFix(d,plan.fix,now);if(r===false)codes.push('SELF_FIX_FAILED:'+plan.fix.code);}
+    }
    }
    }
    // Not seen by adb at all (unplugged, off, or USB switched away from file
@@ -427,7 +434,14 @@ class Watcher {
   const kind=device.startsWith('web:')?'web':'android',p=profile?.[kind]||{};
   const prob=p.probation?.[device]&&at<Date.parse(p.probation[device].until)?p.probation[device]:null;
   const searchGapMin=prob?.op_caps?.['search.posts']?.gap_min?.[0]??p.devices?.[device]?.op_caps?.['search.posts']?.gap_min?.[0]??p.op_caps?.['search.posts']?.gap_min?.[0]??null;
-  const dailyCap=prob?.daily_cap??p.devices?.[device]?.daily_cap??p.daily_cap??null;
+  const rec=p.devices?.[device]?.recovery_tier;
+  let inRec=false;
+  if(rec?.clean_hours&&this.has('device_pacing')){
+   const pr=this.db.prepare('SELECT last_brake_at,brake_until FROM device_pacing WHERE device_id=?').get(device);
+   const ref=Math.max(pr?.last_brake_at||0,pr?.brake_until||0);
+   if(ref>0&&at-ref<rec.clean_hours*HOUR)inRec=true;
+  }
+  const dailyCap=(inRec?rec?.daily_cap:null)??prob?.daily_cap??p.devices?.[device]?.daily_cap??p.daily_cap??null;
   const ctx={searchGapMin,dailyCap,countToday:seq.pacing?.count_today??null};
   try{
    const since48=at-48*3600000,since7d=at-7*86400000,since3d=at-3*86400000;
@@ -575,9 +589,31 @@ class Watcher {
    seen[id]=stageKey;
   }
  }
+ async refreshBehaviorPlan(now){
+  if(process.env.NODE_TEST_CONTEXT&&this.settings.WATCHER_ENABLE_RHYTHM_PLAN!=='1')return null;
+  if(!this.has('attempts')||!this.has('device_pacing'))return null;
+  try{
+   const pacingCfg=JSON.parse(fs.readFileSync(path.join(__dirname,'..','..','config','pacing.json'),'utf8'));
+   const outFile=path.join(this.dir,'rhythm-plan.json');
+   const histFile=path.join(this.dir,'rhythm-history.jsonl');
+   const res=await planDailyRhythm({db:this.db,pacingCfg,ask:(s,u,o)=>this.ask(s,u,o),outFile,historyFile:histFile,now});
+   if(res?.planned?.length){
+    this.journal('Qwen anti-bot rhythm plan',res.planned.map(p=>`- ${p.device_id} (${p.tier}): daily_cap=${p.daily_cap}, gap_x=${p.gap_multiplier}, style=${p.burst_style}, prebrake=${p.friction_prebrake} — ${p.reason}`).join('\n'));
+   }
+   return res;
+  }catch{return null;}
+ }
+ async triageIncidentVision(device,code,now){
+  if(!TRIAGE_CODES.has(code)||!device?.serial)return null;
+  if(process.env.NODE_TEST_CONTEXT&&!this.visionTriage)return null;
+  if(this.visionTriage)return this.visionTriage(device,code,now);
+  const src=this.llmSource();if(!src)return null;
+  return triagePhoneError({serial:device.serial,code,source:src,logFile:path.join(this.dir,'vision-triage.jsonl'),now}).catch(()=>null);
+ }
  async cycle(){
   const now=this.now();
   await this.modelHealth(now);this.save();
+  await this.refreshBehaviorPlan(now);this.save();
   // Save after each step so a stop never repeats a delivered alert or report.
   await this.alerts(now);this.save();
   await this.incidents(now);this.save();

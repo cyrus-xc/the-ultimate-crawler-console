@@ -112,9 +112,12 @@ test('Q1+Q2 preferredDevices prioritizes web for background profile reads and pu
   assert.equal(webSet.daily_cap, 160);
   assert.equal(webSet.hourly_cap, 20);
   assert.equal(webSet.rate.per_hour, 20);
-  assert.equal(oppoSet.daily_cap, 35);
-  assert.equal(oppoSet.hourly_cap, 8);
-  assert.deepEqual(oppoSet.runs['profile.posts'].run, [2, 4]);
+  store.db.prepare('UPDATE device_pacing SET last_brake_at=?, brake_until=? WHERE device_id=?').run(nowRef.v - 3600e3, nowRef.v - 600e3, OPPO);
+  const oppoRec = pacer.settings(OPPO, nowRef.v);
+  assert.equal(oppoSet.daily_cap, 120);
+  assert.equal(oppoRec.daily_cap, 80);
+  assert.equal(oppoRec.hourly_cap, 13);
+  assert.deepEqual(oppoRec.runs['profile.posts'].run, [2, 5]);
   // Web must be awake at 07:43 CST every day
   for (let d = 0; d < 14; d++) {
     const at0743 = localDay(AFTERNOON) + d * DAY + 7 * HOUR + 43 * MIN;

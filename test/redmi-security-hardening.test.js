@@ -28,11 +28,14 @@ test('Q1+Q6 Redmi speed.max clamps persisted pace 1.477 -> 1.0 and probation cap
   store.db.prepare('UPDATE device_pacing SET pace=1.477, pace_since=? WHERE device_id=?').run(now - 3600e3, REDMI);
 
   assert.equal(pacer.pace(REDMI, now), 1.0, 'persisted pace > speed.max must clamp immediately to 1.0');
-  const set = pacer.settings(REDMI);
-  assert.equal(set.daily_cap, 40, '5-day probation daily_cap');
-  assert.equal(set.hourly_cap, 8, '5-day probation hourly_cap');
-  assert.equal(set.rate.per_hour, 12);
-  assert.deepEqual(set.runs['profile.posts'].run, [2, 4]);
+  // Simulate recent brake -> 48h recovery_tier (~80 [68,92], 18/h) applies
+  store.db.prepare('UPDATE device_pacing SET last_brake_at=?, brake_until=? WHERE device_id=?').run(now - 3600e3, now - 600e3, REDMI);
+  const set = pacer.settings(REDMI, now);
+  assert.equal(set.daily_cap, 80, '48h recovery_tier daily_cap (~80)');
+  assert.deepEqual(set.daily_cap_range, [68, 92]);
+  assert.equal(set.hourly_cap, 13, '48h recovery_tier hourly_cap');
+  assert.equal(set.rate.per_hour, 18);
+  assert.deepEqual(set.runs['profile.posts'].run, [2, 5]);
 });
 
 test('Q2 Web->Phone campaign stagger blocks phone campaign read for 45s after a web campaign attempt', (t) => {

@@ -1,0 +1,226 @@
+'use strict';
+// Qwen 3.8FN Anti-Bot Daily Rhythm Planner:
+// Generates persona-shaped, anti-repeat daily caps, hourly activity curves, burst styles,
+// and proactive friction pre-brakes within code-enforced hard bounds from config/pacing.json.
+const fs = require('node:fs');
+const path = require('node:path');
+
+const HOUR = 3600000, DAY = 24 * HOUR, OFFSET = 8 * HOUR;
+const localDay = ms => Math.floor((ms + OFFSET) / DAY) * DAY - OFFSET;
+
+const PERSONAS = {
+  'android:7e9c701e': { name: 'Redmi (阿杰)', profile: 'Shanghai tech worker / night owl; active lunch 12-13 and late evening 20-24 CST, sleeps 05-10' },
+  'android:c7dee0b3': { name: 'OPPO (小满)', profile: 'Shanghai foodie on isolated Unicom IP; active morning 08-10, lunch 12-14, evening 19-23 CST, sleeps 23:30-04:30' },
+  'web:xhs:default': { name: 'Web XHS (林夏)', profile: 'Office worker browsing during daytime breaks 09-18 and evening 19-23 CST, sleeps 02-07' },
+  'web:douyin:default': { name: 'Web Douyin', profile: 'Daytime Shanghai F&B discovery browser 08-19 CST, sleeps 02-07' },
+};
+
+const SYSTEM = `You are an anti-bot human behavior designer for Xiaohongshu / Douyin crawler accounts.
+Given each device's persona, day-of-week, past 3 days' actual item counts, recent friction signals (timeouts, UI warnings, brakes), and strict [min, max] bounds, output a realistic NON-ROBOTIC daily rhythm plan for TODAY.
+Hard rules:
+1. NEVER pick the same daily_cap two days in a row — deliberately vary by at least 6-15% from yesterday's actual count while staying strictly inside [daily_min, daily_max].
+2. If friction_24h >= 2 OR hours_since_brake < 72, set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier between 1.12 and 1.30.
+3. Build a natural 24-hour CST human curve using peak_hours (2-4 active hours) and quiet_hours (2-4 WAKING dip hours like 10-11 or 15-17, NEVER sleep hours!) matching the persona & weekday/weekend.
+Return strict JSON only:
+{
+  "daily_cap": <int inside [daily_min, daily_max]>,
+  "peak_hours": [<int 0..23>, ...],
+  "quiet_hours": [<int waking hour ONLY, never sleep hours>, ...],
+  "burst_style": "short_snappy" | "medium_casual" | "cautious_slow",
+  "gap_multiplier": <float 0.90..1.30>,
+  "friction_prebrake": <boolean>,
+  "reason": "<short English explanation <= 120 chars>"
+}`;
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+function buildHourlyWeights(peakHours = [], quietHours = []) {
+  const weights = Array(24).fill(1.0);
+  for (const h of peakHours || []) {
+    const idx = Number(h);
+    if (Number.isInteger(idx) && idx >= 0 && idx < 24) weights[idx] = 1.28;
+  }
+  for (const h of quietHours || []) {
+    const idx = Number(h);
+    if (Number.isInteger(idx) && idx >= 0 && idx < 24 && weights[idx] === 1.0) weights[idx] = 0.65;
+  }
+  return weights;
+}
+
+function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount = null } = {}) {
+  const lo = Math.min(bounds.daily_min, bounds.daily_max);
+  const hi = Math.max(bounds.daily_min, bounds.daily_max);
+  const mid = Math.round((lo + hi) / 2);
+  let parsed = null;
+  if (typeof answer === 'string' && answer.trim()) {
+    const raw = answer.replace(/```(?:json)?/gi, '');
+    const m = raw.match(/\{[\s\S]*\}/);
+    if (m) { try { parsed = JSON.parse(m[0]); } catch {} }
+  }
+  if (!parsed || !Number.isFinite(Number(parsed.daily_cap))) return null;
+
+  let cap = clamp(Math.round(Number(parsed.daily_cap)), lo, hi);
+  const prebrake = Boolean(parsed.friction_prebrake) || frictionCount >= 3;
+  if (prebrake) {
+    const upperLowThird = Math.round(lo + (hi - lo) * 0.35);
+    cap = Math.min(cap, upperLowThird);
+  }
+  // Enforce anti-repeat variance if model echoed yesterday's exact count
+  if (Number.isFinite(yesterdayCount) && Math.abs(cap - yesterdayCount) < 3 && hi - lo >= 10) {
+    cap = cap + 7 <= hi ? cap + 7 : Math.max(lo, cap - 7);
+  }
+  const style = ['short_snappy', 'medium_casual', 'cautious_slow'].includes(parsed.burst_style)
+    ? parsed.burst_style
+    : (prebrake ? 'cautious_slow' : 'medium_casual');
+  const gMul = clamp(Number.isFinite(Number(parsed.gap_multiplier)) ? Number(parsed.gap_multiplier) : (prebrake ? 1.18 : 1.0), 0.88, 1.30);
+  const peak = Array.isArray(parsed.peak_hours) ? parsed.peak_hours.map(Number).filter(h => Number.isInteger(h) && h >= 0 && h < 24).slice(0, 5) : [];
+  const quiet = Array.isArray(parsed.quiet_hours) ? parsed.quiet_hours.map(Number).filter(h => Number.isInteger(h) && h >= 0 && h < 24).slice(0, 5) : [];
+  return {
+    daily_cap: cap,
+    hourly_weights: buildHourlyWeights(peak, quiet),
+    peak_hours: peak,
+    quiet_hours: quiet,
+    burst_style: style,
+    gap_multiplier: Number(gMul.toFixed(2)),
+    friction_prebrake: prebrake,
+    reason: String(parsed.reason || 'qwen daily anti-bot rhythm').slice(0, 140),
+  };
+}
+
+function collectDeviceTelemetry(db, deviceId, now) {
+  const day = localDay(now);
+  const last3Days = [];
+  for (let i = 1; i <= 3; i++) {
+    const d0 = day - i * DAY, d1 = d0 + DAY;
+    const cnt = db.prepare("SELECT count(*) n FROM attempts WHERE device_id=? AND started>=? AND started<?").get(deviceId, d0, d1)?.n || 0;
+    last3Days.push({ days_ago: i, items: cnt });
+  }
+  const frictionRows = db.prepare(
+    "SELECT error, count(*) n FROM attempts WHERE device_id=? AND state='failed' AND started>=? GROUP BY error"
+  ).all(deviceId, now - DAY);
+  const frictionTotal = frictionRows.reduce((s, r) => s + r.n, 0);
+  let pacingRow = {};
+  try { pacingRow = db.prepare("SELECT last_brake_at, brake_until, reason, count FROM device_pacing WHERE device_id=?").get(deviceId) || {}; } catch {}
+  const brakeRef = Math.max(pacingRow.last_brake_at || 0, pacingRow.brake_until || 0);
+  const hoursSinceBrake = brakeRef > 0 ? Math.round((now - brakeRef) / HOUR) : null;
+  return {
+    today_count_so_far: pacingRow.count || 0,
+    last_3_days: last3Days,
+    friction_24h: frictionTotal,
+    friction_codes: frictionRows.slice(0, 5),
+    hours_since_brake: hoursSinceBrake,
+    last_brake_reason: pacingRow.reason || null,
+  };
+}
+
+function boundsForDevice(pacingCfg, deviceId, hoursSinceBrake) {
+  const isAndroid = deviceId.startsWith('android:');
+  const sec = isAndroid ? pacingCfg?.human_v1?.android : pacingCfg?.human_v1?.web;
+  const dev = sec?.devices?.[deviceId] || {};
+  const rec = dev.recovery_tier;
+  const inRec = Boolean(rec && rec.clean_hours && hoursSinceBrake !== null && hoursSinceBrake < rec.clean_hours);
+  const src = inRec ? rec : dev;
+  const range = Array.isArray(src.daily_cap_range) ? src.daily_cap_range : [src.daily_cap || 80, src.daily_cap || 80];
+  return { daily_min: Math.min(range[0], range[1]), daily_max: Math.max(range[0], range[1]), tier: inRec ? 'recovery' : 'steady' };
+}
+
+const BATCH_SYSTEM = `You are an anti-bot human behavior architect coordinating multiple Xiaohongshu / Douyin crawler accounts.
+Given a list of devices with their personas, weekday, past 3 days' item counts, 24h friction counts, and strict [daily_min, daily_max] bounds, output a realistic NON-ROBOTIC daily rhythm plan for EACH device.
+Hard rules:
+1. NEVER pick the same daily_cap two days in a row — vary by at least 6-15% from yesterday's count while staying strictly inside [daily_min, daily_max].
+2. ANTI-CORRELATE devices: Android phones (Redmi vs OPPO) MUST have DIFFERENT peak_hours, DIFFERENT daily_cap values, varied burst_style, and quiet_hours picked from WAKING dip hours (never sleep hours).
+3. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier in [1.12, 1.30].
+4. Output STRICT JSON ONLY mapping device_id -> plan object:
+{
+  "<device_id>": {
+    "daily_cap": <int>,
+    "peak_hours": [<int 0..23>, ...],
+    "quiet_hours": [<int waking hour ONLY, never sleep hours>, ...],
+    "burst_style": "short_snappy" | "medium_casual" | "cautious_slow",
+    "gap_multiplier": <float 0.90..1.30>,
+    "friction_prebrake": <boolean>,
+    "reason": "<short English explanation <= 110 chars>"
+  }
+}`;
+
+function parseBatchMap(answer) {
+  if (typeof answer !== 'string' || !answer.trim()) return null;
+  const raw = answer.replace(/```(?:json)?/gi, '');
+  const m = raw.match(/\{[\s\S]*\}/);
+  if (!m) return null;
+  try {
+    const obj = JSON.parse(m[0]);
+    return obj && typeof obj === 'object' ? (obj.devices && typeof obj.devices === 'object' ? obj.devices : obj) : null;
+  } catch { return null; }
+}
+
+async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null, deviceIds = Object.keys(PERSONAS), now = Date.now(), force = false } = {}) {
+  const day = localDay(now);
+  let existing = { devices: {} };
+  try { existing = JSON.parse(fs.readFileSync(outFile, 'utf8')); } catch {}
+  const updated = { updated_at: now, devices: { ...(existing.devices || {}) } };
+  const weekday = new Date(now + OFFSET).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
+  const planned = [];
+  const due = [];
+
+  for (const id of deviceIds) {
+    const prev = updated.devices[id];
+    const tel = collectDeviceTelemetry(db, id, now);
+    const bounds = boundsForDevice(pacingCfg, id, tel.hours_since_brake);
+    const needsFrictionRefresh = tel.friction_24h >= 2 && prev && prev.day === day && !prev.friction_prebrake;
+    if (!force && prev && Number(prev.day) === day && !needsFrictionRefresh) continue;
+    if (bounds.daily_min === bounds.daily_max) continue;
+    due.push({
+      id, tel, bounds,
+      payload: {
+        device_id: id,
+        persona: PERSONAS[id] || { name: id, profile: 'general XHS/Douyin account' },
+        weekday, tier: bounds.tier,
+        bounds: { daily_min: bounds.daily_min, daily_max: bounds.daily_max },
+        telemetry: tel,
+      },
+    });
+  }
+
+  if (due.length === 1) {
+    const item = due[0];
+    let answer = null;
+    try { answer = await ask(SYSTEM, JSON.stringify(item.payload), { maxTokens: 350, timeoutMs: 60000 }); } catch { answer = null; }
+    const plan = parseBehaviorAnswer(answer, item.bounds, {
+      frictionCount: item.tel.friction_24h,
+      yesterdayCount: item.tel.last_3_days[0]?.items ?? null,
+    });
+    if (plan) {
+      updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen3.8', ...plan };
+      planned.push({ device_id: item.id, ...updated.devices[item.id] });
+    }
+  } else if (due.length > 1) {
+    // Single batched Qwen call for cross-device anti-correlation (uses only 1 LLM call/day!)
+    let answer = null;
+    try { answer = await ask(BATCH_SYSTEM, JSON.stringify({ weekday, devices: due.map(d => d.payload) }), { maxTokens: 900, timeoutMs: 90000 }); } catch { answer = null; }
+    const map = parseBatchMap(answer) || {};
+    for (const item of due) {
+      const sub = map[item.id];
+      const plan = sub ? parseBehaviorAnswer(JSON.stringify(sub), item.bounds, {
+        frictionCount: item.tel.friction_24h,
+        yesterdayCount: item.tel.last_3_days[0]?.items ?? null,
+      }) : null;
+      if (plan) {
+        updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen3.8', ...plan };
+        planned.push({ device_id: item.id, ...updated.devices[item.id] });
+      }
+    }
+  }
+
+  if (planned.length) {
+    fs.mkdirSync(path.dirname(outFile), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(outFile + '.tmp', JSON.stringify(updated, null, 2), { mode: 0o600 });
+    fs.renameSync(outFile + '.tmp', outFile);
+    if (historyFile) {
+      for (const p of planned) fs.appendFileSync(historyFile, JSON.stringify({ at: now, ...p }) + '\n', { mode: 0o600 });
+    }
+  }
+  return { planned, total: Object.keys(updated.devices).length };
+}
+
+module.exports = { SYSTEM, PERSONAS, parseBehaviorAnswer, buildHourlyWeights, collectDeviceTelemetry, boundsForDevice, planDailyRhythm };

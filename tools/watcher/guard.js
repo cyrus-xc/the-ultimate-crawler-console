@@ -118,7 +118,14 @@ class Guard {
  perHour(id,now=this.w.now()){
   const a=this.pacer?.profile?.android;
   const prob=id&&a?.probation?.[id]&&now<Date.parse(a.probation[id].until)?a.probation[id]:null;
-  return prob?.rate?.per_hour||a?.devices?.[id]?.rate?.per_hour||a?.rate?.per_hour||this.rules.profile_cap_per_pace;
+  const rec=a?.devices?.[id]?.recovery_tier;
+  let inRec=false;
+  if(rec?.clean_hours&&this.w.has('device_pacing')){
+   const r=this.w.db.prepare('SELECT last_brake_at,brake_until FROM device_pacing WHERE device_id=?').get(id);
+   const ref=Math.max(r?.last_brake_at||0,r?.brake_until||0);
+   if(ref>0&&now-ref<rec.clean_hours*HOUR)inRec=true;
+  }
+  return (inRec?rec?.rate?.per_hour:null)||prob?.rate?.per_hour||a?.devices?.[id]?.rate?.per_hour||a?.rate?.per_hour||this.rules.profile_cap_per_pace;
  }
  // The phone's current service cap and the deep-link burst limit derived from it.
  limits(id,now=this.w.now()){const pace=this.pace(id),perHour=this.perHour(id,now);

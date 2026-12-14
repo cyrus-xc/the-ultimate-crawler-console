@@ -509,23 +509,23 @@ test('a list end that does not move is given time to load before the next scroll
 // page was fixed; a live OPPO search passed on 12-06 07:40 and it searches again.
 test('each phone has its own day/hour caps and excluded operations; probation lowers them further',t=>{
  const live=profile.android.devices;
- assert.equal(live[REDMI].daily_cap,200,'the live config caps the Redmi at 200 a day');
+ assert.equal(live[REDMI].daily_cap,120,'the live config caps the Redmi steady-state at 120 (randomized [102,138])');
  assert.equal(live[ONEPLUS].daily_cap,120,'and OPPO at 120');
  assert.equal(live[ONEPLUS].exclude_ops,undefined,'OPPO searches again');
  const f=pacing(t,afternoon,{devices:live});
- assert.equal(f.pacer.settings(REDMI).daily_cap,200);assert.equal(f.pacer.settings(ONEPLUS).daily_cap,120);
- assert.equal(f.pacer.settings(ONEPLUS).hourly_cap,40);assert.equal(f.pacer.settings('web:xhs:default').daily_cap,100,'web keeps its own');
+ assert.equal(f.pacer.settings(REDMI).daily_cap,120);assert.equal(f.pacer.settings(ONEPLUS).daily_cap,120);
+ assert.equal(f.pacer.settings(ONEPLUS).hourly_cap,18);assert.equal(f.pacer.settings('web:xhs:default').daily_cap,100,'web keeps its own');
  assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),false);assert.equal(f.pacer.excludes(REDMI,'search.posts'),false);
  // A device's excluded operation (how OPPO was held back) still works.
  const held=pacing(t,afternoon,{devices:{...live,[ONEPLUS]:{...live[ONEPLUS],exclude_ops:['search.posts']}}});
  assert.equal(held.pacer.excludes(ONEPLUS,'search.posts'),true);assert.equal(held.pacer.excludes(ONEPLUS,'profile.posts'),false);
  assert.equal(held.pacer.excludes(ONEPLUS,'search.posts',undefined,{pinned:true}),false,'a request pinned to the device (a test of the fix) still runs');
- for(let i=0;i<200;i++)f.pacer.started(REDMI,'profile.posts');
- assert.equal(f.pacer.state(REDMI).state,'daily_cap','200 a day at most');
+ for(let i=0;i<140;i++)f.pacer.started(REDMI,'profile.posts');
+ assert.equal(f.pacer.state(REDMI).state,'daily_cap','hits randomized daily cap (<=138)');
  const until=new Date(afternoon+DAY).toISOString();
  const g=pacing(t,afternoon,{devices:live,probation:{[REDMI]:{until,daily_cap:50}}});
  assert.equal(g.pacer.settings(REDMI).daily_cap,50,'probation is lower still');
- g.at(afternoon+DAY+MIN);assert.equal(g.pacer.settings(REDMI).daily_cap,200,'then the device cap again');
+ g.at(afternoon+DAY+MIN);assert.equal(g.pacer.settings(REDMI).daily_cap,120,'then the device cap again');
 });
 
 // 12-06: OPPO searches again, but fewer than the Redmi until it has been clean

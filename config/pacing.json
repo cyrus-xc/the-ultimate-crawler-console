@@ -111,8 +111,8 @@
       },
       "devices": {
         "android:7e9c701e": {
-          "daily_cap": 200,
-          "hourly_cap": 16,
+          "daily_cap": 120,
+          "hourly_cap": 18,
           "speed": {
             "max": 1.0
           },
@@ -149,18 +149,72 @@
               ]
             }
           },
-          "why": "2026-12-12 steady-state cap after 12-11 Security Restrictions: lock speed.max=1.0, hourly_cap=16, profile rate 24/h, run 3-6 to prevent 50+/evening bursts"
+          "why": "2026-12-15 Qwen-randomized anti-bot pacing: 48h recovery [68,92] (avg 80) -> auto-promote to [102,138] (avg 120) with hourly jitter [10,16]->[14,22]",
+          "daily_cap_range": [
+            102,
+            138
+          ],
+          "hourly_cap_range": [
+            14,
+            22
+          ],
+          "recovery_tier": {
+            "clean_hours": 48,
+            "daily_cap": 80,
+            "daily_cap_range": [
+              68,
+              92
+            ],
+            "hourly_cap": 13,
+            "hourly_cap_range": [
+              10,
+              16
+            ],
+            "rate": {
+              "ops": [
+                "profile.get",
+                "profile.posts"
+              ],
+              "per_hour": 18,
+              "spread": [
+                0.5,
+                1.8
+              ]
+            },
+            "runs": {
+              "profile.posts": {
+                "run": [
+                  2,
+                  5
+                ],
+                "break_s": [
+                  120,
+                  240
+                ]
+              },
+              "profile.get": {
+                "run": [
+                  2,
+                  5
+                ],
+                "break_s": [
+                  120,
+                  240
+                ]
+              }
+            }
+          }
         },
         "android:c7dee0b3": {
           "daily_cap": 120,
-          "hourly_cap": 40,
+          "hourly_cap": 18,
           "op_caps": {
             "search.posts": {
               "daily": 4,
               "hourly": 2
             }
           },
-          "why": "steady-state caps (120/day, 40/h); active 5-day trust recovery lives under android.probation through 2026-12-16 CST",
+          "why": "2026-12-15 Qwen-randomized anti-bot pacing: 48h recovery [68,92] (avg 80) -> auto-promote to [102,138] (avg 120) with hourly jitter [10,16]->[14,22]",
           "speed": {
             "max": 1.0
           },
@@ -195,6 +249,60 @@
                 120,
                 240
               ]
+            }
+          },
+          "daily_cap_range": [
+            102,
+            138
+          ],
+          "hourly_cap_range": [
+            14,
+            22
+          ],
+          "recovery_tier": {
+            "clean_hours": 48,
+            "daily_cap": 80,
+            "daily_cap_range": [
+              68,
+              92
+            ],
+            "hourly_cap": 13,
+            "hourly_cap_range": [
+              10,
+              16
+            ],
+            "rate": {
+              "ops": [
+                "profile.get",
+                "profile.posts"
+              ],
+              "per_hour": 18,
+              "spread": [
+                0.5,
+                1.8
+              ]
+            },
+            "runs": {
+              "profile.posts": {
+                "run": [
+                  2,
+                  5
+                ],
+                "break_s": [
+                  120,
+                  240
+                ]
+              },
+              "profile.get": {
+                "run": [
+                  2,
+                  5
+                ],
+                "break_s": [
+                  120,
+                  240
+                ]
+              }
             }
           }
         }
@@ -202,41 +310,6 @@
       "probation": {
         "android:c7dee0b3": {
           "until": "2026-12-23T05:00:00+08:00",
-          "daily_cap": 35,
-          "hourly_cap": 8,
-          "rate": {
-            "ops": [
-              "profile.get",
-              "profile.posts"
-            ],
-            "per_hour": 12,
-            "spread": [
-              0.6,
-              1.8
-            ]
-          },
-          "runs": {
-            "profile.posts": {
-              "run": [
-                2,
-                4
-              ],
-              "break_s": [
-                120,
-                240
-              ]
-            },
-            "profile.get": {
-              "run": [
-                2,
-                4
-              ],
-              "break_s": [
-                120,
-                240
-              ]
-            }
-          },
           "op_caps": {
             "search.posts": {
               "daily": 2,
@@ -257,43 +330,8 @@
         },
         "android:7e9c701e": {
           "until": "2026-12-17T23:59:59+08:00",
-          "daily_cap": 40,
-          "hourly_cap": 8,
           "speed": {
             "max": 1.0
-          },
-          "rate": {
-            "ops": [
-              "profile.get",
-              "profile.posts"
-            ],
-            "per_hour": 12,
-            "spread": [
-              0.6,
-              1.8
-            ]
-          },
-          "runs": {
-            "profile.posts": {
-              "run": [
-                2,
-                4
-              ],
-              "break_s": [
-                120,
-                240
-              ]
-            },
-            "profile.get": {
-              "run": [
-                2,
-                4
-              ],
-              "break_s": [
-                120,
-                240
-              ]
-            }
           },
           "op_caps": {
             "search.posts": {
@@ -352,7 +390,15 @@
               1.6
             ]
           },
-          "why": "2026-12-12: fast web (1-3s/profile, 0 detections) absorbs normal+background profile reads (160/day, 20/h; reserve 10 campaign + 30 normal unchanged -> 120 background)"
+          "why": "2026-12-12: fast web (1-3s/profile, 0 detections) absorbs normal+background profile reads (160/day, 20/h; reserve 10 campaign + 30 normal unchanged -> 120 background)",
+          "daily_cap_range": [
+            142,
+            176
+          ],
+          "hourly_cap_range": [
+            16,
+            24
+          ]
         },
         "web:douyin:default": {
           "why": "2026-12-14 Day-1 tune (37/37 100% ok): 68/day, 10/h, 3 searches/h so am/pm 3-sort discovery and 3x10 stale refreshes all fit cleanly with 02:00-07:00 CST sleep.",
@@ -387,7 +433,15 @@
                 16
               ]
             }
-          }
+          },
+          "daily_cap_range": [
+            58,
+            76
+          ],
+          "hourly_cap_range": [
+            8,
+            12
+          ]
         }
       },
       "op_caps": {
