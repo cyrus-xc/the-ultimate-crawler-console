@@ -141,3 +141,75 @@ test('restoreProfile tolerates ~5s cold-start profile hydration and PROFILE_REST
   assert.equal(uiCalls, 7);
   assert.ok(waits.includes(1000), 'restoreProfile waits 1000ms per retry for cold-start hydration');
 });
+
+test('Q1 watcher auto-recovers web device on transient ECONNRESET (max 2/day) and refuses auth/captcha errors', async () => {
+  const MIN = 60000;
+  const now = Date.parse('2026-12-14T08:00:00+08:00');
+  const store = new Store(':memory:', { now: () => now });
+  store.register({ id: 'web:xhs:default', kind: 'web', capabilities: [{ platform: 'xiaohongshu', operation: 'profile.posts' }] });
+  store.db.prepare("UPDATE devices SET health='unavailable' WHERE id='web:xhs:default'").run();
+  store.db.prepare("INSERT INTO requests(id,scope,key,hash,payload,state,created,updated,queued_at) VALUES (?,?,?,?,?,?,?,?,?)")
+    .run('rw1', 'pipeline', 'kw1', 'hw1', JSON.stringify({ platform: 'xiaohongshu', operation: 'profile.posts' }), 'failed', now - 5 * MIN, now - 1 * MIN, now - 5 * MIN);
+  store.db.prepare("INSERT INTO units(id,request_id,target,state) VALUES (?,?,?,?)").run('uw1', 'rw1', '{}', 'failed');
+  store.db.prepare("INSERT INTO attempts(id,unit_id,device_id,state,error,started,finished) VALUES (?,?,?,?,?,?,?)")
+    .run('aw1', 'uw1', 'web:xhs:default', 'failed', JSON.stringify({ code: 'ECONNRESET', scope: 'device' }), now - 2 * MIN, now - 1 * MIN);
+
+  const sent = [], recovered = [];
+  const w = Object.create(Watcher.prototype);
+  w.db = store.db;
+  w.now = () => now;
+  w.repairRetryMs = 0;
+  w.state = { alerts: {}, fixes: {}, webFixes: {}, disconnected: {}, nonAndroidDown: {}, proxyCheck: {}, model: { up: false } };
+  w.has = name => !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+  w.save = () => {};
+  w.append = () => {};
+  w.journal = () => {};
+  w.feishu = async msg => { sent.push(msg); return true; };
+  w.recoverWeb = async (id, code) => { recovered.push({ id, code }); return { ok: true }; };
+
+  await w.alerts(now);
+  assert.deepEqual(recovered, [{ id: 'web:xhs:default', code: 'ECONNRESET' }]);
+  assert.equal(w.state.webFixes['web:xhs:default'].n, 1);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /web transient.*ECONNRESET.*back to work \(1\/2 today\)/);
+
+  store.db.prepare("INSERT INTO attempts(id,unit_id,device_id,state,error,started,finished) VALUES (?,?,?,?,?,?,?)")
+    .run('aw2', 'uw1', 'web:xhs:default', 'failed', JSON.stringify({ code: 'VERIFICATION_REQUIRED', scope: 'platform' }), now + 1000, now + 2000);
+  assert.equal(w.webFixPlan({ id: 'web:xhs:default', kind: 'web', health: 'unavailable', quarantined: 0 }, now + 3000), null);
+  store.close();
+});
+
+test('Q2 watcher retries REPAIR_UNREACHABLE once and defers without consuming daily fix quota or firing SELF_FIX_FAILED', async () => {
+  const MIN = 60000;
+  const now = Date.parse('2026-12-14T09:05:00+08:00');
+  const store = new Store(':memory:', { now: () => now });
+  store.register({ id: 'android:c7dee0b3', kind: 'android', serial: 'c7dee0b3', capabilities: [{ platform: 'xiaohongshu', operation: 'profile.posts' }] });
+  store.db.prepare("UPDATE devices SET health='unavailable' WHERE id='android:c7dee0b3'").run();
+  store.db.prepare("INSERT INTO requests(id,scope,key,hash,payload,state,created,updated,queued_at) VALUES (?,?,?,?,?,?,?,?,?)")
+    .run('ra1', 'pipeline', 'ka1', 'ha1', JSON.stringify({ platform: 'xiaohongshu', operation: 'profile.posts' }), 'failed', now - 10 * MIN, now - 6 * MIN, now - 10 * MIN);
+  store.db.prepare("INSERT INTO units(id,request_id,target,state) VALUES (?,?,?,?)").run('ua1', 'ra1', '{}', 'failed');
+  store.db.prepare("INSERT INTO attempts(id,unit_id,device_id,state,error,started,finished) VALUES (?,?,?,?,?,?,?)")
+    .run('aa1', 'ua1', 'android:c7dee0b3', 'failed', JSON.stringify({ code: 'PROFILE_RESTORE_UNCONFIRMED', scope: 'device' }), now - 7 * MIN, now - 6 * MIN);
+
+  const sent = [];
+  let repairCalls = 0;
+  const w = Object.create(Watcher.prototype);
+  w.db = store.db;
+  w.now = () => now;
+  w.repairRetryMs = 0;
+  w.state = { alerts: {}, fixes: {}, disconnected: {}, nonAndroidDown: {}, proxyCheck: {}, model: { up: false } };
+  w.has = name => !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+  w.save = () => {};
+  w.append = () => {};
+  w.journal = () => {};
+  w.decide = async () => null;
+  w.proxyProbe = async () => ({ configured: true, ok: true, reason: null });
+  w.feishu = async msg => { sent.push(msg); return true; };
+  w.repair = async () => { repairCalls++; return { ok: false, code: 'REPAIR_UNREACHABLE' }; };
+
+  await w.alerts(now);
+  assert.equal(repairCalls, 2, 'must retry REPAIR_UNREACHABLE once before deferring');
+  assert.equal(w.state.fixes['android:c7dee0b3'], undefined, 'must NOT consume daily self-fix quota on REPAIR_UNREACHABLE');
+  assert.equal(sent.length, 0, 'must NOT fire SELF_FIX_FAILED alert on transient service restart race');
+  store.close();
+});

@@ -32,7 +32,8 @@ const config=require('../settings');
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const localDay=ms=>Math.floor((ms+OFFSET)/DAY)*DAY-OFFSET;
 const stamp=ms=>new Date(ms+OFFSET).toISOString().slice(0,16).replace('T',' ');
-const AGENT='crawler',FIX_PER_DAY=3,LLM_PER_HOUR=6;
+const AGENT='crawler',FIX_PER_DAY=3,WEB_FIX_PER_DAY=2,LLM_PER_HOUR=6;
+const WEB_SELF_FIX=new Set(['ECONNRESET','ETIMEDOUT','ECONNREFUSED','CRAWLER_TIMEOUT']);
 // Feishu readers know the phones by name, and must see who decided: the local
 // model, or the fixed rule while it gives no usable answer.
 const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web','web:douyin:default':'Douyin web','web:bili:default':'Bilibili web','web:youtube:default':'YouTube web','headless:bili':'Bilibili headless','headless:youtube':'YouTube headless'};
@@ -174,6 +175,31 @@ class Watcher {
    return res.ok&&body.health==='ready'?{ok:true}:{ok:false,code:body.code||body.error||'HTTP_'+res.status};
   }catch(error){return {ok:false,code:error.name==='TimeoutError'?'REPAIR_TIMEOUT':'REPAIR_UNREACHABLE'};}
  }
+ async recoverWeb(id,code){
+  const service=this.service();if(!service)return {ok:false,code:'SERVICE_UNCONFIGURED'};
+  try{
+   const res=await this.fetchImpl(service.url.replace(/\/$/,'')+'/v1/devices/'+encodeURIComponent(id)+'/recover',{method:'POST',
+    headers:{Authorization:'Bearer '+service.token,'Content-Type':'application/json'},
+    body:JSON.stringify({confirmed:true,by:'crawler-watcher',reason:'transient_'+String(code||'socket').toLowerCase()}),
+    signal:AbortSignal.timeout(30000)});
+   const body=await res.json().catch(()=>({}));
+   return res.ok&&(body.recovered||body.device?.health==='ready')?{ok:true}:{ok:false,code:body.code||body.error||'HTTP_'+res.status};
+  }catch(error){return {ok:false,code:error.name==='TimeoutError'?'REPAIR_TIMEOUT':'REPAIR_UNREACHABLE'};}
+ }
+ webFixPlan(d,now){
+  if(d.kind!=='web'||d.health!=='unavailable'||d.quarantined)return null;
+  if(this.has('accounts')){
+   const acc=this.db.prepare('SELECT auth_state FROM accounts WHERE device_id=?').get(d.id);
+   if(acc&&BAD_ACCOUNT_AUTH.has(acc.auth_state))return null;
+  }
+  const last=this.db.prepare("SELECT rowid seq,state,error FROM attempts WHERE device_id=? AND finished IS NOT NULL AND NOT (state='failed' AND coalesce(json_extract(error,'$.scope'),'')='item') ORDER BY rowid DESC LIMIT 1").get(d.id);
+  if(!last||last.state!=='failed')return null;
+  let code=null;try{code=JSON.parse(last.error)?.code||null;}catch{}
+  if(!code||!WEB_SELF_FIX.has(code)||DETECTION.has(code))return null;
+  const day=localDay(now),prev=this.state.webFixes?.[d.id],fixes=prev&&prev.day===day?prev:{day,n:0,lastSeq:0};
+  if(fixes.lastSeq===last.seq||fixes.n>=WEB_FIX_PER_DAY)return null;
+  return {seq:last.seq,code,fixes};
+ }
  // Decide for one unavailable phone: rest, fix now, or alert a person.
  fixPlan(d,now){
   // A failure of one keyword/profile (scope "item") says nothing about the
@@ -236,7 +262,16 @@ class Watcher {
    const [lo,hi]=operator.REST_MIN,r=await this.guard.rest(d.id,lo+seq%(hi-lo+1),['OPERATOR_REST'],now);
    if(r.ok)minutes=r.minutes;else restError=r.code;
   }
-  const result=await this.repair(d.id);
+  let result=await this.repair(d.id);
+  if(!result.ok&&result.code==='REPAIR_UNREACHABLE'){
+   const waitMs=this.repairRetryMs??5000;
+   if(waitMs>0)await new Promise(r=>setTimeout(r,waitMs));
+   result=await this.repair(d.id);
+  }
+  if(!result.ok&&result.code==='REPAIR_UNREACHABLE'){
+   this.journal(`자가 수정 보류 · ${d.id}`,`- 원인 ${code}\n- 크롤러 서비스 일시 미응답(REPAIR_UNREACHABLE)으로 다음 주기에 재시도 (오늘 횟수 ${fixes.n}/${FIX_PER_DAY} 유지)`);
+   return 'deferred';
+  }
   this.state.fixes[d.id]={day:fixes.day,n:fixes.n+1,lastSeq:seq,lastResult:result.ok?'repaired':result.code};
   this.save();
   const record={agent:AGENT,at:this.now(),device:d.id,self_fix:code,ok:result.ok,result:result.code||'ready',fixes_today:fixes.n+1,
@@ -246,6 +281,27 @@ class Watcher {
   await this.feishu(`Crawler auto-fix by ${decision?this.modelName:'the fixed rule (the local model gave no usable answer)'}: ${nameOf(d.id)} after ${code} -> `+
    `${!result.ok?'still down: '+record.result:minutes?`rests ${minutes} min, then back to work`:'back to work'} (${record.fixes_today}/${FIX_PER_DAY} today)`+
    (decision?`\nWhy: ${decision.why}`:'')+(decision?.code_change?`\nOur code to look at: ${decision.code_change}`:''));
+  return result.ok;
+ }
+ async selfFixWeb(d,plan,now){
+  const {seq,code,fixes}=plan;
+  let result=await this.recoverWeb(d.id,code);
+  if(!result.ok&&result.code==='REPAIR_UNREACHABLE'){
+   const waitMs=this.repairRetryMs??5000;
+   if(waitMs>0)await new Promise(r=>setTimeout(r,waitMs));
+   result=await this.recoverWeb(d.id,code);
+  }
+  if(!result.ok&&result.code==='REPAIR_UNREACHABLE'){
+   this.journal(`웹 자가 수정 보류 · ${d.id}`,`- 원인 ${code}\n- 크롤러 서비스 일시 미응답(REPAIR_UNREACHABLE)으로 다음 주기에 재시도 (오늘 횟수 ${fixes.n}/${WEB_FIX_PER_DAY} 유지)`);
+   return 'deferred';
+  }
+  const store=(this.state.webFixes??={});
+  store[d.id]={day:fixes.day,n:fixes.n+1,lastSeq:seq,lastResult:result.ok?'recovered':result.code};
+  this.save();
+  const record={agent:AGENT,at:this.now(),device:d.id,self_fix:code,ok:result.ok,result:result.code||'ready',fixes_today:fixes.n+1,decided_by:'rule',action:'recover_web'};
+  this.append('digests.jsonl',JSON.stringify(record)+'\n');
+  this.journal(`웹 자가 수정 ${result.ok?'성공':'실패'} · ${d.id}`,`- 원인 ${code} (비-인증 일시 오류)\n- 결과 ${record.result}, 오늘 ${record.fixes_today}/${WEB_FIX_PER_DAY}회`);
+  await this.feishu(`Crawler auto-fix (web transient): ${nameOf(d.id)} after ${code} -> ${result.ok?'back to work':'still down: '+record.result} (${record.fixes_today}/${WEB_FIX_PER_DAY} today)`);
   return result.ok;
  }
 
@@ -270,7 +326,7 @@ class Watcher {
     else if(plan.fix){
     const pchk=await this.checkPhoneProxy(d,now,{code:plan.fix.code,force:true});
     if(pchk&&!pchk.ok)codes.push('PHONE_PROXY_UNREACHABLE:'+pchk.reason);
-    else if(!await this.selfFix(d,plan.fix,now))codes.push('SELF_FIX_FAILED:'+plan.fix.code);
+    else{const r=await this.selfFix(d,plan.fix,now);if(r===false)codes.push('SELF_FIX_FAILED:'+plan.fix.code);}
    }
    }
    // Not seen by adb at all (unplugged, off, or USB switched away from file
@@ -296,8 +352,13 @@ class Watcher {
    const faultVals=Object.values(faults);
    if(faultVals.length){wanted[d.id]='DEVICE_FAULT:'+faultVals[0];delete downSince[d.id];}
    else if(d.quarantined||d.health!=='ready'){
-    downSince[d.id]??=now;
-    if(now-downSince[d.id]>=15*MIN)wanted[d.id]='DEVICE_DOWN:'+(d.quarantined?'quarantined':d.health);
+    const wplan=this.webFixPlan(d,now);
+    const fixed=wplan?await this.selfFixWeb(d,wplan,now):false;
+    if(fixed===true){delete downSince[d.id];}
+    else if(fixed!=='deferred'){
+     downSince[d.id]??=now;
+     if(now-downSince[d.id]>=15*MIN)wanted[d.id]='DEVICE_DOWN:'+(d.quarantined?'quarantined':d.health);
+    }
    }else delete downSince[d.id];
   }
   if(this.has('accounts')){
@@ -558,4 +619,4 @@ if(require.main===module){
  watcher.run({onError:e=>process.stderr.write('[watcher] '+(e.code||e.message)+'\n')})
   .then(()=>process.exit(0),e=>{process.stderr.write(String(e)+'\n');process.exit(1);});
 }
-module.exports={Watcher,DETECTION,SELF_FIX,explainAlert};
+module.exports={Watcher,DETECTION,SELF_FIX,WEB_SELF_FIX,explainAlert};
