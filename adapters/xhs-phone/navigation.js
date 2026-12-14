@@ -458,10 +458,10 @@ class XhsNavigation {
 
   async restoreProfile(userId){
     await this.openProfile(userId);
-    for(let attempt=0;attempt<3;attempt++){
+    for(let attempt=0;attempt<8;attempt++){
       // UI establishes the page type; the capture validates the requested UID.
       if(isProfileUi(await this.ui()))return;
-      if(attempt<2)await this.adb.wait(350);
+      if(attempt<7)await this.adb.wait(1000);
     }
     failed('PROFILE_RESTORE_UNCONFIRMED');
   }

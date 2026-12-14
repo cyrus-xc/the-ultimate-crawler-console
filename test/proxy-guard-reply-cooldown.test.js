@@ -115,3 +115,29 @@ test('Q1 watcher proactive 15-min check alerts PHONE_PROXY_UNREACHABLE only afte
   assert.match(sent[0], /PHONE_PROXY_UNREACHABLE:SINGBOX_NOT_RUNNING/);
   store.close();
 });
+
+test('restoreProfile tolerates ~5s cold-start profile hydration and PROFILE_RESTORE_UNCONFIRMED is self-fixable with proxy guard', async () => {
+  const { XhsNavigation } = require('../adapters/xhs-phone/navigation');
+  const { SELF_FIX } = require('../tools/watcher/watcher');
+  const { NETWORK_SUSPECT_CODES } = require('../tools/watcher/phone_proxy');
+
+  assert.equal(SELF_FIX.has('PROFILE_RESTORE_UNCONFIRMED'), true);
+  assert.equal(NETWORK_SUSPECT_CODES.has('PROFILE_RESTORE_UNCONFIRMED'), true);
+
+  let uiCalls = 0;
+  const waits = [];
+  const adb = {
+    shell: async () => '',
+    wait: async ms => { waits.push(ms); },
+    ui: async () => {
+      uiCalls++;
+      // openProfile() does 1 ui(), then cold-start finishes on 6th restoreProfile ui() (~5s)
+      if (uiCalls < 7) return [{ text: '首页' }];
+      return [{ text: '笔记' }, { text: '粉丝' }, { text: '小红书号：KenzoQ13' }];
+    },
+  };
+  const nav = new XhsNavigation(adb, { guard: async () => {}, random: () => 0.5 });
+  await nav.restoreProfile('a'.repeat(24));
+  assert.equal(uiCalls, 7);
+  assert.ok(waits.includes(1000), 'restoreProfile waits 1000ms per retry for cold-start hydration');
+});

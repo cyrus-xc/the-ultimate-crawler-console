@@ -36,7 +36,7 @@ const REPAIRABLE_UI_CODES=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RES
   'ADB_COMMAND_UNSUPPORTED',
   // The computer's clipboard helper port was taken for a moment (OPPO 12-10 05:32): a host-side
   // conflict, not the phone. The next unit binds it again and fails the same way if it is still taken.
-  'CLIPBOARD_PORT_BUSY']);
+  'CLIPBOARD_PORT_BUSY','PROFILE_RESTORE_UNCONFIRMED']);
 // An App or observer that ended: nothing to do with the item being read.
 const APP_ENDED_CODES=new Set(['APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED']);
 // A search results page whose filter or sort controls are missing.
