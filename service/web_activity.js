@@ -13,6 +13,10 @@ const {seeded}=require('./pacer');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const localDay=now=>Math.floor((now+OFFSET)/DAY)*DAY-OFFSET;
+// Activity day rolls at 04:00 CST so late-night active windows (e.g. 21:00-25:00)
+// count 00:00-01:00 sends toward that evening instead of consuming the next day's quota.
+const ACTIVITY_DAY_START=4*HOUR;
+const activityDay=now=>localDay(now-ACTIVITY_DAY_START)+ACTIVITY_DAY_START;
 const OWNER='local:web-activity',FOLLOW_TTL=2*DAY;
 // topics: a phone reads topic suggestions and view counts in the note editor
 // (read only, never published), so it needs no person's approval.
@@ -167,13 +171,19 @@ class WebActivity {
  }
  saveThread(deviceId,thread){
   const prev=this.store.db.prepare('SELECT * FROM dm_threads WHERE device_id=? AND user_id=?').get(deviceId,thread.user_id);
-  const messages=thread.messages||JSON.parse(prev?.messages||'[]');
-  const inbound=messages.filter(m=>m.dir==='in').length,before=JSON.parse(prev?.messages||'[]').filter(m=>m.dir==='in').length;
-  const lastIn=inbound>before?this.now():prev?.last_in_at??null;
+  const prevMsgs=JSON.parse(prev?.messages||'[]');
+  const messages=thread.messages||prevMsgs;
+  const inNow=messages.filter(m=>m.dir==='in'),inBefore=prevMsgs.filter(m=>m.dir==='in');
+  const lastNow=inNow[inNow.length-1],lastBefore=inBefore[inBefore.length-1];
+  const newestAt=Math.max(0,...inNow.map(m=>Number(m.at)||0));
+  const prevAt=Math.max(0,...inBefore.map(m=>Number(m.at)||0));
+  const textChanged=Boolean(lastNow?.text&&lastNow.text!==lastBefore?.text&&(!prev?.last_in_at||!lastNow.at||Number(lastNow.at)>=prev.last_in_at-60000));
+  const newInbound=inNow.length>inBefore.length||(inNow.length>0&&(newestAt>prevAt||textChanged));
+  const lastIn=newInbound?Math.max(this.now(),newestAt):prev?.last_in_at??(inNow.length?newestAt||this.now():null);
   this.store.db.prepare(`INSERT INTO dm_threads(device_id,user_id,nickname,profile_url,messages,last_in_at,checked_at) VALUES (?,?,?,?,?,?,?)
    ON CONFLICT(device_id,user_id) DO UPDATE SET nickname=excluded.nickname,profile_url=coalesce(excluded.profile_url,profile_url),messages=excluded.messages,last_in_at=excluded.last_in_at,checked_at=excluded.checked_at`)
    .run(deviceId,thread.user_id,thread.nickname||prev?.nickname||null,thread.profile_url||prev?.profile_url||null,JSON.stringify(messages),lastIn,this.now());
-  if(inbound>before){
+  if(newInbound){
    // The creator wrote again: no longer silent, and a new reply to read.
    this.store.db.prepare(`UPDATE dm_threads SET status=NULL,status_at=NULL WHERE user_id=? AND status='no_response'`).run(thread.user_id);
    this.store.event(null,'dm.replied',{device_id:deviceId,user_id:thread.user_id,nickname:thread.nickname});
@@ -226,7 +236,7 @@ class WebActivity {
  }
  // ---- execution inside pacing breaks ----
  due(deviceId,now,{phone=false}={}){
-  const day=localDay(now);
+  const day=localDay(now),actDay=activityDay(now);
   // Follows past their notice window count as approved by silence.
   // Follows not run within FOLLOW_TTL expire, so stale proposals never pile up.
   this.store.db.prepare(`UPDATE activities SET state='expired',done_at=? WHERE kind='follow' AND state='proposed' AND created<=?`).run(now,now-FOLLOW_TTL);
@@ -286,7 +296,7 @@ class WebActivity {
    if(p)return {kind:'post',activity:this.get(p.id)};
   }
   // Opening messages 1-3 days (drawn per creator) after the follow; deferred above if within dm_crawl_cooldown_min.
-  if(active&&!crawlCooling&&this.allows(deviceId,'dm')&&done('dm',day).n<this.target(deviceId,'dm',day)&&spaced('dm')){
+  if(active&&!crawlCooling&&this.allows(deviceId,'dm')&&done('dm',actDay).n<this.target(deviceId,'dm',actDay)&&spaced('dm')){
    const [d0,d1]=this.plan.dm_after_days||[1,3];
    for(const row of this.store.db.prepare(`SELECT id FROM activities WHERE kind='dm' AND device_id=? AND state='approved' AND json_extract(payload,'$.reply') IS NULL ORDER BY id`).all(deviceId)){
     const m=this.get(row.id),uid=m.payload.user_id;
@@ -295,9 +305,9 @@ class WebActivity {
     if(followed&&now-followed.done_at>=(d0+seeded('dm:'+uid)*(d1-d0))*DAY)return {kind:'dm',activity:m};
    }
   }
-  const follows=done('follow',day);
+  const follows=done('follow',actDay);
   const planned=!!this.settingsFor(deviceId);
-  const followCap=planned?this.target(deviceId,'follow',day):this.followsPerDay;
+  const followCap=planned?this.target(deviceId,'follow',actDay):this.followsPerDay;
   if(active&&follows.n<followCap&&(planned?spaced('follow'):(!follows.last||now-follows.last>=this.followGapMs))){
    const f=first('follow');
    if(f)return {kind:'follow',activity:this.get(f.id)};
@@ -390,16 +400,31 @@ class WebActivity {
      this.store.event(null,'activity.browsed',{device_id:device.id,...data,ms:this.now()-started});
     }else if(job.kind==='inbox'){
      const {threads=[]}=await call('/inbox',{})||{};
-     const known=new Map(this.store.db.prepare('SELECT user_id,nickname FROM dm_threads WHERE device_id=?').all(device.id).map(t=>[t.nickname,t.user_id]));
+     const rows=this.store.db.prepare('SELECT user_id,nickname FROM dm_threads WHERE device_id=?').all(device.id);
+     const knownByUid=new Set(rows.map(t=>t.user_id).filter(Boolean));
+     const knownByNick=new Map(rows.filter(t=>t.nickname).map(t=>[t.nickname,t.user_id]));
+     const norm=s=>String(s||'').replace(/\s+/g,' ').trim();
+     const knownByNorm=new Map(),dupNorm=new Set();
+     for(const r of rows){
+      const k=norm(r.nickname);if(!k)continue;
+      if(knownByNorm.has(k)){knownByNorm.delete(k);dupNorm.add(k);}
+      else if(!dupNorm.has(k))knownByNorm.set(k,r.user_id);
+     }
+     const unmatchedUnread=[];
      for(const t of threads){
-      const uid=t.user_id||known.get(t.nickname);
-      if(!uid||!t.unread)continue;
+      if(!t.unread)continue;
+      const uid=(t.user_id&&knownByUid.has(t.user_id)?t.user_id:null)||t.user_id||knownByNick.get(t.nickname)||knownByNorm.get(norm(t.nickname));
+      if(!uid){
+       if(unmatchedUnread.length<5)unmatchedUnread.push(String(t.nickname||'unknown').slice(0,40));
+       continue;
+      }
       const {messages}=await call('/thread',{user_id:uid,nickname:t.nickname});
       this.saveThread(device.id,{user_id:uid,nickname:t.nickname,messages});
      }
      this.store.db.prepare('UPDATE dm_threads SET checked_at=? WHERE device_id=?').run(this.now(),device.id);
      this.store.markAccountValid?.(device.id,'xiaohongshu',this.now());
-     this.store.event(null,'activity.inbox',{device_id:device.id,threads:threads.length,unread:threads.filter(t=>t.unread).length});
+     this.store.event(null,'activity.inbox',{device_id:device.id,threads:threads.length,unread:threads.filter(t=>t.unread).length,
+      ...(unmatchedUnread.length?{unmatched_unread:unmatchedUnread}:{})});
     }else{
      const a=job.activity,p=a.payload;
      // The web session decodes strictly (user_id, xsec_token only): anything
@@ -471,4 +496,4 @@ class WebActivity {
   await Promise.allSettled([...this.running.values()].map(r=>r.task));
  }
 }
-module.exports={WebActivity,loadPlan,OWNER,NO_RESPONSE_MS,REPLY_CLASSES};
+module.exports={WebActivity,loadPlan,OWNER,NO_RESPONSE_MS,REPLY_CLASSES,activityDay};
