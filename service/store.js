@@ -441,9 +441,13 @@ class Store {
   // the queue once; two in a row on the device take it out. 12-06 10:46: one
   // slow post.detail left the web unavailable until an operator resumed it,
   // and campaign link reads resolve only on web.
+  lastRecoveredAt(deviceId){
+    return this.db.prepare("SELECT coalesce(max(created),0) at FROM events WHERE type='device.recovered' AND coalesce(json_extract(payload,'$.lone'),0)=0 AND json_extract(payload,'$.device_id')=?").get(deviceId)?.at||0;
+  }
   previousWebFailure(claim){
+    const since=this.lastRecoveredAt(claim.device_id);
     const prev=this.db.prepare(`SELECT state,json_extract(error,'$.code') code FROM attempts
-      WHERE device_id=? AND id<>? AND finished IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(claim.device_id,claim.attempt_id);
+      WHERE device_id=? AND id<>? AND finished IS NOT NULL AND finished>? ORDER BY rowid DESC LIMIT 1`).get(claim.device_id,claim.attempt_id,since);
     return !!prev&&prev.state==='failed'&&WEB_LONE_FAILURES.has(prev.code);
   }
   // A web left unavailable by one lone timeout before that rule (its last
@@ -452,7 +456,8 @@ class Store {
     return this.tx(()=>{
       const restored=[];
       for(const d of this.db.prepare("SELECT id FROM devices WHERE kind='web' AND health='unavailable' AND quarantined=0 AND NOT EXISTS (SELECT 1 FROM json_each(faults))").all()){
-        const [last,before]=this.db.prepare("SELECT state,json_extract(error,'$.code') code FROM attempts WHERE device_id=? AND finished IS NOT NULL ORDER BY rowid DESC LIMIT 2").all(d.id);
+        const since=this.lastRecoveredAt(d.id);
+        const [last,before]=this.db.prepare("SELECT state,json_extract(error,'$.code') code FROM attempts WHERE device_id=? AND finished IS NOT NULL AND finished>? ORDER BY rowid DESC LIMIT 2").all(d.id,since);
         const timeout=a=>a?.state==='failed'&&WEB_LONE_FAILURES.has(a.code);
         if(!timeout(last)||timeout(before)||this.db.prepare('SELECT 1 FROM leases WHERE device_id=?').get(d.id))continue;
         this.db.prepare("UPDATE devices SET health='ready' WHERE id=?").run(d.id);

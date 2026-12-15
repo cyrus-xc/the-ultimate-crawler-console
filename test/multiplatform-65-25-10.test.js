@@ -374,3 +374,45 @@ test('Brain: 5-device Qwen behavior_planner (incl. web:bili:default), 65/25/10 s
   assert.equal(facts.fleet_share.actual_24h.pct.bili, 10);
   assert.equal(facts.web_recoveries_24h.rate_limit_backoffs, 1);
 });
+
+test('Q6: previousWebFailure and restoreLoneWebFailure ignore stale pre-recovery attempts after device.recovered', (t) => {
+  let now = Date.parse('2026-12-16T03:00:00+08:00');
+  const store = new Store(':memory:', { now: () => now });
+  t.after(() => store.close());
+  store.register({ id: XHS_WEB, kind: 'web', capabilities: [{ platform: 'xiaohongshu', operation: 'post.detail' }] });
+
+  // Two pre-recovery failures take web:xhs:default unavailable
+  store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'pre-1', platform: 'xiaohongshu', operation: 'post.detail', targets: [{ post_id: 'n1' }] });
+  const c1 = store.claim({ deviceIds: [XHS_WEB] });
+  store.fail(c1, { code: 'CRAWLER_TIMEOUT', scope: 'device' });
+  now += 5000;
+  store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'pre-2', platform: 'xiaohongshu', operation: 'post.detail', targets: [{ post_id: 'n2' }] });
+  const c2 = store.claim({ deviceIds: [XHS_WEB] });
+  store.fail(c2, { code: 'CRAWLER_ACCESS_UNAVAILABLE', scope: 'device' });
+  assert.equal(store.devices().find(d => d.id === XHS_WEB).health, 'unavailable');
+
+  // Operator recovers web:xhs:default -> emits device.recovered at now
+  now += 60000;
+  store.recoverDevice(XHS_WEB, { stopped: true });
+  assert.equal(store.devices().find(d => d.id === XHS_WEB).health, 'ready');
+
+  // First post-recovery failure MUST be treated as a lone failure (ignoring stale pre-recovery attempts!)
+  now += 10000;
+  store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'post-1', platform: 'xiaohongshu', operation: 'post.detail', targets: [{ post_id: 'n3' }] });
+  const c3 = store.claim({ deviceIds: [XHS_WEB] });
+  store.fail(c3, { code: 'CRAWLER_ACCESS_UNAVAILABLE', scope: 'device' });
+  assert.equal(store.devices().find(d => d.id === XHS_WEB).health, 'ready', '1st post-recovery lone failure must keep web ready');
+
+  // Verify restoreLoneWebFailure honors operator recovery boundary (1 post-recovery failure -> restored),
+  // while lone:true auto-restore still counts c3 so an immediate 2nd post-recovery failure marks unavailable!
+  store.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(XHS_WEB);
+  assert.deepEqual(store.restoreLoneWebFailure(), [XHS_WEB]);
+  assert.equal(store.devices().find(d => d.id === XHS_WEB).health, 'ready');
+
+  // 2nd consecutive post-recovery failure (c3 + c4 with no operator recovery between) STILL marks unavailable
+  now += 10000;
+  store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'post-2', platform: 'xiaohongshu', operation: 'post.detail', targets: [{ post_id: 'n4' }] });
+  const c4 = store.claim({ deviceIds: [XHS_WEB] });
+  store.fail(c4, { code: 'CRAWLER_TIMEOUT', scope: 'device' });
+  assert.equal(store.devices().find(d => d.id === XHS_WEB).health, 'unavailable', '2 consecutive post-recovery failures still mark unavailable');
+});
