@@ -17,8 +17,8 @@ const transientUi=new Set(['WARMUP_HOME_UNCONFIRMED','WARMUP_FEED_CARDS_UNAVAILA
 const warmupFault=code=>problem(code,409);
 
 class PhoneWarmup {
- constructor(store,gateway,{browse,putDown=null,random=Math.random,wait=sleep,now=store.now,activeNow=()=>performance.now(),onError=()=>{},pacer=null,likesPerDay=8,sessions=false,activityDue=null}={}){
-  Object.assign(this,{store,gateway,browse,putDown,random,wait,now,activeNow,onError,pacer,likesPerDay,sessions,activityDue});
+ constructor(store,gateway,{browse,putDown=null,browseEnabled=true,random=Math.random,wait=sleep,now=store.now,activeNow=()=>performance.now(),onError=()=>{},pacer=null,likesPerDay=8,sessions=false,activityDue=null}={}){
+  Object.assign(this,{store,gateway,browse,putDown,browseEnabled,random,wait,now,activeNow,onError,pacer,likesPerDay,sessions,activityDue});
   this.likes=new Map();this.uiMisses=new Map();this.down=new Set();
   this.active=new Map();this.handoff=new Map();this.closing=false;
   store.db.exec(`CREATE TABLE IF NOT EXISTS phone_warmup (
@@ -36,7 +36,7 @@ class PhoneWarmup {
   store.db.prepare("UPDATE phone_warmup SET state='paused' WHERE state='running'").run();
  }
  eligible(device){return device?.kind==='android'&&device.capabilities.some(c=>c.platform==='xiaohongshu');}
- available(device,row){return device.health==='ready'&&!device.quarantined&&!heldFaults.has(device.faults.xiaohongshu)&&(row.manual||!device.faults.xiaohongshu);}
+ available(device,row){return device.health==='ready'&&!device.quarantined&&!heldFaults.has(device.faults.xiaohongshu)&&(row?.manual||!device.faults.xiaohongshu);}
  plan(deviceId,day){
   if(this.store.db.prepare("SELECT 1 FROM phone_warmup WHERE device_id=? AND day=?").get(deviceId,day))return;
   // The pacer's usage blocks decide when the phone is used; browsing fills
@@ -70,7 +70,7 @@ class PhoneWarmup {
   if(modes?.nurturing(id))return !this.pacer?.sleepWindow(id,now);
   // With a daily usage plan the phone is picked up only inside its blocks.
   if(this.pacer?.usage?.(id,now))return !this.pacer.sleepWindow(id,now)&&this.pacer.inUse(id,now);
-  if(row.manual||!row.windows)return true;
+  if(row?.manual||!row?.windows)return true;
   if(this.pacer?.inBreak(id,now))return true;
   return JSON.parse(row.windows).some(([from,to])=>now>=from&&now<to);
  }
@@ -85,7 +85,7 @@ class PhoneWarmup {
     WHERE device_id=? ORDER BY CASE WHEN state IN ('queued','running','paused') AND stops_at>? THEN 0
       WHEN day=? THEN 1 ELSE 2 END, day DESC LIMIT 1`).get(deviceId,now,localDay(now))||null;
  }
- view(device){return this.eligible(device)?{enabled:true,...this.latest(device.id)}:null;}
+ view(device){return this.eligible(device)?{enabled:this.browseEnabled,...this.latest(device.id)}:null;}
  change(id,enable){
   const device=this.store.devices().find(d=>d.id===id);
   if(!this.eligible(device))throw problem('WARMUP_PHONE_REQUIRED',404);
@@ -131,20 +131,23 @@ class PhoneWarmup {
   const now=this.now(),day=localDay(now);
   for(const device of this.store.devices().filter(d=>this.eligible(d))){
    const id=device.id;
-   this.plan(id,day);
+   if(this.browseEnabled)this.plan(id,day);
    this.store.db.prepare(`UPDATE phone_warmup SET state='expired'
     WHERE device_id=? AND stops_at<=? AND state IN ('scheduled','queued','running','paused')`).run(id,now);
-   this.store.db.prepare(`UPDATE phone_warmup SET state=?
-     WHERE device_id=? AND day=? AND state='scheduled' AND starts_at<=?`)
-    .run(now<day+(this.sessions?23:20)*HOUR?'queued':'expired',id,day,now);
+   if(this.browseEnabled){
+    this.store.db.prepare(`UPDATE phone_warmup SET state=?
+      WHERE device_id=? AND day=? AND state='scheduled' AND starts_at<=?`)
+     .run(now<day+(this.sessions?23:20)*HOUR?'queued':'expired',id,day,now);
+   }
    const modes=this.store.modes;
-   if(modes?.nurturing(id))this.store.db.prepare(`UPDATE phone_warmup SET state='queued'
+   if(this.browseEnabled&&modes?.nurturing(id))this.store.db.prepare(`UPDATE phone_warmup SET state='queued'
      WHERE device_id=? AND day=? AND state='scheduled'`).run(id,day);
    const task=this.active.get(id),row=this.latest(id);
    if(task){
     if(task.putDown)continue;
-    const reason=modes&&!modes.warms(id)?'WARMUP_PREEMPTED':
-     task.day!==row.day||!readyStates.has(row.state)?'WARMUP_STOPPED':
+    const reason=!this.browseEnabled?'WARMUP_STOPPED':
+     modes&&!modes.warms(id)?'WARMUP_PREEMPTED':
+     !row||task.day!==row.day||!readyStates.has(row.state)?'WARMUP_STOPPED':
      !this.available(device,row)?'WARMUP_PHONE_UNAVAILABLE':
      this.waiting(device)?'WARMUP_PREEMPTED':
      !this.inSession(id,row,now)?'WARMUP_PREEMPTED':null;
@@ -157,12 +160,14 @@ class PhoneWarmup {
    // Outside its usage blocks (and asleep) the phone is put down once: XHS
    // leaves the screen. 12-06: both phones played a video note on a loop all
    // night. The screen stays on: turned off, the OPPO would lock behind its PIN.
+   // Kept active even when CRAWLER_PHONE_WARMUP=0 disables idle feed browsing.
    if(this.putDown&&this.pacer?.usage?.(id,now)&&!this.inSession(id,row,now)){
     if(!this.down.has(id)&&!device.owner&&!this.handoff.has(id)&&this.available(device,row))this.lay(device);
     continue;
    }
    this.down.delete(id);
-   if(!readyStates.has(row.state)||device.owner||this.handoff.has(id)||!this.available(device,row)||this.waiting(device)||!this.inSession(id,row,now))continue;
+   if(!this.browseEnabled)continue;
+   if(!row||!readyStates.has(row.state)||device.owner||this.handoff.has(id)||!this.available(device,row)||this.waiting(device)||!this.inSession(id,row,now))continue;
    this.run(device,row);
   }
  }

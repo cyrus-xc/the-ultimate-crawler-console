@@ -390,7 +390,7 @@
               1.6
             ]
           },
-          "why": "2026-12-12: fast web (1-3s/profile, 0 detections) absorbs normal+background profile reads (160/day, 20/h; reserve 10 campaign + 30 normal unchanged -> 120 background)",
+          "why": "2026-12-16 24/7 conditional mode (zero /browse warmup, strict [142,176]/day & [16,24]/h & 14/d search; reserve 10 campaign + 30 normal unchanged)",
           "daily_cap_range": [
             142,
             176
@@ -401,47 +401,99 @@
           ]
         },
         "web:douyin:default": {
-          "why": "2026-12-14 Day-1 tune (37/37 100% ok): 68/day, 10/h, 3 searches/h so am/pm 3-sort discovery and 3x10 stale refreshes all fit cleanly with 02:00-07:00 CST sleep.",
-          "daily_cap": 68,
-          "hourly_cap": 10,
+          "why": "2026-12-16 25% fleet scale (24/7 with overnight 02:00-07:00 CST search.posts guard via night_exclude_ops; 130/day [115,145], 13/h [10,15], search 9/d 2/h 12-20m gap).",
+          "daily_cap": 130,
+          "daily_cap_range": [
+            115,
+            145
+          ],
+          "hourly_cap": 13,
+          "hourly_cap_range": [
+            10,
+            15
+          ],
           "rate": {
             "ops": [
               "profile.get",
               "profile.posts"
             ],
-            "per_hour": 10,
+            "per_hour": 13,
             "spread": [
               0.5,
-              1.5
+              1.6
             ]
           },
           "reserve": {
-            "why": "Keep 6/day for campaign Douyin reads and 14/day for pm normal discovery so 3x10 background refreshes + am discovery (43/day) all clear under 48 before pm discovery (56/68 total).",
+            "why": "Keep 6/day for campaign Douyin reads and 20/day for normal discovery sessions; remaining budget drives 24/7 catalog refresh.",
             "campaign": {
               "daily": 6
             },
             "normal": {
-              "daily": 14
+              "daily": 20
             }
           },
           "op_caps": {
             "search.posts": {
-              "daily": 6,
-              "hourly": 3,
+              "daily": 9,
+              "hourly": 2,
               "gap_min": [
-                8,
-                16
+                12,
+                20
               ]
             }
           },
+          "night_exclude_ops": {
+            "hours": [
+              2,
+              7
+            ],
+            "ops": [
+              "search.posts"
+            ]
+          }
+        },
+        "web:bili:default": {
+          "why": "2026-12-16 10% fleet scale (24/7 HTTP+WBI crawler, 0 phone contention, RATE_LIMITED escalating backoff instead of permanent fault).",
+          "daily_cap": 95,
           "daily_cap_range": [
-            58,
-            76
+            75,
+            115
           ],
+          "hourly_cap": 13,
           "hourly_cap_range": [
-            8,
-            12
-          ]
+            10,
+            16
+          ],
+          "rate": {
+            "ops": [
+              "profile.get",
+              "profile.posts"
+            ],
+            "per_hour": 16,
+            "spread": [
+              0.5,
+              1.6
+            ]
+          },
+          "reserve": {
+            "why": "Keep 6/day for campaign Bilibili reads and 15/day for normal discovery sessions.",
+            "campaign": {
+              "daily": 6
+            },
+            "normal": {
+              "daily": 15
+            }
+          },
+          "op_caps": {
+            "search.posts": {
+              "daily": 8,
+              "hourly": 2,
+              "gap_min": [
+                8,
+                15
+              ]
+            }
+          }
         }
       },
       "op_caps": {
@@ -458,16 +510,7 @@
         5,
         30
       ],
-      "sleep": {
-        "web:xhs:default": [
-          "02:00",
-          "07:00"
-        ],
-        "web:douyin:default": [
-          "02:00",
-          "07:00"
-        ]
-      },
+      "sleep": {},
       "sleep_jitter_min": 15,
       "sleep_shift_min": 20,
       "rate": {
@@ -507,6 +550,21 @@
       "after_wake_min": [
         10,
         40
+      ]
+    },
+    "rate_limit_backoff": {
+      "why": "Bilibili -412/-799/429 backs off with escalating cooldown instead of permanently faulting the device",
+      "codes": [
+        "RATE_LIMITED"
+      ],
+      "cooldown_min": [
+        15,
+        30
+      ],
+      "repeat_window_h": 2,
+      "repeat_cooldown_min": [
+        60,
+        120
       ]
     }
   }

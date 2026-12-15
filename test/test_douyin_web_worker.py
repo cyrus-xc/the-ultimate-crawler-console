@@ -93,3 +93,25 @@ class SearchWaitTests(unittest.TestCase):
         transport=Transport(SimpleNamespace(page=page));transport.check=lambda:None;transport.goto=lambda url:None
         with self.assertRaisesRegex(ReadError,'SEARCH_RESPONSE_UNAVAILABLE'):transport.search('coffee',max_items=5,max_pages=1)
         self.assertEqual(sum(waits),10000);self.assertEqual(len(removed),1)
+
+
+class StdoutIsolationTests(unittest.TestCase):
+    def test_isolate_stdout_keeps_protocol_frames_clean_under_stray_prints(self):
+        import subprocess, json
+        script = (
+            "import sys; sys.path.insert(0, r'adapters/douyin-web'); "
+            "import worker; worker.isolate_stdout(); "
+            "print('STRAY_PYTHON_NOISE'); "
+            "import os; os.write(1, b'STRAY_FD1_NOISE\\n'); "
+            "worker.emit({'type': 'done', 'ok': True})"
+        )
+        proc = subprocess.run(
+            [sys.executable, '-c', script],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True, text=True, check=True,
+        )
+        lines = [l for l in proc.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(lines), 1, f'expected 1 clean JSON frame on stdout, got: {lines!r}')
+        self.assertEqual(json.loads(lines[0]), {'type': 'done', 'ok': True})
+        self.assertIn('STRAY_PYTHON_NOISE', proc.stderr)
+        self.assertIn('STRAY_FD1_NOISE', proc.stderr)

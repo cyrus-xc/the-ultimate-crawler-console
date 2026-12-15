@@ -45,7 +45,7 @@ const SEARCH_FILTER_MISSES=new Set(['QUICK_FILTER_RESET_UNAVAILABLE','FILTER_RES
 // the web crawler's unclassified error (CRAWLER_ACCESS_UNAVAILABLE; captchas,
 // restrictions, rate limits and logins have their own codes). One alone does
 // not take the web out; two in a row do.
-const WEB_LONE_FAILURES=new Set(['CRAWLER_TIMEOUT','CRAWLER_ACCESS_UNAVAILABLE','PROFILE_STATE_UNAVAILABLE','NOTE_STATE_UNAVAILABLE','SEARCH_STATE_UNAVAILABLE']);
+const WEB_LONE_FAILURES=new Set(['CRAWLER_TIMEOUT','CRAWLER_ACCESS_UNAVAILABLE','PROFILE_STATE_UNAVAILABLE','NOTE_STATE_UNAVAILABLE','SEARCH_STATE_UNAVAILABLE','DOUYIN_WORKER_PROTOCOL','DOUYIN_READ_FAILED']);
 const WEB_LONE_EXCLUDE_CODES=new Set(['CRAWLER_ACCESS_UNAVAILABLE','PROFILE_STATE_UNAVAILABLE','NOTE_STATE_UNAVAILABLE']);
 // Before capture_cli named it, a Frida script that had ended came back as
 // CAPTURE_FAILED/InvalidOperationError (Redmi 12-06 11:19), which no repair
@@ -419,6 +419,11 @@ class Store {
       // this phone; there is nothing on it for an operator to clear, so no fault.
       if(error.code==='XHS_NOTE_IDS_ALTERED'&&error.scope==='platform'){
         this.db.prepare('INSERT OR IGNORE INTO unit_device_exclusions VALUES (?,?)').run(claim.unit_id,claim.device_id);
+        error={...error,scope:'operation'};
+      }
+      // Bilibili rate-limits (-412/-799/429) trigger escalating pacer backoff instead
+      // of permanently faulting the web device; the unit stays queued for retry after cooldown.
+      if(error.code==='RATE_LIMITED'&&error.scope==='platform'&&claim.payload?.platform==='bili'){
         error={...error,scope:'operation'};
       }
       if(error.scope==='platform'){

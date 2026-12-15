@@ -84,8 +84,11 @@ async function start({env=process.env,listen=true}={}){
   if(gateway){
    const {PhoneWarmup}=require('./phone_warmup');
    const {warmupBrowser,warmupPutDown}=require('../adapters/xhs-phone/warmup');
+   const phoneWarmupBrowse=env.CRAWLER_PHONE_WARMUP!=='0'&&env.CRAWLER_PHONE_WARMUP!=='false';
    warmup=new PhoneWarmup(store,gateway,{
     browse:warmupBrowser(store,gateway),putDown:warmupPutDown(store,gateway),
+    // CRAWLER_PHONE_WARMUP=0 disables idle feed browsing while keeping putDown HOME-key guard.
+    browseEnabled:phoneWarmupBrowse,
     // With a pacing profile, warm-up runs as daytime sessions and in pacing breaks.
     pacer,sessions:!!pacer,
     // Approved phone activities take the phone from browsing (webActivity is set below).
@@ -93,10 +96,16 @@ async function start({env=process.env,listen=true}={}){
     onError:error=>process.stderr.write((error.code||'WARMUP_SCHEDULER_FAILED')+'\n'),
    }).start();
   }
-  // Web activity (browse in breaks, approved follows/posts) needs a pacing profile.
+  // Web activity (browse in breaks, approved follows/posts/DMs/inbox) needs a pacing profile.
+  // CRAWLER_WEB_BROWSE_MINUTES=0 disables /browse warmup while preserving follow/DM/post/inbox/topics/reply.
   if(pacer&&env.CRAWLER_WEB_ACTIVITY!=='0'){
    const {WebActivity}=require('./web_activity');
-   webActivity=new WebActivity(store,adapters,{pacer,// PHONE_ACTIVITY=1 for every phone, or a comma list of phone ids.
+   const rawBrowse=env.CRAWLER_WEB_BROWSE_MINUTES;
+   const parsedBrowse=rawBrowse!==undefined&&rawBrowse!==''?Number(rawBrowse):undefined;
+   const browseMinutesPerDay=Number.isFinite(parsedBrowse)&&parsedBrowse>=0?parsedBrowse:undefined;
+   webActivity=new WebActivity(store,adapters,{pacer,
+    ...(browseMinutesPerDay!==undefined?{browseMinutesPerDay}:{}),
+    // PHONE_ACTIVITY=1 for every phone, or a comma list of phone ids.
     phoneActivity,onError:error=>process.stderr.write((error.code||'WEB_ACTIVITY_FAILED')+String.fromCharCode(10))}).start();
   }
   server=createServer({store,token,gateway,inventory,scheduler,barrier,displays,provisioner,connectionRecovery,warmup,pacer,webActivity});

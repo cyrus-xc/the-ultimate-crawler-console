@@ -27,6 +27,7 @@ class Pacer {
  constructor(store,profile,{random=Math.random,now=()=>store.now(),rhythmPlanFile=null}={}){
   Object.assign(this,{store,profile,random,now,rhythmPlanFile:rhythmPlanFile===undefined?null:rhythmPlanFile,_rhythmCache:{at:0,data:null}});
   this.brakeCodes=new Set(profile.brake.codes);
+  this.rateLimitCodes=new Set(profile.rate_limit_backoff?.codes||['RATE_LIMITED']);
   store.db.exec(`CREATE TABLE IF NOT EXISTS device_pacing (
     device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
     day INTEGER NOT NULL, count INTEGER NOT NULL DEFAULT 0, burst_left INTEGER NOT NULL,
@@ -34,7 +35,7 @@ class Pacer {
     brake_until INTEGER NOT NULL DEFAULT 0, slow_until INTEGER NOT NULL DEFAULT 0,
     last_brake_at INTEGER, stopped_day INTEGER, reason TEXT)`);
   for(const [name,type] of [['run_op','TEXT'],['run_left','INTEGER'],['session_end','INTEGER'],['rest_until','INTEGER'],['hour_start','INTEGER'],['hour_count','INTEGER'],
-   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT'],['op_times','TEXT'],['op_next','TEXT'],['hour_times','TEXT']])
+   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT'],['op_times','TEXT'],['op_next','TEXT'],['hour_times','TEXT'],['last_rate_limit_at','INTEGER']])
    if(!store.db.pragma('table_info(device_pacing)').some(c=>c.name===name))store.db.exec(`ALTER TABLE device_pacing ADD COLUMN ${name} ${type}`);
  }
  // Optional per-operation runs: e.g. at most 10-16 profile visits in a row,
@@ -88,7 +89,8 @@ class Pacer {
    ...(o.rate?{rate:o.rate}:{}),
    ...(o.runs?{runs:o.runs}:{}),
    ...(o.speed?{speed:{...(profile?.speed||{}),...o.speed}}:{}),
-   ...(o.op_caps?{op_caps:ops(base,o.op_caps)}:{})
+   ...(o.op_caps?{op_caps:ops(base,o.op_caps)}:{}),
+   ...(o.night_exclude_ops?{night_exclude_ops:o.night_exclude_ops}:{})
   }:{};
   const own={...profile,...caps(profile?.devices?.[id],profile?.op_caps)};
   const prob=this.probation(id,now);
@@ -161,6 +163,15 @@ class Pacer {
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
   return !!(kind==='android'?this.profile.android:this.profile.web)?.devices?.[id]?.exclude_ops?.includes(op);
  }
+ // Time-of-day CST guard for specific operations (e.g. Douyin blocks search.posts
+ // during 02:00-07:00 CST while allowing 24/7 profile.posts refreshes).
+ nightExcludes(id,op,now=this.now()){
+  const rule=this.settings(id,now).night_exclude_ops;
+  if(!rule||!Array.isArray(rule.hours)||rule.hours.length!==2||!Array.isArray(rule.ops)||!rule.ops.includes(op))return false;
+  const hour=Math.floor((now-localDay(now))/HOUR)%24;
+  const [start,end]=rule.hours;
+  return start<end?(hour>=start&&hour<end):(hour>=start||hour<end);
+ }
  // The last parts of a device's day kept for higher-ranked work
  // (devices.<id>.reserve.<rank>.daily). Campaign work may use the whole day;
  // normal work stops at daily_cap minus the campaign reserve; background work
@@ -207,6 +218,7 @@ class Pacer {
     if(busy)return true;
    }catch{}
   }
+  if(this.nightExcludes(id,op,now))return true;
   if(this.probation(id,now)?.exclude_ops?.includes(op)||(!pinned&&this.deviceExcludes(id,op)))return true;
   const cap=this.opCap(id,op);if(!cap)return false;
   if(now<(this.opNext(id)[op]||0))return true;
@@ -427,6 +439,21 @@ class Pacer {
   }
   this.spaceOp(id,op,code,now);
   if(code&&this.brakeCodes.has(code))this.brake(id,code,row,now);
+  else if(code&&this.rateLimitCodes.has(code))this.rateLimitBackoff(id,code,row,now);
+ }
+ // Escalating cooldown on platform rate-limits (e.g. Bilibili -412/-799/429):
+ // backs off cleanly and lowers pace instead of permanently faulting the device.
+ rateLimitBackoff(id,code,row,now){
+  const cfg=this.profile.rate_limit_backoff||{cooldown_min:[15,30],repeat_window_h:2,repeat_cooldown_min:[60,120]};
+  const last=row.last_rate_limit_at??null;
+  const repeat=last!==null&&now-last<(cfg.repeat_window_h||2)*HOUR;
+  const span=repeat?(cfg.repeat_cooldown_min||[60,120]):(cfg.cooldown_min||[15,30]);
+  const until=Math.round(now+this.between(span)*MIN);
+  const curBreak=Math.max(row.break_until||0,until);
+  const curNext=Math.max(row.next_at||0,curBreak);
+  this.store.db.prepare('UPDATE device_pacing SET break_until=?,next_at=?,last_rate_limit_at=? WHERE device_id=?').run(curBreak,curNext,now,id);
+  this.store.event(null,'device.rate_limit_backoff',{device_id:id,code,until:curBreak,repeat});
+  this.paceBrake(id,now);
  }
  // The next wake-up after `now`: the end of the next sleep window.
  nextWake(id,now=this.now()){

@@ -1,6 +1,6 @@
 """Bounded reads using the existing signed browser fetch and response recorder."""
 import time
-from urllib.parse import urlencode, quote
+from urllib.parse import urlencode, quote, urlparse
 from .fetch_script import FETCH_JS
 from . import guard
 
@@ -19,6 +19,32 @@ class Transport:
         if hit:
             raise ReadError({'captcha':'VERIFICATION_REQUIRED','login_wall':'LOGIN_REQUIRED'}.get(hit['kind'],'PLATFORM_UNAVAILABLE'),'platform')
 
+    def _is_on_douyin(self):
+        page=getattr(getattr(self,'browser',None),'page',None)
+        url=getattr(page,'url',None) or ''
+        return urlparse(url).hostname in ('www.douyin.com','douyin.com')
+
+    def _ensure_douyin_page(self,fallback_url):
+        if self._is_on_douyin():
+            self.check()
+            return False
+        self.goto(fallback_url)
+        return True
+
+    def _api_with_fallback(self,path,params,fallback_url,*,navigated=False):
+        try:
+            return self.api(path,params),navigated
+        except ReadError as exc:
+            if navigated or exc.code in ('VERIFICATION_REQUIRED','LOGIN_REQUIRED'):
+                raise
+            self.goto(fallback_url)
+            return self.api(path,params),True
+        except Exception:
+            if navigated:
+                raise
+            self.goto(fallback_url)
+            return self.api(path,params),True
+
     def goto(self,url):
         self.check();self.browser.page.goto(url,wait_until='domcontentloaded',timeout=30000);self.check()
 
@@ -34,10 +60,25 @@ class Transport:
             raise ReadError('UPSTREAM_REJECTED','platform')
         return body
 
+    def profile(self,user_id):
+        fallback_url='https://www.douyin.com/user/'+quote(user_id,safe='')
+        navigated=self._ensure_douyin_page(fallback_url)
+        body,navigated=self._api_with_fallback('/aweme/v1/web/user/profile/other/',{'sec_user_id':user_id},fallback_url,navigated=navigated)
+        if not body.get('user') and not navigated:
+            self.goto(fallback_url)
+            body=self.api('/aweme/v1/web/user/profile/other/',{'sec_user_id':user_id})
+        if str((body.get('user') or {}).get('sec_uid'))!=user_id:raise ReadError('PROFILE_IDENTITY_MISMATCH')
+        return body
+
     def detail(self,post_id):
-        self.goto('https://www.douyin.com/video/'+quote(post_id,safe=''))
-        body=self.api('/aweme/v1/web/aweme/detail/',{'aweme_id':post_id})
+        fallback_url='https://www.douyin.com/video/'+quote(post_id,safe='')
+        navigated=self._ensure_douyin_page(fallback_url)
+        body,navigated=self._api_with_fallback('/aweme/v1/web/aweme/detail/',{'aweme_id':post_id},fallback_url,navigated=navigated)
         detail=body.get('aweme_detail') or {}
+        if not detail and not navigated:
+            self.goto(fallback_url)
+            body=self.api('/aweme/v1/web/aweme/detail/',{'aweme_id':post_id})
+            detail=body.get('aweme_detail') or {}
         if str(detail.get('aweme_id',''))!=post_id:raise ReadError('POST_IDENTITY_MISMATCH')
         return body
 
@@ -46,24 +87,39 @@ class Transport:
         if not isinstance(max_items,int) or max_items<1 or not isinstance(max_pages,int) or max_pages<1:raise ReadError('INVALID_LIMIT')
         is_profile=operation=='profile.posts';key='user_id' if is_profile else 'post_id'
         identity=target[key]
-        self.goto('https://www.douyin.com/'+('user/' if is_profile else 'video/')+quote(identity,safe=''))
+        fallback_url='https://www.douyin.com/'+('user/' if is_profile else 'video/')+quote(identity,safe='')
+        navigated=self._ensure_douyin_page(fallback_url)
         seen=set();pages=[];more=True;stop='page_limit'
         if is_profile and include_profile:
-            profile=self.api('/aweme/v1/web/user/profile/other/',{'sec_user_id':identity})
+            profile,navigated=self._api_with_fallback('/aweme/v1/web/user/profile/other/',{'sec_user_id':identity},fallback_url,navigated=navigated)
+            if not profile.get('user') and not navigated:
+                self.goto(fallback_url)
+                navigated=True
+                profile=self.api('/aweme/v1/web/user/profile/other/',{'sec_user_id':identity})
             if str((profile.get('user') or {}).get('sec_uid'))!=identity:raise ReadError('PROFILE_IDENTITY_MISMATCH')
             if on_page({'request_params':{'sec_user_id':identity},'body':profile,'items':[profile['user']],'cursor':cursor,'has_more':True,'page_index':0,'observed_at':time.time()})=='stop':
                 return {'pages':[],'coverage':{'unique':0,'pages':0,'stop_reason':'client_stopped','end_observed':False}}
         for index in range(max_pages):
             if is_profile:
                 request_params={'sec_user_id':identity,'max_cursor':cursor}
-                body=self.api('/aweme/v1/web/aweme/post/',{**request_params,'count':18,'locate_query':'false','show_live_replay_strategy':1})
+                api_path='/aweme/v1/web/aweme/post/'
+                api_params={**request_params,'count':18,'locate_query':'false','show_live_replay_strategy':1}
+                if index==0 and not navigated:
+                    body,navigated=self._api_with_fallback(api_path,api_params,fallback_url,navigated=navigated)
+                else:
+                    body=self.api(api_path,api_params)
                 items=body.get('aweme_list') or [];next_cursor=body.get('max_cursor');item_key='aweme_id'
                 # Co-created posts may have a different author. The validated
                 # profile request owns this list; retain its identity separately.
 
             else:
                 request_params={'aweme_id':identity,'cursor':cursor}
-                body=self.api('/aweme/v1/web/comment/list/',{**request_params,'count':min(50,max_items-len(seen)),'item_type':0})
+                api_path='/aweme/v1/web/comment/list/'
+                api_params={**request_params,'count':min(50,max_items-len(seen)),'item_type':0}
+                if index==0 and not navigated:
+                    body,navigated=self._api_with_fallback(api_path,api_params,fallback_url,navigated=navigated)
+                else:
+                    body=self.api(api_path,api_params)
                 items=body.get('comments') or [];next_cursor=body.get('cursor');item_key='cid'
                 if any(i.get('aweme_id') is not None and str(i['aweme_id'])!=identity for i in items):raise ReadError('COMMENT_IDENTITY_MISMATCH')
             if any(not i.get(item_key) for i in items):raise ReadError('ITEM_IDENTITY_MISSING')

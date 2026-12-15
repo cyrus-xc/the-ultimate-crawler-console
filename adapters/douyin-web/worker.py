@@ -7,8 +7,26 @@ from douyin_web.transport import Transport,ReadError
 from douyin_web import guard
 from login_diagnostics import LoginDiagnostics
 
+_protocol_out=sys.stdout
+
+def isolate_stdout():
+    """Reserve real stdout strictly for JSON-RPC frames; redirect stray prints/fd1 noise to stderr."""
+    global _protocol_out
+    if _protocol_out is not sys.stdout:
+        return _protocol_out
+    try:
+        proto_fd=os.dup(1)
+        os.dup2(2,1)
+        _protocol_out=os.fdopen(proto_fd,'w',encoding='utf-8',buffering=1)
+    except OSError:
+        _protocol_out=sys.stdout
+    sys.stdout=sys.stderr
+    return _protocol_out
+
 def emit(value):
-    print(json.dumps(value,ensure_ascii=False),flush=True)
+    out=_protocol_out
+    out.write(json.dumps(value,ensure_ascii=False)+'\n')
+    out.flush()
 def answer():
     line=sys.stdin.readline()
     if not line:raise ReadError('OWNER_DISCONNECTED','device')
@@ -28,6 +46,7 @@ def page(value):
 def shutdown(*_):raise KeyboardInterrupt()
 
 def main():
+    isolate_stdout()
     signal.signal(signal.SIGTERM,shutdown)
     browser=None
     login_diagnostics=LoginDiagnostics(os.environ.get('CRAWLER_RUNTIME_DIR','runtime'))
@@ -132,9 +151,7 @@ def main():
                 elif operation=='post.detail':
                     body=transport.detail(target['post_id']);page({'request_params':{'aweme_id':target['post_id']},'body':body,'items':[body['aweme_detail']],'cursor':None,'has_more':False})
                 elif operation=='profile.get':
-                    transport.goto('https://www.douyin.com/user/'+target['user_id'])
-                    body=transport.api('/aweme/v1/web/user/profile/other/',{'sec_user_id':target['user_id']})
-                    if str((body.get('user') or {}).get('sec_uid'))!=target['user_id']:raise ReadError('PROFILE_IDENTITY_MISMATCH')
+                    body=transport.profile(target['user_id'])
                     decision=page({'request_params':{'sec_user_id':target['user_id']},'body':body,'items':[body['user']],'cursor':None,'has_more':False})
                     if decision!='stop' and body['user'].get('mix_count'):transport.mix_views(target['user_id'],on_page=page)
                 elif operation=='search.posts':

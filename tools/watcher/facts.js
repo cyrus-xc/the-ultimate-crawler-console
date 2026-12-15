@@ -33,6 +33,9 @@ const GLOSSARY={
  PLATFORM_RATE_LIMITED:'The platform rate-limited requests on this device; back off instead of retrying immediately.',
  CRAWLER_TIMEOUT:'A page or API read exceeded its timeout without completing.',
  ACCOUNT_LOGIN_EXPIRED:'The logged-in platform account session expired; human re-login required.',
+ DOUYIN_WORKER_PROTOCOL:'The Douyin web worker wrote unexpected output on its protocol stream; transient worker glitch, auto-recoverable.',
+ DOUYIN_READ_FAILED:'The Douyin web worker failed a read cleanly without a platform verification/login wall; transient worker glitch, auto-recoverable.',
+ CRAWLER_ACCESS_UNAVAILABLE:'The XHS web crawler could not open a target card/page (often missing xsec_token or deleted post), not a login/captcha signal.',
 };
 const PLATFORM_SIGNALS=new Set(['VERIFICATION_REQUIRED','CRAWLER_VERIFICATION_REQUIRED','LOGIN_OR_VERIFICATION_REQUIRED',
  'XHS_ACCESS_RESTRICTED','XHS_NOTE_IDS_ALTERED','CRAWLER_ACCESS_RESTRICTED','ACCESS_RESTRICTED','PHONE_CAPTCHA']);

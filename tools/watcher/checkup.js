@@ -10,6 +10,7 @@
 const {execFile}=require('node:child_process');
 const {uiCode}=require('../../service/store');
 const {GLOSSARY,PLATFORM_SIGNALS}=require('./facts');
+const {collectFleetShare}=require('./behavior_planner');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR,EVERY=3*HOUR;
 const RETRY=30*MIN;          // how long a check waits for the model before it goes without
@@ -97,17 +98,28 @@ function gather(db,{now,from,units=null}){
  }
  const waiting=db.prepare("SELECT count(*) n,min(queued_at) oldest FROM requests WHERE state IN ('queued','waiting_resources')").get();
  if(waiting.n&&waiting.oldest<now-4*HOUR)findings.push({key:'queue',lasting:true,kind:'work_waiting',what:`${waiting.n} read request(s) are waiting, the oldest for ${Math.floor((now-waiting.oldest)/HOUR)} hours`,numbers:{waiting:waiting.n}});
- return {window_hours:Math.round((now-from)/HOUR*10)/10,devices,...(Object.keys(accounts).length?{accounts}:{}),waiting:waiting.n,findings};
+ const fleet_share=collectFleetShare(db,now);
+ const web_recoveries_24h={recovered:0,rate_limit_backoffs:0,details:[]};
+ if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").get()){
+  for(const e of db.prepare("SELECT type,payload FROM events WHERE type IN ('device.recovered','device.rate_limit_backoff') AND created>? AND created<=?").all(now-DAY,now)){
+   const pl=parse(e.payload)||{};
+   if(!String(pl.device_id||'').startsWith('web:'))continue;
+   if(e.type==='device.recovered')web_recoveries_24h.recovered++;
+   else web_recoveries_24h.rate_limit_backoffs++;
+   if(web_recoveries_24h.details.length<10)web_recoveries_24h.details.push({device:pl.device_id,type:e.type,code:pl.code||pl.reason||null});
+  }
+ }
+ return {window_hours:Math.round((now-from)/HOUR*10)/10,devices,...(Object.keys(accounts).length?{accounts}:{}),fleet_share,web_recoveries_24h,waiting:waiting.n,findings};
 }
 
 function prompt(facts,playbook=''){
- const system='You run the overall check of a multi-platform data crawler (XHS phones & web, Douyin web, Bilibili web/headless, YouTube web/headless). Code found the items below since the last check; they are correct, use only them and invent nothing. '+
+ const system='You run the overall check of a multi-platform data crawler (XHS phones & web, Douyin web, Bilibili web/headless, YouTube web/headless) targeting 65% XHS / 25% Douyin / 10% Bilibili in zero-warmup 24/7 web mode. Code found the items below since the last check; they are correct, use only them and invent nothing. '+
   'For each finding decide whether people should be told now.\n'+
   '- tell true: something stays broken or was lost unless a person or a code change deals with it. That is so when the same failure keeps coming back (in_14_days or same_result_30_days is 4 or more), when nothing worked after the last failure, or when approved work was not done.\n'+
-  '- tell false: a small number beside many that worked, and it worked again afterwards. It still goes into the daily summary.\n'+
+  '- tell false: a small number beside many that worked, and it worked again afterwards (including auto-recovered transient Douyin/Bilibili web faults or Bilibili rate-limit backoffs). It still goes into the daily summary.\n'+
   'code_change: only for a finding with a failure code that came 4 times or more: one sentence naming the step of our adapter that keeps failing, from the code, its meaning and the operation; do not say how to fix it, and never ask for retries. Otherwise null.\n'+
   'Return only JSON: {"findings":[{"id":1,"tell":true,"why":"one plain English sentence for partners that cites a number from that finding","code_change":null}]} with one entry for every finding.'+(playbook?'\n\n'+playbook:'');
- const user=JSON.stringify({hours_since_last_check:facts.window_hours,devices:facts.devices,...(facts.accounts?{accounts:facts.accounts}:{}),findings:facts.findings.map((f,i)=>({id:i+1,kind:f.kind,what:f.what,...(f.must?{always_told:true}:{}),...(f.numbers||{})}))});
+ const user=JSON.stringify({hours_since_last_check:facts.window_hours,devices:facts.devices,...(facts.accounts?{accounts:facts.accounts}:{}),...(facts.fleet_share?{fleet_share:facts.fleet_share}:{}),...(facts.web_recoveries_24h?{web_recoveries_24h:facts.web_recoveries_24h}:{}),findings:facts.findings.map((f,i)=>({id:i+1,kind:f.kind,what:f.what,...(f.must?{always_told:true}:{}),...(f.numbers||{})}))});
  return {system,user};
 }
 // One decision per finding, or null when the answer is unusable. A finding the

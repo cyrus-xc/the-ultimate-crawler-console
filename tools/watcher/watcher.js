@@ -27,7 +27,7 @@ const playbook=require('./playbook');
 const {runWebAuthHealthCheck}=require('./auth-health');
 const {runWeeklyReflection}=require('./reflection');
 const {probePhoneProxy,NETWORK_SUSPECT_CODES}=require('./phone_proxy');
-const {planDailyRhythm}=require('./behavior_planner');
+const {planDailyRhythm,collectFleetShare,FLEET_TARGET_SHARE}=require('./behavior_planner');
 const {triagePhoneError,TRIAGE_CODES}=require('./vision_triage');
 const config=require('../settings');
 
@@ -35,7 +35,7 @@ const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const localDay=ms=>Math.floor((ms+OFFSET)/DAY)*DAY-OFFSET;
 const stamp=ms=>new Date(ms+OFFSET).toISOString().slice(0,16).replace('T',' ');
 const AGENT='crawler',FIX_PER_DAY=3,WEB_FIX_PER_DAY=2,LLM_PER_HOUR=6;
-const WEB_SELF_FIX=new Set(['ECONNRESET','ETIMEDOUT','ECONNREFUSED','CRAWLER_TIMEOUT']);
+const WEB_SELF_FIX=new Set(['ECONNRESET','ETIMEDOUT','ECONNREFUSED','CRAWLER_TIMEOUT','DOUYIN_WORKER_PROTOCOL','DOUYIN_READ_FAILED']);
 // Feishu readers know the phones by name, and must see who decided: the local
 // model, or the fixed rule while it gives no usable answer.
 const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web','web:douyin:default':'Douyin web','web:bili:default':'Bilibili web','web:youtube:default':'YouTube web','headless:bili':'Bilibili headless','headless:youtube':'YouTube headless'};
@@ -507,23 +507,66 @@ class Watcher {
   const s=(this.state.reflection??={});
   await runWeeklyReflection({runtime:this.runtime,ask:(sys,u,o)=>this.ask(sys,u,o),state:s,nowMs:now,journal:(t,b)=>this.journal(t,b)});
  }
+ webFaultSummary(from,to){
+  const autoRecovered=[];
+  try{
+   for(const line of fs.readFileSync(path.join(this.dir,'digests.jsonl'),'utf8').split('\n').filter(Boolean)){
+    const r=JSON.parse(line);
+    if(r.action==='recover_web'&&r.at>=from&&r.at<=to)autoRecovered.push({device:r.device,code:r.self_fix,ok:!!r.ok});
+   }
+  }catch{}
+  const rateLimitBackoffs=[];
+  if(this.has('events')){
+   try{
+    for(const e of this.db.prepare("SELECT payload,created FROM events WHERE type='device.rate_limit_backoff' AND created BETWEEN ? AND ?").all(from,to)){
+     const pl=JSON.parse(e.payload||'{}');
+     rateLimitBackoffs.push({device:pl.device_id,code:pl.code||'RATE_LIMITED',repeat:!!pl.repeat});
+    }
+   }catch{}
+  }
+  return {auto_recovered:autoRecovered,rate_limit_backoffs:rateLimitBackoffs};
+ }
+ warmupStatus(day){
+  const env=this.env();
+  const phoneOff=env.CRAWLER_PHONE_WARMUP==='0'||env.CRAWLER_PHONE_WARMUP==='false';
+  const webBrowseOff=String(env.CRAWLER_WEB_BROWSE_MINUTES||'')==='0';
+  let phoneMin=0,webMin=0;
+  try{if(this.has('phone_warmup'))phoneMin=Math.round((this.db.prepare('SELECT coalesce(sum(elapsed_ms),0) ms FROM phone_warmup WHERE day=?').get(day)?.ms||0)/MIN);}catch{}
+  try{if(this.has('web_browse'))webMin=Math.round((this.db.prepare('SELECT coalesce(sum(ms),0) ms FROM web_browse WHERE day=?').get(day)?.ms||0)/MIN);}catch{}
+  return {phone_warmup_off:phoneOff,web_browse_off:webBrowseOff,phone_warmup_min:phoneMin,web_browse_min:webMin};
+ }
  async summaries(now){
   const day=localDay(now),key=String(day);
   const local=now-day;
   if(local>=23.5*HOUR&&!this.state.summaries[key]){
    const stats=this.dayStats(day,now);
-   // The model gets yesterday's numbers and what each code means, so it can
-   // compare instead of guessing; it may say nothing stands out.
+   const fleetShare=collectFleetShare(this.db,now);
+   const webFaults=this.webFaultSummary(day,now);
+   const warmup=this.warmupStatus(day);
+   // The model gets yesterday's numbers, 65/25/10 platform share, zero-warmup state, and auto-recovered web faults.
    const codes=new Set(Object.values(stats.devices).flatMap(d=>Object.keys(d.codes)));
-   const input={today:stats,yesterday:this.dayStats(day-DAY,day).devices,code_meanings:Object.fromEntries([...codes].map(c=>[c,GLOSSARY[c]||'no description'])),
-    device_names:NAMES};
+   const input={today:stats,yesterday:this.dayStats(day-DAY,day).devices,fleet_share:fleetShare,warmup_status:warmup,web_faults_recovered:webFaults,
+    code_meanings:Object.fromEntries([...codes].map(c=>[c,GLOSSARY[c]||'no description'])),device_names:NAMES};
    const noted=this.checkup?this.checkup.notes(day):[];
    // Feishu is read by partners: summaries and reports go out in English.
    const pb=this.playbookContext();
-   const answer=await this.ask('You review a multi-platform crawler day (XHS phones/web, Douyin, Bilibili, YouTube) for partners, in English, at most 5 short lines: throughput per device against yesterday, failures by meaning (platform signal or our own UI miss), anything to check tomorrow. '+
-    'Platforms or devices with 0 items and 0 errors (no queued tasks, e.g. Bilibili or YouTube) are normal idle capacity — do not flag them as missing data or anomalies. '+
+   const answer=await this.ask('You review a multi-platform crawler day (XHS phones/web, Douyin web, Bilibili web, YouTube) for partners, in English, at most 6 short lines: throughput per device against yesterday, actual XHS/Douyin/Bilibili platform share vs the 65/25/10 target, zero-warmup status (follow/DM/post preserved), auto-recovered Douyin/Bili/XHS web faults or Bilibili rate-limit backoffs, and anything to check tomorrow. '+
+    'Platforms or devices with 0 items and 0 errors (no queued tasks, e.g. YouTube) are normal idle capacity — do not flag them as missing data or anomalies. '+
     'Use only the numbers given; do not invent causes. If nothing stands out, say so in one line.'+(pb?'\n\n'+pb:''),JSON.stringify(input));
-   const text=`Crawler watcher daily summary (${stamp(now).slice(0,10)})\n`+Object.entries(stats.devices).map(([d,s])=>`- ${d}: ${s.items} items, ${s.ok} succeeded, errors ${JSON.stringify(s.codes)}`).join('\n')+`\n- Brakes ${stats.brakes}, detections ${stats.incidents.length}`+noted.map(n=>`\n- Noted: ${n}`).join('')+`\n\n${answer||''}`;
+   const pctStr=v=>v===null||v===undefined?'0%':`${v}%`;
+   const p24=fleetShare.actual_24h.pct,p7=fleetShare.actual_7d.pct;
+   const shareLine=`- Platform share (24h / 7d vs ${FLEET_TARGET_SHARE.xiaohongshu}/${FLEET_TARGET_SHARE.douyin}/${FLEET_TARGET_SHARE.bili} target): XHS ${pctStr(p24.xiaohongshu)} / ${pctStr(p7.xiaohongshu)}, Douyin ${pctStr(p24.douyin)} / ${pctStr(p7.douyin)}, Bilibili ${pctStr(p24.bili)} / ${pctStr(p7.bili)}`;
+   const warmupLine=warmup.phone_warmup_off&&warmup.web_browse_off
+    ?`- Warmup: OFF (phone=0m, web_browse=0m; follow/DM/post & putDown active)`
+    :`- Warmup: phone=${warmup.phone_warmup_off?'OFF':warmup.phone_warmup_min+'m'}, web_browse=${warmup.web_browse_off?'OFF':warmup.web_browse_min+'m'}`;
+   const recText=webFaults.auto_recovered.length
+    ?webFaults.auto_recovered.map(r=>`${r.device}:${r.code}(${r.ok?'ok':'fail'})`).join(', ')
+    :'none';
+   const rlText=webFaults.rate_limit_backoffs.length
+    ?webFaults.rate_limit_backoffs.map(r=>`${r.device}:${r.code}${r.repeat?'(repeat)':''}`).join(', ')
+    :'none';
+   const faultLine=`- Web auto-recoveries: ${recText}; rate-limit backoffs: ${rlText}`;
+   const text=`Crawler watcher daily summary (${stamp(now).slice(0,10)})\n`+Object.entries(stats.devices).map(([d,s])=>`- ${d}: ${s.items} items, ${s.ok} succeeded, errors ${JSON.stringify(s.codes)}`).join('\n')+`\n${shareLine}\n${warmupLine}\n${faultLine}\n- Brakes ${stats.brakes}, detections ${stats.incidents.length}`+noted.map(n=>`\n- Noted: ${n}`).join('')+`\n\n${answer||''}`;
    this.journal('일일 요약',text);await this.feishu(text);
    this.state.summaries[key]=true;
   }

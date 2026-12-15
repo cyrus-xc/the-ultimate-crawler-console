@@ -121,7 +121,9 @@ test('sleep windows move a little every day, around the same hours',t=>{
  }
  assert.ok(starts.size>=10,'not the same minute every day');
  assert.ok(Math.max(...starts)-Math.min(...starts)>=HOUR,'bed time moves by an hour or more across days');
- assert.ok(f.pacer.sleepWindow('web:xhs:default',localDay(afternoon)+DAY+5*HOUR),'the web account sleeps too');
+ assert.equal(f.pacer.sleepWindow('web:xhs:default',localDay(afternoon)+DAY+5*HOUR),null,'live web:xhs:default is 24/7 conditional');
+ f.pacer.profile.web.sleep={...f.pacer.profile.web.sleep,'web:xhs:default':['02:00','07:00']};
+ assert.ok(f.pacer.sleepWindow('web:xhs:default',localDay(afternoon)+DAY+5*HOUR),'a web account with a configured sleep window still sleeps');
 });
 
 test('a phone is used 7-9 hours a day in 30-120 minute blocks, never while asleep',t=>{

@@ -77,6 +77,7 @@ test('an off or crawl-only web device does no activity',async t=>{
 
 test('with no collection work the account still browses and follows now and then, but not in its sleep window',async t=>{
  const f=fixture(t);
+ f.pacer.profile.web.sleep={...f.pacer.profile.web.sleep,[web]:['02:00','07:00']};
  f.activity.tick();await settle(f.activity);
  assert.equal(f.calls.length,0,'just became free: the queue may still have work');
  f.advance(3*MIN);f.activity.tick();await settle(f.activity);
