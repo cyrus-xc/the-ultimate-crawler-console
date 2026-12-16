@@ -12,8 +12,8 @@ const OFFSET = 8 * 60 * 60 * 1000;
 const MAX_AUTO_DEPLOYS_PER_DAY = 1;
 const TIER1_MAX_CODE_FILES = 2;
 const TIER1_MAX_DIFF_LINES = 60;
-const TIER1_ALLOWED_CODE = /^(?:android\/ui_locator\.js|adapters\/xhs-phone\/projection\.js|adapters\/xhs-web\/adapter\.js|adapters\/bili\/adapter\.js|adapters\/youtube\/adapter\.js|adapters\/douyin-web\/adapter\.js|adapters\/media-web\/adapter\.js)$/;
-const FORBIDDEN_DIFF_TOKENS = /\b(?:pacing|daily_cap|hourly_cap|brake|quarantine|confirmed\s*:\s*true|bypass|captcha|child_process|execSync|spawnSync|rmSync)\b/i;
+const TIER1_ALLOWED_CODE = /^(?:android\/ui_locator\.js|adapters\/xhs-phone\/(?:projection|consumer)\.js|adapters\/xhs-web\/adapter\.js|adapters\/bili\/adapter\.js|adapters\/youtube\/adapter\.js|adapters\/douyin-web\/(?:adapter\.js|worker\.py|transport\.py)|adapters\/media-web\/adapter\.js)$/;
+const FORBIDDEN_DIFF_TOKENS = /\b(?:pacing|daily_cap|hourly_cap|brake|quarantine|confirmed\s*:\s*true|bypass|captcha|child_process|execSync|spawnSync|rmSync|send_dm|send_email|sendMail|CRAWLER_PHONE_WARMUP|CRAWLER_WEB_BROWSE_MINUTES)\b|DROP\s+TABLE|ALTER\s+TABLE|TRUNCATE\s+TABLE|adb\s+kill-server|open\.feishu\.cn/i;
 
 const parse = (text) => { try { return JSON.parse(text); } catch { return null; } };
 const dayBucket = (ms) => Math.floor((ms + OFFSET) / DAY);
@@ -30,7 +30,7 @@ function parseDiffStats(diffText) {
   let inTestFile = false;
   for (const line of String(diffText || '').split('\n')) {
     if (line.startsWith('diff --git ')) {
-      inTestFile = /\sb\/test\//.test(line);
+      inTestFile = /\sb\/(?:test\/|core\/kol_sourcing\/test_)/.test(line);
       continue;
     }
     if (line.startsWith('+++ ') || line.startsWith('--- ')) continue;
@@ -44,11 +44,12 @@ function parseDiffStats(diffText) {
   return { added, removed, total: added + removed, addedCodeText: codeDiffLines.join('\n') };
 }
 
-function classifyTier({ files = [], diffText = '', reviewed = false, status = null } = {}) {
+function classifyTier({ files = [], diffText = '', reviewed = false, status = null, repoKind = 'ultimate-crawler' } = {}) {
   const reasons = [];
   if (status !== 'draft') return { tier: 2, reasons: ['status_not_draft'] };
+  if (repoKind && repoKind !== 'ultimate-crawler') reasons.push(`repo_requires_tier2:${repoKind}`);
   if (!reviewed) reasons.push('not_self_reviewed');
-  const codeFiles = files.filter((f) => !/^test\//.test(f));
+  const codeFiles = files.filter((f) => !/^(?:test\/|core\/kol_sourcing\/test_.*\.py$)/.test(f));
   if (!codeFiles.length) reasons.push('no_code_files');
   if (codeFiles.length > TIER1_MAX_CODE_FILES) reasons.push(`too_many_code_files:${codeFiles.length}`);
   for (const f of codeFiles) {
@@ -155,6 +156,7 @@ function updateDraftReport(dir, draftId, patch) {
 
 function maybeAutoDeploy({ repo, dir, draftId, report, state, now = Date.now(), env = process.env, runTests = null, restart = true }) {
   if (String(env.FIX_AUTO_DEPLOY_TIER1 || '0') !== '1') return { deployed: false, reason: 'auto_deploy_disabled' };
+  if (report?.repo_kind && report.repo_kind !== 'ultimate-crawler') return { deployed: false, reason: 'repo_requires_tier2' };
   if (report?.status !== 'draft' || report?.tier !== 1) return { deployed: false, reason: 'not_tier1_draft' };
   const activeCanary = readCanary(dir);
   if (activeCanary && activeCanary.status === 'watching') return { deployed: false, reason: 'canary_active' };
@@ -181,7 +183,17 @@ function maybeAutoDeploy({ repo, dir, draftId, report, state, now = Date.now(), 
           cwd: repo, encoding: 'utf8', timeout: 10 * 60 * 1000, maxBuffer: 64 << 20,
           env: { ...process.env, ENABLE_TIKHUB_NETWORK: '0', ENABLE_LLM_NETWORK: '0' },
         });
-        return { ok: r.status === 0, out: (r.stdout || '') + (r.stderr || '') };
+        let ok = r.status === 0, out = (r.stdout || '') + (r.stderr || '');
+        if (ok && (report.files || []).some((f) => f.endsWith('.py'))) {
+          const pyBin = fs.existsSync(path.join(repo, '.venv', 'bin', 'python')) ? path.join(repo, '.venv', 'bin', 'python') : 'python3';
+          const pr = spawnSync(pyBin, ['-m', 'unittest', 'discover', '-s', 'test', '-p', 'test_*.py'], {
+            cwd: repo, encoding: 'utf8', timeout: 5 * 60 * 1000, maxBuffer: 32 << 20,
+            env: { ...process.env, ENABLE_TIKHUB_NETWORK: '0', ENABLE_LLM_NETWORK: '0' },
+          });
+          ok = pr.status === 0;
+          out += '\n' + (pr.stdout || '') + (pr.stderr || '');
+        }
+        return { ok, out };
       })();
   if (!testResult.ok) {
     git(repo, 'checkout', '--', '.');

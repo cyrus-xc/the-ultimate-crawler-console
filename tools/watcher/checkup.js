@@ -2,11 +2,13 @@
 // The overall check, every three hours: what nobody alerts on the moment it
 // happens. Until 12-08 a Claude session on a laptop did this; the owner wants
 // the local model on hpc to run the crawler. Code collects the findings from
-// the queue database and systemd. The model decides
-// which of them people should hear about now, says why, and names the step of
-// our code that keeps failing. It cannot drop a finding marked `must`, the rest
-// goes into the daily summary, and without a usable answer everything is told.
-// It changes nothing: phones are returned by operator.js, pacing by nobody.
+// the queue database and systemd (including all sourcing/backfill/audit timers).
+// The model decides which of them people should hear about now, says why, and
+// names the step of our code that keeps failing. It cannot drop a finding marked
+// `must`, the rest goes into the daily summary, and without a usable answer
+// everything is told. Transient non-timeout sourcing failures may auto-retry
+// at most once per day per unit; prod schema drift never auto-retries and alerts
+// immediately.
 const {execFile}=require('node:child_process');
 const {uiCode}=require('../../service/store');
 const {GLOSSARY,PLATFORM_SIGNALS}=require('./facts');
@@ -16,15 +18,51 @@ const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR,EVERY=3*HOUR;
 const RETRY=30*MIN;          // how long a check waits for the model before it goes without
 const SERVICES={'ultimate-crawler.service':'the crawler itself','local-llm-proxy.service':'the local Qwen LLM proxy'};
 const OPTIONAL_SERVICES={'xhs-outreach.service':'the outreach and pipeline alerts service'};
-const TIMERS={'crawler-posts-tick.timer':'post drafting','crawler-fix-draft.timer':'the fix drafts'};
-const JOBS={'crawler-posts-tick.service':'post drafting','crawler-fix-draft.service':'the fix drafts'};
+const TIMERS={
+ 'crawler-posts-tick.timer':'post drafting',
+ 'crawler-fix-draft.timer':'the fix drafts',
+ 'food-creator-daily-am.timer':'XHS food daily (am)',
+ 'food-creator-daily-pm.timer':'XHS food daily (pm)',
+ 'food-creator-daily-eve.timer':'XHS food daily (eve)',
+ 'food-catalog-refresh.timer':'XHS catalog refresh',
+ 'douyin-food-daily-am.timer':'Douyin food daily (am)',
+ 'douyin-food-daily-pm.timer':'Douyin food daily (pm)',
+ 'douyin-food-daily-eve.timer':'Douyin food daily (eve)',
+ 'douyin-catalog-refresh.timer':'Douyin catalog refresh',
+ 'bili-food-daily-am.timer':'Bilibili food daily (am)',
+ 'bili-food-daily-pm.timer':'Bilibili food daily (pm)',
+ 'bili-catalog-refresh.timer':'Bilibili catalog refresh',
+ 'kol-enrichment-backfill.timer':'KOL enrichment backfill',
+ 'crawler-data-audit.timer':'daily data quality audit',
+};
+const JOBS={
+ 'crawler-posts-tick.service':'post drafting',
+ 'crawler-fix-draft.service':'the fix drafts',
+ 'food-creator-daily@am.service':'XHS food daily (am)',
+ 'food-creator-daily@pm.service':'XHS food daily (pm)',
+ 'food-creator-daily@eve.service':'XHS food daily (eve)',
+ 'food-catalog-refresh.service':'XHS catalog refresh',
+ 'douyin-food-daily@am.service':'Douyin food daily (am)',
+ 'douyin-food-daily@pm.service':'Douyin food daily (pm)',
+ 'douyin-food-daily@eve.service':'Douyin food daily (eve)',
+ 'douyin-catalog-refresh.service':'Douyin catalog refresh',
+ 'bili-food-daily@am.service':'Bilibili food daily (am)',
+ 'bili-food-daily@pm.service':'Bilibili food daily (pm)',
+ 'bili-catalog-refresh.service':'Bilibili catalog refresh',
+ 'kol-enrichment-backfill.service':'KOL enrichment backfill',
+ 'crawler-data-audit.service':'daily data quality audit',
+};
+const SOURCING_JOBS=new Set(Object.keys(JOBS).filter(u=>!/^crawler-(?:posts-tick|fix-draft)\.service$/.test(u)));
 const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web','web:douyin:default':'Douyin web','web:bili:default':'Bilibili web','web:youtube:default':'YouTube web','headless:bili':'Bilibili headless','headless:youtube':'YouTube headless'};
 const BAD_AUTH=new Set(['expired','verification_required','restricted','banned']);
 const ACTIVITY_UI_FIX_CODES=new Set(['FOLLOW_BUTTON_NOT_FOUND','DM_SEND_CONTROL_UNAVAILABLE','PUBLISH_SHEET_UNCONFIRMED','PUBLISH_CONTENT_MISMATCH','PUBLISH_UNCONFIRMED']);
 const ACTIVITY_DATA_HINT_CODES=new Set(['INVALID_USER_ID','USER_AMBIGUOUS']);
+const MAX_JOB_RETRIES_PER_DAY=1;
 const nameOf=id=>{if(NAMES[id])return NAMES[id];const m=String(id||'').match(/^web:xhs:(.+)$/);return m?`XHS web (${m[1]})`:id;};
 const parse=text=>{try{return JSON.parse(text);}catch{return null;}};
 const times=n=>n===1?'once':`${n} times`;
+const dayBucket=ms=>Math.floor((ms+OFFSET)/DAY);
+const redactSecrets=text=>String(text||'').replace(/(Bearer\s+|(?:xsec_token|token|password|secret|cookie|authorization)\s*[=:]\s*)[^\s&;,"']+/gi,'$1<redacted>');
 
 // One block of Key=Value lines per unit, blocks separated by an empty line.
 function parseUnits(text){
@@ -33,14 +71,49 @@ function parseUnits(text){
 }
 const readUnits=()=>new Promise(resolve=>execFile('systemctl',['--user','show','--timestamp=unix','-p','Id,UnitFileState,ActiveState,Result,ExecMainExitTimestamp',...Object.keys(SERVICES),...Object.keys(OPTIONAL_SERVICES),...Object.keys(TIMERS),...Object.keys(JOBS)],
  {timeout:15000},(error,stdout)=>resolve(error&&!stdout?null:parseUnits(stdout))));
+const readJobJournal=(unit,lines=60)=>new Promise(resolve=>execFile('journalctl',['--user','-u',String(unit),'-n',String(lines),'--no-pager'],
+ {timeout:10000,maxBuffer:2<<20},(error,stdout)=>resolve(error&&!stdout?'':String(stdout||''))));
+const restartSystemdUnit=unit=>new Promise(resolve=>execFile('systemctl',['--user','start','--no-block',String(unit)],
+ {timeout:10000},error=>resolve(!error)));
+
+// Classify a failed sourcing/backfill systemd job journal into:
+// 1. prod_schema_drift (RockhouseError 400 validation -> must alert, NEVER retry)
+// 2. sourcing_code_error (Python Traceback in xhs-analysis -> Tier-2 draft candidate)
+// 3. transient_job_failure (non-timeout transient network/lock/5xx -> safe 1/day auto-retry)
+// 4. job_failed (timeout or unknown -> escalate directly)
+function classifyJobJournal(unitId,logText,result=null){
+ const safe=redactSecrets(logText||'');
+ const lines=safe.split('\n').map(l=>l.trim()).filter(Boolean);
+ const tail=lines.slice(-35).join('\n').slice(-2500);
+ const driftLine=lines.slice().reverse().find(l=>/(?:RockhouseError[^\n]*(?:validation|400|Unrecognized key|Invalid enum|invalid_enum_value|Invalid input|unknown_keys)|(?:validation|400)[^\n]*RockhouseError)/i.test(l));
+ if(driftLine){
+  return {category:'prod_schema_drift',retryable:false,detail:driftLine.slice(0,220),log_tail:tail};
+ }
+ const hasTraceback=/Traceback \(most recent call last\):/.test(safe);
+ if(hasTraceback){
+  const excLine=lines.slice().reverse().find(l=>/\b(KeyError|AttributeError|TypeError|NameError|ValueError|ImportError|ModuleNotFoundError|IndexError|ZeroDivisionError|UnboundLocalError):/.test(l));
+  const m=excLine&&excLine.match(/\b(KeyError|AttributeError|TypeError|NameError|ValueError|ImportError|ModuleNotFoundError|IndexError|ZeroDivisionError|UnboundLocalError):/);
+  if(m){
+   const excType=m[1];
+   const op='sourcing.'+String(unitId||'job').replace(/\.service$/,'').replace(/[^a-zA-Z0-9_-]/g,'_');
+   return {category:'sourcing_code_error',retryable:false,repo:'xhs-analysis',exc_type:excType,code:'SOURCING_'+excType.toUpperCase(),op,detail:excLine.slice(0,220),log_tail:tail};
+  }
+ }
+ const transientLine=result!=='timeout'&&lines.slice().reverse().find(l=>/(?:ReadTimeout|ConnectTimeout|ConnectionError|ConnectionResetError|ECONNRESET|ETIMEDOUT|URLError|RemoteDisconnected|Temporary failure|HTTP Error 50[234]|502 Bad Gateway|503 Service Unavailable|504 Gateway|database is locked|lock held|CRAWLER_UNAVAILABLE)/i.test(l));
+ if(transientLine){
+  return {category:'transient_job_failure',retryable:true,detail:transientLine.slice(0,220),log_tail:tail};
+ }
+ const lastLine=lines.slice().reverse().find(l=>/(?:Error|Exception|FAILED|SIGTERM|timeout|killed|abort)/i.test(l))||lines.at(-1)||null;
+ return {category:'job_failed',retryable:false,detail:lastLine?lastLine.slice(0,220):null,log_tail:tail};
+}
 
 function unitFindings(units,from,now){
  const out=[];
  for(const u of units||[]){
-  if(SERVICES[u.id]&&u.active!=='active')out.push({key:'service:'+u.id,must:true,lasting:true,kind:'service_down',what:`${SERVICES[u.id]} is not running (${u.id}: ${u.active})`});
-  if(OPTIONAL_SERVICES[u.id]&&u.enabled&&u.active!=='active')out.push({key:'service:'+u.id,must:true,lasting:true,kind:'service_down',what:`${OPTIONAL_SERVICES[u.id]} is not running (${u.id}: ${u.active})`});
-  if(TIMERS[u.id]&&u.enabled&&u.active!=='active')out.push({key:'timer:'+u.id,must:true,lasting:true,kind:'schedule_stopped',what:`the schedule of ${TIMERS[u.id]} is stopped (${u.id}: ${u.active})`});
-  if(JOBS[u.id]&&u.result&&u.result!=='success'&&u.ended>from&&u.ended<=now)out.push({key:`job:${u.id}:${u.ended}`,must:true,kind:'job_failed',what:`the last run of ${JOBS[u.id]} failed (${u.id}: ${u.result})`});
+  if(SERVICES[u.id]&&u.active!=='active')out.push({key:'service:'+u.id,must:true,lasting:true,kind:'service_down',unit:u.id,what:`${SERVICES[u.id]} is not running (${u.id}: ${u.active})`});
+  if(OPTIONAL_SERVICES[u.id]&&u.enabled&&u.active!=='active')out.push({key:'service:'+u.id,must:true,lasting:true,kind:'service_down',unit:u.id,what:`${OPTIONAL_SERVICES[u.id]} is not running (${u.id}: ${u.active})`});
+  if(TIMERS[u.id]&&u.enabled&&u.active!=='active')out.push({key:'timer:'+u.id,must:true,lasting:true,kind:'schedule_stopped',unit:u.id,what:`the schedule of ${TIMERS[u.id]} is stopped (${u.id}: ${u.active})`});
+  if(JOBS[u.id]&&u.result&&u.result!=='success'&&u.ended>from&&u.ended<=now)out.push({key:`job:${u.id}:${u.ended}`,must:true,kind:'job_failed',unit:u.id,result:u.result,what:`the last run of ${JOBS[u.id]} failed (${u.id}: ${u.result})`});
  }
  return out;
 }
@@ -115,9 +188,9 @@ function gather(db,{now,from,units=null}){
 function prompt(facts,playbook=''){
  const system='You run the overall check of a multi-platform data crawler (XHS phones & web, Douyin web, Bilibili web/headless, YouTube web/headless) targeting 65% XHS / 25% Douyin / 10% Bilibili in zero-warmup 24/7 web mode. Code found the items below since the last check; they are correct, use only them and invent nothing. '+
   'For each finding decide whether people should be told now.\n'+
-  '- tell true: something stays broken or was lost unless a person or a code change deals with it. That is so when the same failure keeps coming back (in_14_days or same_result_30_days is 4 or more), when nothing worked after the last failure, or when approved work was not done.\n'+
+  '- tell true: something stays broken or was lost unless a person or a code change deals with it. That is so when the same failure keeps coming back (in_14_days or same_result_30_days is 4 or more), when nothing worked after the last failure, when prod schema drift is detected, or when approved work was not done.\n'+
   '- tell false: a small number beside many that worked, and it worked again afterwards (including auto-recovered transient Douyin/Bilibili web faults or Bilibili rate-limit backoffs). It still goes into the daily summary.\n'+
-  'code_change: only for a finding with a failure code that came 4 times or more: one sentence naming the step of our adapter that keeps failing, from the code, its meaning and the operation; do not say how to fix it, and never ask for retries. Otherwise null.\n'+
+  'code_change: only for a finding with a failure code that came 4 times or more (or a verified Python sourcing_code_error): one sentence naming the step of our adapter or sourcing script that keeps failing, from the code, its meaning and the operation; do not say how to fix it, and never ask for retries. Otherwise null.\n'+
   'Return only JSON: {"findings":[{"id":1,"tell":true,"why":"one plain English sentence for partners that cites a number from that finding","code_change":null}]} with one entry for every finding.'+(playbook?'\n\n'+playbook:'');
  const user=JSON.stringify({hours_since_last_check:facts.window_hours,devices:facts.devices,...(facts.accounts?{accounts:facts.accounts}:{}),...(facts.fleet_share?{fleet_share:facts.fleet_share}:{}),...(facts.web_recoveries_24h?{web_recoveries_24h:facts.web_recoveries_24h}:{}),findings:facts.findings.map((f,i)=>({id:i+1,kind:f.kind,what:f.what,...(f.must?{always_told:true}:{}),...(f.numbers||{})}))});
  return {system,user};
@@ -129,14 +202,57 @@ function parseDecision(text,findings){
  if(!Array.isArray(list)||!list.some(x=>findings[x?.id-1]&&typeof x.tell==='boolean'))return null;
  return findings.map((f,i)=>{
   const x=list.find(y=>y?.id===i+1&&typeof y.tell==='boolean'),say=v=>typeof v==='string'&&v.trim()?v.trim().slice(0,300):null;
-  const canPatch=Boolean(f.code&&!ACTIVITY_DATA_HINT_CODES.has(f.code)&&(f.count>=4||(ACTIVITY_UI_FIX_CODES.has(f.code)&&f.count>=3)));
+  const canPatch=Boolean(f.code&&!ACTIVITY_DATA_HINT_CODES.has(f.code)&&(f.count>=4||(ACTIVITY_UI_FIX_CODES.has(f.code)&&f.count>=3)||(f.repo==='xhs-analysis'&&f.kind==='sourcing_code_error')));
   return {tell:!!f.must||!x||x.tell,why:say(x?.why),code_change:canPatch?say(x?.code_change):null};
  });
 }
 
 class Checkup {
- constructor(watcher,{units=readUnits}={}){Object.assign(this,{w:watcher,units});}
- get state(){return this.w.state.checkup??={told:{},notes:{}};}
+ constructor(watcher,{units=readUnits,readJournal=readJobJournal,restartUnit=restartSystemdUnit}={}){Object.assign(this,{w:watcher,units,readJournal,restartUnit});}
+ get state(){return this.w.state.checkup??={told:{},notes:{},jobRetries:{}};}
+ async inspectSourcingFailures(findings,now){
+  const s=this.state;
+  s.jobRetries??={};
+  const today=dayBucket(now);
+  const kept=[];
+  const autoRetried=[];
+  for(const f of findings){
+   if(f.kind!=='job_failed'||!f.unit||!SOURCING_JOBS.has(f.unit)){kept.push(f);continue;}
+   let journal='';
+   try{journal=await this.readJournal(f.unit);}catch{journal='';}
+   const cls=classifyJobJournal(f.unit,journal,f.result);
+   if(cls.category==='prod_schema_drift'){
+    kept.push({...f,kind:'prod_schema_drift',must:true,
+     what:`Prod schema drift detected (RockhouseError validation on ${f.unit}) — redeploy required; API rejected payload`+(cls.detail?` (${cls.detail.slice(0,140)})`:''),
+     numbers:{unit:f.unit,result:f.result,detail:cls.detail}});
+    continue;
+   }
+   if(cls.category==='transient_job_failure'){
+    const prev=s.jobRetries[f.unit];
+    const used=prev&&prev.day===today?(prev.count||0):0;
+    if(used<MAX_JOB_RETRIES_PER_DAY&&await this.restartUnit(f.unit)){
+     s.jobRetries[f.unit]={day:today,at:now,count:used+1};
+     const note=`Auto-retried transient failure on ${f.unit} (${used+1}/${MAX_JOB_RETRIES_PER_DAY} today): ${cls.detail||f.result}`;
+     s.notes[f.key]={at:now,what:note,why:'safe 1/day transient retry triggered'};
+     s.told[f.key]={at:now,what:note,auto_retried:true};
+     autoRetried.push(note);
+     continue;
+    }
+    kept.push({...f,must:true,what:`${f.what} (transient retry already used today: ${cls.detail||'escalating'})`,numbers:{unit:f.unit,result:f.result,retried_today:used,detail:cls.detail}});
+    continue;
+   }
+   if(cls.category==='sourcing_code_error'){
+    kept.push({...f,kind:'sourcing_code_error',must:true,repo:'xhs-analysis',device:`sourcing:${f.unit}`,code:cls.code,op:cls.op,count:1,log_tail:cls.log_tail,
+     what:`${f.what} (${cls.exc_type} in xhs-analysis — queued for Tier-2 fix draft)`,
+     numbers:{unit:f.unit,result:f.result,exc_type:cls.exc_type,detail:cls.detail}});
+    continue;
+   }
+   kept.push({...f,numbers:{...(f.numbers||{}),unit:f.unit,result:f.result,...(cls.detail?{detail:cls.detail}:{})}});
+  }
+  for(const [u,v] of Object.entries(s.jobRetries))if(v.day<today-1)delete s.jobRetries[u];
+  if(autoRetried.length)this.w.journal('Sourcing auto-retry',autoRetried.join('\n'));
+  return kept;
+ }
  async cycle(now){
   const s=this.state,slot=Math.floor((now+OFFSET)/EVERY);
   if(s.slot===slot)return;
@@ -145,7 +261,9 @@ class Checkup {
   const units=await this.units();
   const facts=gather(this.w.db,{now,from,units});
   if(!units)facts.findings.push({key:'systemd',lasting:true,kind:'check_incomplete',what:'the state of the services and schedules could not be read'});
-  const open=new Set(facts.findings.map(f=>f.key)),fresh=facts.findings.filter(f=>!s.told[f.key]);
+  const open=new Set(facts.findings.map(f=>f.key));
+  const rawFresh=facts.findings.filter(f=>!s.told[f.key]);
+  const fresh=await this.inspectSourcingFailures(rawFresh,now);
   // A follow or DM that fails like one already told goes into the daily summary.
   for(const f of facts.findings)if(s.told[f.key]&&f.ref&&s.told[f.key].ref!==f.ref)s.notes[f.key+':'+f.ref]??={at:now,what:f.what};
   let decision=null;
@@ -160,10 +278,11 @@ class Checkup {
   fresh.forEach((f,i)=>{
    const d=decision?.[i]||{tell:true,why:null,code_change:null};
    if(!d.tell){s.notes[f.key]={at:now,what:f.what,why:d.why};return;}
-   const asked=d.code_change&&!this.w.codeAsked(now,f.code,f.op);
-   if(asked)requests.push({device:f.device,failure:f.code,op:f.op,request:d.code_change,times:f.count});
+   const codeHint=d.code_change||(f.kind==='sourcing_code_error'&&f.numbers?.detail?f.numbers.detail:null);
+   const asked=codeHint&&!this.w.codeAsked(now,f.code,f.op);
+   if(asked)requests.push({...(f.repo?{repo:f.repo}:{}),...(f.unit?{unit:f.unit}:{}),...(f.log_tail?{log_tail:f.log_tail}:{}),device:f.device,failure:f.code,op:f.op,request:codeHint,times:f.count});
    told.push(f);delete s.notes[f.key];
-   lines.push(`- ${f.what}`+(d.why?`\n  ${this.w.modelName}: ${d.why}`:'')+(asked?`\n  Our code to look at: ${d.code_change}`:''));
+   lines.push(`- ${f.what}`+(d.why?`\n  ${this.w.modelName}: ${d.why}`:'')+(asked?`\n  Our code to look at: ${codeHint}`:''));
   });
   const over=Object.entries(s.told).filter(([k,v])=>v.lasting&&!open.has(k));
   for(const [k,v] of over){
@@ -187,4 +306,4 @@ class Checkup {
  // What the model kept for the daily summary instead of telling at once.
  notes(since){return Object.values(this.state.notes).filter(n=>n.at>=since).map(n=>n.what);}
 }
-module.exports={Checkup,gather,prompt,parseDecision,parseUnits,unitFindings,readUnits,EVERY};
+module.exports={Checkup,gather,prompt,parseDecision,parseUnits,unitFindings,readUnits,classifyJobJournal,readJobJournal,restartSystemdUnit,TIMERS,JOBS,SOURCING_JOBS,EVERY};

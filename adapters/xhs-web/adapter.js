@@ -96,7 +96,13 @@ class XhsWebAdapter{
      const reply=await this.request(session,'/share-decision',{decision_id:event.decision_id,note_id:event.note_id,capture},ctx.signal);for await(const _ of reply){}
      continue;
     }
-    if(!event.success)throw error(/^[A-Z][A-Z0-9_]+$/.test(event.error)?event.error:'XHS_READ_FAILED',event.error==='INVALID_BUDGET'?'item':/LOGIN|CAPTCHA|VERIFICATION|ACCOUNT/.test(event.error)?'platform':'device');
+    if(!event.success){
+     const e=error(/^[A-Z][A-Z0-9_]+$/.test(event.error)?event.error:'XHS_READ_FAILED',event.error==='INVALID_BUDGET'?'item':/LOGIN|CAPTCHA|VERIFICATION|ACCOUNT/.test(event.error)?'platform':'device');
+     if(event.diagnostics&&typeof event.diagnostics==='object')e.diagnostics=event.diagnostics;
+     if(typeof event.detail==='string'&&event.detail.trim())e.detail=event.detail.trim().slice(0,300);
+     else if(typeof event.message==='string'&&event.message.trim())e.detail=event.message.trim().slice(0,300);
+     throw e;
+    }
     final=true;ctx.commit({items:[{key:'result',value:{phase:'result',data:event.data,observed_at:new Date().toISOString()}}],checkpoint:checkpoint(ctx,this.version,seen)});await ctx.waitForDecision();
    }
    if(!final)throw error('XHS_RESULT_MISSING');

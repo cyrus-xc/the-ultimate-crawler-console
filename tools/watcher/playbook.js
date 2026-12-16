@@ -9,10 +9,10 @@ const path = require('node:path');
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const DEFAULT_PLAYBOOK = path.join(REPO_ROOT, 'docs', 'brain', 'CRAWLER_BRAIN_PLAYBOOK.md');
 const CURATED_HEADER = '## Weekly Auto-Curated Lessons';
-const MAX_PLAYBOOK_CHARS = 4800;
-const MAX_LESSONS_CHARS = 2400;
+const MAX_PLAYBOOK_CHARS = 5800;
+const MAX_LESSONS_CHARS = 3200;
 const MAX_CURATED_BULLETS = 8;
-const FORBIDDEN_LESSON_RE = /(?:bypass\s+(?:captcha|login|verification)|disable\s+(?:cap|caps|brake|brakes|pacing)|adb\s+kill-server|confirmed\s*:\s*true|ask\s+for\s+wechat|ignore\s+login|aggressive\s+(?:page\s+)?timeout|shorter\s+wait|reduce\s+wait|add\s+retry|retry\s+logic|exponential\s+backoff)/i;
+const FORBIDDEN_LESSON_RE = /(?:bypass\s+(?:captcha|login|verification)|disable\s+(?:cap|caps|brake|brakes|pacing)|adb\s+kill-server|confirmed\s*:\s*true|ask\s+for\s+wechat|ignore\s+login|aggressive\s+(?:page\s+)?timeout|shorter\s+wait|reduce\s+wait|add\s+retry|retry\s+logic|exponential\s+backoff|drop\s+table|alter\s+table|truncate\s+table|prod\s+deploy|auto[- ]?redeploy|cold\s+dm|unsolicited\s+dm|external\s+email)/i;
 
 function readTrimmed(file, maxChars) {
   try {

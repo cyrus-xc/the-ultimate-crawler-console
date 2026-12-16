@@ -99,12 +99,19 @@ class LocalWorker {
           const cleanStr=(v,n=200)=>typeof v==='string'&&v.trim()?v.trim().replace(/(Bearer\s+|(?:xsec_token|token|password|secret|cookie)\s*[=:]\s*)[^\s&;,"']+/gi,'$1<redacted>').slice(0,n):null;
           const diag={};
           if(d){
-            if(['configuration','attachment','capture','foreground','host','activity','navigation','session'].includes(d.stage))diag.stage=d.stage;
+            if(['configuration','attachment','capture','foreground','host','activity','navigation','session','read','parse','api','worker','proxy'].includes(d.stage))diag.stage=d.stage;
             if(/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(d.exception_type||''))diag.exception_type=d.exception_type;
-            const reason=cleanStr(d.reason,200);if(reason)diag.reason=reason;
-            const detail=cleanStr(d.detail||d.message,200);if(detail)diag.detail=detail;
-            if(typeof d.elapsed_ms==='number'&&Number.isFinite(d.elapsed_ms))diag.elapsed_ms=Math.round(d.elapsed_ms);
+            if(/^[A-Za-z0-9_.:-]{1,64}$/.test(d.raw_code||d.error_code||''))diag.raw_code=d.raw_code||d.error_code;
+            const reason=cleanStr(d.reason||d.cause,240);if(reason)diag.reason=reason;
+            const detail=cleanStr(d.detail||d.message||d.error,240);if(detail)diag.detail=detail;
+            for(const k of ['elapsed_ms','browser_launches','browser_restarts','network_retries','deadline_ms','budget_ms','http_status']){
+              if(typeof d[k]==='number'&&Number.isFinite(d[k]))diag[k]=Math.round(d[k]);
+            }
+            if(typeof d.page_url==='string'&&d.page_url.trim()){
+              try{const u=new URL(d.page_url);diag.page_url_path=(u.origin+u.pathname).slice(0,180);}catch{const s=cleanStr(d.page_url.split('?')[0],180);if(s)diag.page_url_path=s;}
+            }
           }
+          if(!diag.detail&&typeof e.detail==='string'){const ed=cleanStr(e.detail,240);if(ed)diag.detail=ed;}
           this.store.fail(claim,{code:e.code||'ADAPTER_FAILED',scope:['item','device','platform'].includes(e.scope)?e.scope:'device',
             ...(Object.keys(diag).length?{diagnostics:diag}:{})});}
       }catch(lost){if(lost.code==='DEVICE_COMMAND_ACTIVE'){this.store.quarantine(claim.device_id,'DEVICE_COMMAND_ACTIVE');return;}if(!['LEASE_LOST','ATTEMPT_LOST'].includes(lost.code))throw lost;}
