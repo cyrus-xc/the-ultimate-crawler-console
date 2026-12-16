@@ -501,7 +501,7 @@ class Watcher {
  async webAuthHealth(now){
   const s=(this.state.webAuthHealth??={});
   const svc=typeof this.service==='function'?this.service():this.service;
-  await runWebAuthHealthCheck({runtime:this.runtime,service:svc,fetchImpl:this.fetchImpl||fetch,state:s,nowMs:now,journal:(t,b)=>this.journal(t,b)});
+  await runWebAuthHealthCheck({runtime:this.runtime,service:svc,db:this.db,fetchImpl:this.fetchImpl||fetch,state:s,nowMs:now,journal:(t,b)=>this.journal(t,b)});
  }
  async weeklyReflection(now){
   const s=(this.state.reflection??={});

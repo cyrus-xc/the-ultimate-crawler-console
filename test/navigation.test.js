@@ -54,6 +54,26 @@ test('a profile page own notes search is passed by with Back, never tapped',asyn
  assert.ok(commands.some(a=>a.join(' ')==='input keyevent 4'));
  assert.ok(!taps.some(n=>n.center?.[1]===384),'the profile notes search was tapped');
 });
+// Redmi 12-13 11:16 and 12-16 22:15: a profile read drawn to the search path
+// sat on a profile screen whose only 搜索 belongs to the notes tab row, backed
+// out 4 times and stopped the phone with SEARCH_CONTROL_UNAVAILABLE (scope
+// device) although the profile link was right there as the fallback.
+test('a profile read drawn to the search path falls back when the search entry is not there',async()=>{
+ const row=(text,x)=>({...node(text),center:[x,384],height:40});
+ const profile=[node('个人页头图'),node('发私信'),row('已选定笔记',135),row('笔记',135),{...row('搜索',1342),class:'android.widget.ImageView',clickable:'true'}];
+ const commands=[];
+ const nav=new XhsNavigation({ui:async()=>profile,shell:async(...a)=>commands.push(a.join(' ')),tap:async()=>{},wait:async()=>{}},{guard:()=>{},writeClipboard:async()=>{}});
+ assert.equal(await nav.openProfileBySearch('a'.repeat(24),{nickname:'一条司康',redId:'5567975693'}),false,'the caller uses the profile link');
+ assert.ok(!commands.some(c=>c.startsWith('input tap')),'nothing is tapped on a screen with no search entry');
+ // The typed search box that never appears is the same miss.
+ const stale=[node('搜索')];
+ const nav2=new XhsNavigation({ui:async()=>stale,shell:async()=>{},tap:async()=>{},wait:async()=>{}},{guard:()=>{},writeClipboard:async()=>{}});
+ assert.equal(await nav2.openProfileBySearch('a'.repeat(24),{nickname:'一条司康',redId:'5567975693'}),false);
+ // Any other navigation fault still stops the read instead of being swallowed.
+ const nav3=new XhsNavigation({ui:async()=>profile,shell:async()=>{},tap:async()=>{},wait:async()=>{}},{guard:()=>{},writeClipboard:async()=>{}});
+ nav3.search=async()=>{throw Object.assign(Error('blocked'),{code:'UI_BLOCKED_BY_OVERLAY'});};
+ await assert.rejects(nav3.openProfileBySearch('a'.repeat(24),{nickname:'一条司康',redId:'5567975693'}),{code:'UI_BLOCKED_BY_OVERLAY'});
+});
 test('search returns from a previous detail by normal Back navigation',async()=>{
  const views=[[node('A previous post')],[node('搜索')],[node('','android.widget.EditText'),node('搜索','android.widget.Button')],[node('','android.widget.EditText'),node('搜索','android.widget.Button')],[node('咖啡','android.widget.EditText'),node('搜索','android.widget.Button')]],commands=[];
  const nav=new XhsNavigation({ui:async()=>views.shift(),shell:async(...a)=>commands.push(a),tap:async()=>{},wait:async()=>{}},{guard:()=>{},writeClipboard:async()=>{}});

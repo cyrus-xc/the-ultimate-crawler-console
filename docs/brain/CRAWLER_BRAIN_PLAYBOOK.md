@@ -38,3 +38,8 @@ Keep rules crisp and operational: code enforces hard limits; Qwen 3.8FN makes bo
    - 3 consecutive days with >=95% active device availability & 65/25/10 share within +/-15%p, 0 fatal timer failures, 0 canary-reverted auto-deploys, and <2% missing DB enrichment on recent profiles.
 6. **Output Discipline**:
    - All Feishu messages MUST be concise, factual English citing concrete numbers from provided facts. Never invent causes or counts.
+
+## Hard-Won Engineering & Escalation Lessons (Educated 2026-12-17)
+- **Cookie metadata != verification clearance**: Daily `auth-health.js` only reads Chromium SQLite cookie expiry metadata. An active `devices.faults` (`VERIFICATION_REQUIRED`, `LOGIN_REQUIRED`, `ACCESS_RESTRICTED`) ALWAYS overrides cookie presence; never mark an account `valid` or `Resolved` until the device fault is cleared via human verification + Resume.
+- **Optional navigation fallback vs mandatory calls**: When a human-like optional shortcut fails its UI locator (`openProfileBySearch()` hitting `SEARCH_CONTROL_UNAVAILABLE` / `SEARCH_INPUT_UNAVAILABLE`) and the caller already has a direct fallback (profile deep link), return `false` quietly rather than killing the device — while keeping mandatory callers (`social.js`, `venue_lookup.js`) failing loudly.
+- **Verification ownership (Cyrus)**: Phone/SMS/slider verification for `web:douyin:default`, `android:7e9c701e` (Redmi), and `web:xhs:default` belongs to partner **Cyrus (`cyrus-xc`)** (registered on Cyrus's phone number). Always name Cyrus explicitly in English Feishu verification alerts.

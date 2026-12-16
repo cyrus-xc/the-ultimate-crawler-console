@@ -126,7 +126,7 @@ function gather(db,{now,from,units=null}){
   JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.finished>? AND a.finished<=? ORDER BY a.rowid`).all(now-14*DAY,now)
   .map(r=>{const e=parse(r.error);return {...r,code:r.state==='succeeded'?null:e?uiCode(e):'UNKNOWN'};});
  const findings=[...unitFindings(units,from,now)],devices={};
- const all=db.prepare('SELECT id,kind,health,quarantined FROM devices').all();
+ const all=db.prepare('SELECT id,kind,health,quarantined,faults FROM devices').all();
  for(const d of all){
   const own=rows.filter(r=>r.device===d.id),win=own.filter(r=>r.at>from),last=own.at(-1);
   devices[nameOf(d.id)]={health:d.quarantined?'quarantined':d.health,reads:win.length,worked:win.filter(r=>r.state==='succeeded').length,reads_24h:own.filter(r=>r.at>now-DAY).length};
@@ -135,6 +135,12 @@ function gather(db,{now,from,units=null}){
    findings.push({key:'web:'+d.id,must:true,lasting:true,kind:'web_down',what:`the ${nameOf(d.id)} account is ${d.quarantined?'stopped':d.health} and has read nothing for over an hour`+(last?.code?` (last error ${last.code})`:'')});
   if(d.kind==='headless'&&(d.quarantined||d.health!=='ready'))
    findings.push({key:'headless:'+d.id,must:true,lasting:true,kind:'headless_down',what:`${nameOf(d.id)} is ${d.quarantined?'stopped':d.health}`+(last?.code?` (last error ${last.code})`:'')});
+  const devFaults=parse(d.faults||'{}')||{};
+  for(const [plat,fcode] of Object.entries(devFaults)){
+   if(/(?:VERIFICATION|CAPTCHA|LOGIN|RESTRICT|BANNED)/i.test(String(fcode||''))){
+    findings.push({key:`fault:${d.id}:${plat}`,must:true,lasting:true,kind:'device_auth_fault',device:d.id,what:`${nameOf(d.id)} (${plat}) has active fault ${fcode}; human verification & Resume required (assign to Cyrus for Douyin/Redmi/Web XHS)`});
+   }
+  }
   if(d.health==='ready'&&!d.quarantined&&d.kind!=='headless'&&!['web:douyin:default','web:bili:default','web:youtube:default'].includes(d.id)&&own.length&&!own.some(r=>r.at>now-DAY)&&rows.filter(r=>r.at>now-DAY).length>=20)
    findings.push({key:'idle:'+d.id,kind:'no_reads',what:`${nameOf(d.id)} is ready but has read nothing for 24 hours while the others worked`,numbers:{reads_by_others_24h:rows.filter(r=>r.at>now-DAY).length}});
  }

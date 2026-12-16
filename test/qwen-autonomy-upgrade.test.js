@@ -296,3 +296,49 @@ test('CP4 fix: CAPTURE_FAILED ObserverStartTimeout at attachment maps to self-fi
     'CAPTURE_FAILED'
   );
 });
+
+test('Auth-health never overwrites active VERIFICATION_REQUIRED device fault back to valid, and checkup flags devices.faults', async (t) => {
+  const { runWebAuthHealthCheck } = require('../tools/watcher/auth-health');
+  const Database = require('better-sqlite3');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'auth-preserve-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const runtime = path.join(dir, 'runtime');
+  const cdir = path.join(runtime, 'douyin', 'profile', 'Default');
+  fs.mkdirSync(cdir, { recursive: true });
+  const cdb = new Database(path.join(cdir, 'Cookies'));
+  cdb.exec('CREATE TABLE cookies(host_key TEXT, name TEXT, expires_utc INTEGER)');
+  cdb.prepare('INSERT INTO cookies VALUES (?,?,?)').run('.douyin.com', 'sessionid', 0);
+  cdb.close();
+
+  const store = new Store(path.join(runtime, 'queue.db'));
+  t.after(() => store.close());
+  store.register({ id: 'web:douyin:default', kind: 'web', capabilities: [{ platform: 'douyin', operation: 'profile.posts' }] });
+  store.db.prepare("UPDATE devices SET faults=? WHERE id='web:douyin:default'").run(JSON.stringify({ douyin: 'VERIFICATION_REQUIRED' }));
+  store.db.prepare("INSERT OR REPLACE INTO accounts(id,platform,device_id,auth_state,created_at,updated_at) VALUES ('account:douyin:web:douyin:default','douyin','web:douyin:default','verification_required',1,1)").run();
+
+  const patched = [];
+  const res = await runWebAuthHealthCheck({
+    runtime,
+    db: store.db,
+    service: { url: 'http://127.0.0.1:9999', token: 't' },
+    fetchImpl: async (url, opts) => { patched.push({ url, body: JSON.parse(opts.body) }); return { ok: true }; },
+    profiles: [{
+      accountId: 'account:douyin:web:douyin:default',
+      platform: 'douyin',
+      deviceId: 'web:douyin:default',
+      relCookiePath: path.join('douyin', 'profile', 'Default', 'Cookies'),
+      domainLike: '%douyin.com%',
+      anyRequired: ['sessionid'],
+      allRequired: [],
+    }],
+    force: true,
+  });
+  assert.equal(patched.length, 0, 'must NOT PATCH auth_state=valid while devices.faults has VERIFICATION_REQUIRED');
+  assert.equal(res.results[0].auth_state, 'verification_required');
+  assert.match(res.results[0].reason, /preserved_active_device_fault:VERIFICATION_REQUIRED/);
+
+  // And checkup.gather must detect active platform auth fault even if health==='ready'
+  const { gather } = require('../tools/watcher/checkup');
+  const g = gather(store.db, { now: Date.now(), from: Date.now() - HOUR });
+  assert.ok(g.findings.some((x) => x.kind === 'device_auth_fault' && /VERIFICATION_REQUIRED/.test(x.what) && /Cyrus/.test(x.what)));
+});

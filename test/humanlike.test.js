@@ -159,14 +159,19 @@ test('a clean day speeds a device up 5%, a brake returns to the last clean level
 });
 
 test('a faster level shortens the gaps between items',t=>{
- const f=pacing(t,afternoon,{speed:true});f.at(afternoon+60000);f.pacer.state(REDMI);
- f.store.db.prepare('UPDATE device_pacing SET pace=2,pace_since=? WHERE device_id=?').run(f.now(),REDMI);
- const gaps=[];
- for(let i=0;i<50;i++){let st=f.pacer.state(REDMI);while(st.state!=='ready'){f.at(st.until);st=f.pacer.state(REDMI);}
-  f.pacer.started(REDMI);f.pacer.finished(REDMI);const g=f.pacer.state(REDMI);if(g.state==='gap')gaps.push(g.until-f.now());}
- const sorted=gaps.sort((a,b)=>a-b),median=sorted[sorted.length>>1];
- assert.ok(median<6000,'median gap at double speed: '+median);
- assert.ok(sorted[0]>=2999,'never below 3 s (rounding aside)');
+ const draw=pace=>{
+  let seed=42;const rng=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296;};
+  const f=pacing(t,afternoon,{speed:true,random:rng});f.at(afternoon+60000);f.pacer.state(REDMI);
+  f.store.db.prepare('UPDATE device_pacing SET pace=?,pace_since=? WHERE device_id=?').run(pace,f.now(),REDMI);
+  const gaps=[];
+  for(let i=0;i<50;i++){let st=f.pacer.state(REDMI);while(st.state!=='ready'){f.at(st.until);st=f.pacer.state(REDMI);}
+   f.pacer.started(REDMI);f.pacer.finished(REDMI);const g=f.pacer.state(REDMI);if(g.state==='gap')gaps.push(g.until-f.now());}
+  const sorted=gaps.sort((a,b)=>a-b);
+  return {sorted,median:sorted[sorted.length>>1]};
+ };
+ const slow=draw(1),fast=draw(2);
+ assert.ok(fast.median<slow.median*0.75,'double speed shortens median gap: '+fast.median+' vs '+slow.median);
+ assert.ok(fast.sorted[0]>=2999,'never below 3 s (rounding aside)');
 });
 
 test('after a break the first item waits 10-25 seconds more',t=>{

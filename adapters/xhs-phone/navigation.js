@@ -393,7 +393,16 @@ class XhsNavigation {
   async openProfileBySearch(userId,{nickname,redId}={}){
     if(!/^[a-f0-9]{24}$/.test(userId))failed('INVALID_USER_ID');
     if(typeof nickname!=='string'||!nickname.trim()||nickname.length>60||typeof redId!=='string'||!redId)return false;
-    await this.search(nickname);
+    // The search entry may simply not be where the locator expects it on this
+    // screen (Redmi 12-13 11:16 and 12-16 22:15: a profile read drawn to the
+    // search path failed SEARCH_CONTROL_UNAVAILABLE on a screen that was a
+    // rendered profile). This is one way in, not the only one: give up
+    // quietly and let the caller fall back to the profile link.
+    try{await this.search(nickname);}
+    catch(error){
+      if(error?.code!=='SEARCH_CONTROL_UNAVAILABLE'&&error?.code!=='SEARCH_INPUT_UNAVAILABLE')throw error;
+      return false;
+    }
     await this.adb.wait(Math.round(between(this.random,700,1600)));
     let nodes=await this.ui();
     const height=Math.max(...nodes.map(n=>n.center?n.center[1]+n.height/2:0));

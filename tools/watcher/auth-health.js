@@ -90,9 +90,34 @@ function inspectCookieDb(cookiePath, { domainLike, anyRequired = [], allRequired
   }
 }
 
+const ACTIVE_AUTH_FAULT_RE = /(?:VERIFICATION|CAPTCHA|LOGIN|RESTRICT|BANNED)/i;
+const PROTECTED_AUTH_STATES = new Set(['verification_required', 'restricted', 'banned']);
+
+function readActiveDeviceFault(db, deviceId, platform) {
+  if (!db || !deviceId) return null;
+  try {
+    const dev = db.prepare('SELECT faults FROM devices WHERE id=?').get(deviceId);
+    if (dev?.faults) {
+      const faults = JSON.parse(dev.faults);
+      const code = faults?.[platform] || Object.values(faults || {}).find((v) => ACTIVE_AUTH_FAULT_RE.test(String(v || '')));
+      if (code && ACTIVE_AUTH_FAULT_RE.test(String(code))) return String(code);
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+function readCurrentAuthState(db, accountId) {
+  if (!db || !accountId) return null;
+  try {
+    const row = db.prepare('SELECT auth_state FROM accounts WHERE id=?').get(accountId);
+    return row?.auth_state || null;
+  } catch { return null; }
+}
+
 async function runWebAuthHealthCheck({
   runtime,
   service,
+  db = null,
   fetchImpl = fetch,
   state = {},
   nowMs = Date.now(),
@@ -109,15 +134,29 @@ async function runWebAuthHealthCheck({
   for (const spec of profiles) {
     const cookiePath = path.join(runtime, spec.relCookiePath);
     const probe = inspectCookieDb(cookiePath, spec, nowMs);
+    const activeFault = readActiveDeviceFault(db, spec.deviceId, spec.platform);
+    const currentAuth = readCurrentAuthState(db, spec.accountId);
+    let effectiveStatus = probe.status;
+    let effectiveReason = probe.reason;
+    let preserveFault = false;
+    if (probe.status === 'valid' && (activeFault || PROTECTED_AUTH_STATES.has(currentAuth))) {
+      preserveFault = true;
+      effectiveStatus = activeFault && /LOGIN/i.test(activeFault)
+        ? 'expired'
+        : activeFault && /RESTRICT/i.test(activeFault)
+          ? 'restricted'
+          : (PROTECTED_AUTH_STATES.has(currentAuth) ? currentAuth : 'verification_required');
+      effectiveReason = activeFault ? `preserved_active_device_fault:${activeFault}` : `preserved_auth_state:${currentAuth}`;
+    }
     const item = {
       account_id: spec.accountId,
       platform: spec.platform,
       device_id: spec.deviceId,
-      auth_state: probe.status,
-      reason: probe.reason,
+      auth_state: effectiveStatus,
+      reason: effectiveReason,
       updated: false,
     };
-    if (service?.url && service?.token && (probe.status === 'valid' || probe.status === 'expired')) {
+    if (!preserveFault && service?.url && service?.token && (effectiveStatus === 'valid' || effectiveStatus === 'expired')) {
       try {
         const res = await fetchImpl(
           `${service.url.replace(/\/$/, '')}/v1/accounts/${encodeURIComponent(spec.accountId)}`,
