@@ -263,3 +263,36 @@ test('Q2/Q5: deploy Tier-1 allows consumer.js & douyin-web/*.py while strictly b
   }
 });
 
+
+test('CP4 fix: readJobJournal receives scoped sinceMs so yesterday RockhouseError never triggers false drift', async (t) => {
+  const seenCalls = [];
+  const ended = Date.UTC(2026, 11, 16, 2, 12);
+  const f = setupCheckup(t, {
+    units: () => [
+      ...GOOD,
+      { id: 'kol-enrichment-backfill.service', enabled: true, active: 'failed', result: 'timeout', ended },
+    ],
+    readJournal: async (unit, opts) => {
+      seenCalls.push({ unit, opts });
+      return 'Dec 16 10:12:00 archlinux systemd: kol-enrichment-backfill.service: Main process exited, status=143/TERM';
+    },
+  });
+  await f.check();
+  assert.equal(seenCalls.length, 1);
+  assert.equal(seenCalls[0].unit, 'kol-enrichment-backfill.service');
+  assert.equal(seenCalls[0].opts.sinceMs, ended - 60 * 60000);
+  assert.equal(f.sent.length, 1);
+  assert.doesNotMatch(f.sent[0], /Prod schema drift/, 'timeout with scoped logs must not falsely claim schema drift');
+});
+
+test('CP4 fix: CAPTURE_FAILED ObserverStartTimeout at attachment maps to self-fixable OBSERVER_START_TIMEOUT', () => {
+  const { uiCode } = require('../service/store');
+  assert.equal(
+    uiCode({ code: 'CAPTURE_FAILED', diagnostics: { exception_type: 'ObserverStartTimeout', stage: 'attachment' } }),
+    'OBSERVER_START_TIMEOUT'
+  );
+  assert.equal(
+    uiCode({ code: 'CAPTURE_FAILED', diagnostics: { exception_type: 'OtherError', stage: 'capture' } }),
+    'CAPTURE_FAILED'
+  );
+});

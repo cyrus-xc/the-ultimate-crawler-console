@@ -71,8 +71,11 @@ function parseUnits(text){
 }
 const readUnits=()=>new Promise(resolve=>execFile('systemctl',['--user','show','--timestamp=unix','-p','Id,UnitFileState,ActiveState,Result,ExecMainExitTimestamp',...Object.keys(SERVICES),...Object.keys(OPTIONAL_SERVICES),...Object.keys(TIMERS),...Object.keys(JOBS)],
  {timeout:15000},(error,stdout)=>resolve(error&&!stdout?null:parseUnits(stdout))));
-const readJobJournal=(unit,lines=60)=>new Promise(resolve=>execFile('journalctl',['--user','-u',String(unit),'-n',String(lines),'--no-pager'],
- {timeout:10000,maxBuffer:2<<20},(error,stdout)=>resolve(error&&!stdout?'':String(stdout||''))));
+const readJobJournal=(unit,{lines=60,sinceMs=null}={})=>{
+ const args=['--user','-u',String(unit),'-n',String(lines),'--no-pager'];
+ if(typeof sinceMs==='number'&&Number.isFinite(sinceMs)&&sinceMs>0)args.push('--since','@'+Math.floor(sinceMs/1000));
+ return new Promise(resolve=>execFile('journalctl',args,{timeout:10000,maxBuffer:2<<20},(error,stdout)=>resolve(error&&!stdout?'':String(stdout||''))));
+};
 const restartSystemdUnit=unit=>new Promise(resolve=>execFile('systemctl',['--user','start','--no-block',String(unit)],
  {timeout:10000},error=>resolve(!error)));
 
@@ -113,7 +116,7 @@ function unitFindings(units,from,now){
   if(SERVICES[u.id]&&u.active!=='active')out.push({key:'service:'+u.id,must:true,lasting:true,kind:'service_down',unit:u.id,what:`${SERVICES[u.id]} is not running (${u.id}: ${u.active})`});
   if(OPTIONAL_SERVICES[u.id]&&u.enabled&&u.active!=='active')out.push({key:'service:'+u.id,must:true,lasting:true,kind:'service_down',unit:u.id,what:`${OPTIONAL_SERVICES[u.id]} is not running (${u.id}: ${u.active})`});
   if(TIMERS[u.id]&&u.enabled&&u.active!=='active')out.push({key:'timer:'+u.id,must:true,lasting:true,kind:'schedule_stopped',unit:u.id,what:`the schedule of ${TIMERS[u.id]} is stopped (${u.id}: ${u.active})`});
-  if(JOBS[u.id]&&u.result&&u.result!=='success'&&u.ended>from&&u.ended<=now)out.push({key:`job:${u.id}:${u.ended}`,must:true,kind:'job_failed',unit:u.id,result:u.result,what:`the last run of ${JOBS[u.id]} failed (${u.id}: ${u.result})`});
+  if(JOBS[u.id]&&u.result&&u.result!=='success'&&u.ended>from&&u.ended<=now)out.push({key:`job:${u.id}:${u.ended}`,must:true,kind:'job_failed',unit:u.id,result:u.result,ended:u.ended,what:`the last run of ${JOBS[u.id]} failed (${u.id}: ${u.result})`});
  }
  return out;
 }
@@ -219,7 +222,8 @@ class Checkup {
   for(const f of findings){
    if(f.kind!=='job_failed'||!f.unit||!SOURCING_JOBS.has(f.unit)){kept.push(f);continue;}
    let journal='';
-   try{journal=await this.readJournal(f.unit);}catch{journal='';}
+   const sinceMs=f.ended?Math.max(0,f.ended-60*MIN):Math.max(0,now-3*HOUR);
+   try{journal=await this.readJournal(f.unit,{sinceMs});}catch{journal='';}
    const cls=classifyJobJournal(f.unit,journal,f.result);
    if(cls.category==='prod_schema_drift'){
     kept.push({...f,kind:'prod_schema_drift',must:true,
