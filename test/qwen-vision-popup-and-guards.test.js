@@ -1,0 +1,265 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { Store } = require('../service/store');
+const { XhsNavigation } = require('../adapters/xhs-phone/navigation');
+const { XhsSocial } = require('../adapters/xhs-phone/social');
+const { normalizeEpochMs, envelope } = require('../adapters/xhs-phone/projection');
+const vt = require('../tools/watcher/vision_triage');
+const bp = require('../tools/watcher/behavior_planner');
+const operator = require('../tools/watcher/operator');
+
+const mkNode = (text, extra = {}) => ({
+  package: 'com.xingin.xhs',
+  class: 'android.widget.TextView',
+  text,
+  'content-desc': '',
+  clickable: 'true',
+  enabled: 'true',
+  center: [540, 1200],
+  width: 240,
+  height: 80,
+  ...extra,
+});
+
+test('1. navigation.js dismisses XHS personalized-notifications prompt via Don\'t show again (never Turn on)', async () => {
+  const modal = [
+    mkNode('your following', { clickable: 'false', center: [540, 600] }),
+    mkNode('Turn on personalized notifications for people you follow', { clickable: 'false', center: [540, 900] }),
+    mkNode("Don't show again", { center: [320, 1400] }),
+    mkNode('Turn on', { center: [760, 1400] }),
+  ];
+  const after = [mkNode('Following', { center: [540, 500] })];
+  const views = [modal, after];
+  const taps = [];
+  const nav = new XhsNavigation(
+    { ui: async () => views.shift() || after, tap: async n => taps.push(n), wait: async () => {} },
+    { guard: () => {} },
+  );
+  const res = await nav.ui();
+  assert.equal(taps.length, 1);
+  assert.equal(taps[0].text, "Don't show again");
+  assert.equal(res[0].text, 'Following');
+});
+
+test('2. navigation.js does NOT misclassify note detail author named "知道了" as an xhs_notice dialog', async () => {
+  const noteDetail = [
+    mkNode('知道了', { clickable: 'false', center: [200, 160] }),
+    mkNode('Follow', { center: [880, 160] }),
+    mkNode('Like 50', { center: [650, 2100] }),
+    mkNode('Save 26', { center: [800, 2100] }),
+    mkNode('Say something', { center: [220, 2100] }),
+  ];
+  const taps = [];
+  const nav = new XhsNavigation(
+    { ui: async () => noteDetail, tap: async n => taps.push(n), wait: async () => {} },
+    { guard: () => {} },
+  );
+  const res = await nav.ui();
+  assert.equal(taps.length, 0);
+  assert.equal(res.length, noteDetail.length);
+});
+
+test('3. vision_triage actively taps safe dismiss_label node, supports icon-X box, and HARD-BLOCKS security_captcha & forbidden buttons', async () => {
+  const badBtn = vt.parseVisionTriage('{"class":"harmless_popup","dismiss_label":"Turn on","dismiss_box":null,"reason":"notif"}');
+  assert.equal(badBtn.class, 'harmless_popup');
+  assert.equal(badBtn.dismiss_label, null);
+
+  const cap = vt.parseVisionTriage('{"class":"security_captcha","dismiss_label":"Close","dismiss_box":[0.8,0.2],"reason":"slider"}');
+  assert.equal(cap.dismiss_label, null);
+  assert.equal(cap.dismiss_box, null);
+
+  const tmpLog = path.join(os.tmpdir(), `vt-test-${Date.now()}.jsonl`);
+  const before = [mkNode('Promo Offer', { clickable: 'false' }), mkNode('Got it', { center: [540, 1500] })];
+  const after = [mkNode('Profile', { center: [540, 300] })];
+  let screen = before;
+  const taps = [];
+  const adb = {
+    serial: '7e9c701e',
+    ui: async () => screen,
+    tap: async n => { taps.push(n.text); screen = after; },
+    shell: async (...args) => { taps.push(args.join(' ')); screen = after; },
+    wait: async () => {},
+  };
+  const r1 = await vt.dismissPhonePopupWithVision({
+    adb,
+    code: 'UI_BLOCKED_BY_OVERLAY',
+    nodes: before,
+    pngBuffer: Buffer.alloc(2048, 1),
+    askVision: async () => '{"class":"harmless_popup","dismiss_label":"Got it","dismiss_box":null,"reason":"promo modal"}',
+    logFile: tmpLog,
+    waitMs: 0,
+  });
+  assert.equal(r1.dismissed, true);
+  assert.equal(r1.action, 'tap_node');
+  assert.deepEqual(taps, ['Got it']);
+
+  const beforeIcon = [mkNode('Special Event', { clickable: 'false', center: [540, 1100], width: 800, height: 600 })];
+  screen = beforeIcon;
+  taps.length = 0;
+  const r2 = await vt.dismissPhonePopupWithVision({
+    adb,
+    code: 'UI_BLOCKED_BY_OVERLAY',
+    nodes: beforeIcon,
+    pngBuffer: Buffer.alloc(2048, 1),
+    askVision: async () => '{"class":"harmless_popup","dismiss_label":null,"dismiss_box":[0.85,0.2],"reason":"icon X"}',
+    logFile: tmpLog,
+    waitMs: 0,
+  });
+  assert.equal(r2.dismissed, true);
+  assert.equal(r2.action, 'tap_box');
+  assert.match(taps[0], /^input tap \d+ \d+$/);
+
+  let visionCalled = false;
+  taps.length = 0;
+  const authScreen = [mkNode('请完成安全验证', { clickable: 'false' }), mkNode('关闭')];
+  const r3 = await vt.dismissPhonePopupWithVision({
+    adb,
+    code: 'UI_BLOCKED_BY_OVERLAY',
+    nodes: authScreen,
+    pngBuffer: Buffer.alloc(2048, 1),
+    askVision: async () => { visionCalled = true; return '{"class":"harmless_popup","dismiss_label":"关闭"}'; },
+    logFile: tmpLog,
+    waitMs: 0,
+  });
+  assert.equal(r3.dismissed, false);
+  assert.equal(r3.guard_blocked, 'auth_or_risk_node');
+  assert.equal(visionCalled, false);
+  assert.equal(taps.length, 0);
+  fs.rmSync(tmpLog, { force: true });
+});
+
+test('4. social.js follow() invokes Vision fallback when an unknown popup blocks FOLLOW_UNCONFIRMED', async () => {
+  const followedProfile = [
+    mkNode('张轶柯Echo', { clickable: 'false', center: [300, 320] }),
+    mkNode('rednote ID: 123456', { clickable: 'false', center: [300, 420] }),
+    mkNode('Following', { center: [760, 560] }),
+    mkNode('Message', { center: [920, 560] }),
+    mkNode('Notes', { center: [200, 900] }),
+    mkNode('Followers', { center: [320, 720] }),
+  ];
+  const unknownPopup = [mkNode('New creator perk!', { clickable: 'false' }), mkNode('Mystery Close', { center: [540, 1500] })];
+  let current = unknownPopup;
+  let visionCalls = 0;
+  const nav = {
+    ui: async () => current,
+    tryVisionDismiss: async (code) => {
+      visionCalls++;
+      assert.equal(code, 'FOLLOW_UNCONFIRMED');
+      current = followedProfile;
+      return followedProfile;
+    },
+  };
+  const adb = { tap: async () => {}, shell: async () => {}, wait: async () => {} };
+  const s = new XhsSocial(adb, { nav, sleep: async () => {}, random: () => 0.3 });
+  s.openProfile = async () => [
+    mkNode('张轶柯Echo', { clickable: 'false', center: [300, 320] }),
+    mkNode('rednote ID: 123456', { clickable: 'false', center: [300, 420] }),
+    mkNode('Follow', { center: [760, 560] }),
+    mkNode('Message', { center: [920, 560] }),
+    mkNode('Notes', { center: [200, 900] }),
+    mkNode('Followers', { center: [320, 720] }),
+  ];
+  s.profileTop = s.openProfile;
+  const out = await s.follow({ nickname: '张轶柯Echo', user_id: '5adb6031e8ac2b6cd617dd1b', read_notes: 0 });
+  assert.equal(out.state, 'followed');
+  assert.equal(out.red_id, '123456');
+  assert.equal(visionCalls, 1);
+});
+
+test('5. behavior_planner excludes item-scope INVALID_BUDGET from anti-bot friction and blocks hallucinated error codes', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-test-'));
+  const store = new Store(path.join(dir, 'q.db'));
+  const now = Date.now();
+  store.db.prepare("INSERT INTO devices(id,kind,capabilities,health) VALUES('web:xhs:default','web','[]','ready')").run();
+  store.db.prepare("INSERT INTO requests(id,scope,key,hash,payload,state,created,updated,queued_at) VALUES('r1','s','k1','h','{\"platform\":\"xiaohongshu\",\"operation\":\"profile.posts\"}','failed',?,?,?)").run(now - 60000, now - 60000, now - 60000);
+  store.db.prepare("INSERT INTO units(id,request_id,target,state) VALUES('u1','r1','{}','failed')").run();
+  store.db.prepare("INSERT INTO attempts(id,unit_id,device_id,state,started,finished,error) VALUES('a1','u1','web:xhs:default','failed',?,?,?)").run(now - 50000, now - 49000, JSON.stringify({ code: 'INVALID_BUDGET', scope: 'item' }));
+  store.db.prepare("INSERT INTO attempts(id,unit_id,device_id,state,started,finished,error) VALUES('a2','u1','web:xhs:default','failed',?,?,?)").run(now - 40000, now - 39000, JSON.stringify({ code: 'INVALID_BUDGET', scope: 'item' }));
+  const tel = bp.collectDeviceTelemetry(store.db, 'web:xhs:default', now);
+  assert.equal(tel.friction_24h, 0);
+  assert.equal(tel.non_antibot_errors_24h, 2);
+  assert.equal(tel.non_antibot_codes[0].code, 'INVALID_BUDGET');
+
+  const plan = bp.parseBehaviorAnswer(
+    JSON.stringify({
+      daily_cap: 148,
+      peak_hours: [10, 15],
+      quiet_hours: [12, 17],
+      burst_style: 'cautious_slow',
+      gap_multiplier: 1.25,
+      friction_prebrake: true,
+      reason: 'Mitigate CRAWLER_ACCESS_UNAVAILABLE errors.',
+    }),
+    { daily_min: 142, daily_max: 176 },
+    { frictionCount: 0, yesterdayCount: 160, hoursSinceBrake: null, allowedCodes: new Set() },
+  );
+  assert.equal(plan.friction_prebrake, false);
+  assert.ok(!plan.reason.includes('CRAWLER_ACCESS_UNAVAILABLE'));
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('6. operator.js enforces code_change on chronic internal adapter failures (>=3x/14d)', () => {
+  const facts = {
+    failure: 'OBSERVER_DETACHED',
+    during: 'profile.posts',
+    same_failure_before_14_days: { times: 7, next_read_worked: 6, next_read_failed_the_same_way: 1 },
+  };
+  const d = operator.parseDecision('{"action":"reconnect","why":"Previous stop was 11h ago.","code_change":null}', ['reconnect', 'rest'], facts);
+  assert.equal(d.action, 'reconnect');
+  assert.ok(typeof d.code_change === 'string' && d.code_change.includes('OBSERVER_DETACHED'));
+});
+
+test('7. projection.js normalizes 10-digit phone seconds to 13-digit ms and rejects pre-2000/1970 timestamps', () => {
+  const nowMs = Date.parse('2026-12-17T04:00:00Z');
+  assert.equal(normalizeEpochMs(1765000000, nowMs), 1765000000000);
+  assert.equal(normalizeEpochMs(1765000000000, nowMs), 1765000000000);
+  assert.equal(normalizeEpochMs(1796722, nowMs), null);
+  assert.equal(normalizeEpochMs(0, nowMs), null);
+  assert.equal(normalizeEpochMs(9999999999999, nowMs), null);
+
+  const noteId = '691234560000000001000001';
+  const env = envelope({
+    captured_at_ms: nowMs,
+    operation: 'user_posted',
+    response: { data: { notes: [{ id: noteId, title: 'test', create_time: 1765000000, user: { userid: 'u1' } }] } },
+    request: {},
+  }, 'profile.posts', { user_id: 'u1' });
+  assert.equal(env.data.raw.feeds[0].noteCard.time, 1765000000000);
+  assert.equal(env.data.native_list_observations[noteId].create_time, 1765000000);
+});
+
+test('8. social.js openProfile falls back to verified user_id deep-link on USER_AMBIGUOUS namesakes', async () => {
+  const ambiguousSearch = [
+    mkNode('All', { center: [100, 300], height: 60 }),
+    mkNode('Users', { center: [260, 300], height: 60, selected: 'true' }),
+    mkNode('梁一口echo', { center: [260, 620], height: 60 }),
+    mkNode('rednote ID: 111111', { center: [260, 720], height: 50 }),
+    mkNode('梁一口echo', { center: [260, 960], height: 60 }),
+    mkNode('rednote ID: 222222', { center: [260, 1060], height: 50 }),
+  ];
+  const resolvedProfile = [
+    mkNode('梁一口echo', { clickable: 'false', center: [300, 320] }),
+    mkNode('rednote ID: 111111', { clickable: 'false', center: [300, 420] }),
+    mkNode('Following', { center: [760, 560] }),
+    mkNode('Message', { center: [920, 560] }),
+    mkNode('Notes', { center: [200, 900] }),
+  ];
+  let screen = ambiguousSearch;
+  let openedUid = null;
+  const nav = {
+    ui: async () => screen,
+    search: async () => {},
+    openProfile: async uid => { openedUid = uid; screen = resolvedProfile; },
+  };
+  const adb = { tap: async () => {}, shell: async () => {}, wait: async () => {} };
+  const s = new XhsSocial(adb, { nav, sleep: async () => {}, random: () => 0.3 });
+  s.returnHome = async () => {};
+  const nodes = await s.openProfile('梁一口echo', { userId: '5b3c477be8ac2b6f7b0b58e0' });
+  assert.equal(openedUid, '5b3c477be8ac2b6f7b0b58e0');
+  assert.ok(nodes.some(n => n.text === '梁一口echo'));
+});

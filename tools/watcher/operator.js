@@ -58,16 +58,22 @@ function prompt(facts,options,playbook=''){
   (options.includes('rest')?'How to decide:\n'+
   '- reconnect: the normal answer. A stop whose previous stop was more than 2 hours earlier is a one-off.\n'+
   '- rest: the previous stop was less than 2 hours before this one and there were fewer than about 10 good reads between them, so returning it at once did not hold.\n':'')+
-  'code_change: null when this failure came fewer than twice before (same_failure_before_14_days.times). Otherwise one sentence naming the step of our adapter that keeps failing, from the failure, its meaning and the operation; null if the facts do not show which step.\n'+
+  'code_change: null when this failure came fewer than twice before (same_failure_before_14_days.times). When same_failure_before_14_days.times >= 2 on an internal failure (e.g. OBSERVER_DETACHED, OBSERVER_START_TIMEOUT, SEARCH_CONTROL_UNAVAILABLE, APP_MAIN_PROCESS_MISMATCH, PROFILE_RESTORE_UNCONFIRMED), you MUST provide one crisp sentence naming the failing adapter/observer step so fix-draft investigates it; null only if times < 2 or the facts truly do not identify any step.\n'+
   'Return only JSON: {"action":"one of the actions","why":"one plain English sentence for partners that cites a number from the facts","code_change":null or "one sentence"}'+ (playbook?'\n\n'+playbook:'');
  return {system,user:JSON.stringify(facts)};
 }
 // null when the answer is unusable: the caller then follows the fixed rule.
+const CHRONIC_INTERNAL_CODES=new Set(['OBSERVER_DETACHED','OBSERVER_START_TIMEOUT','SEARCH_CONTROL_UNAVAILABLE','APP_MAIN_PROCESS_MISMATCH','PROFILE_RESTORE_UNCONFIRMED','APP_WARNING_CANCEL_UNAVAILABLE','APP_WARNING_DISMISS_FAILED']);
 function parseDecision(text,options,facts){
  const j=text?parse(String(text).match(/\{[\s\S]*\}/)?.[0]||''):null;
  if(!j||!options.includes(j.action)||typeof j.why!=='string'||!j.why.trim())return null;
- const repeated=(facts?.same_failure_before_14_days?.times??0)>=2;
- return {action:j.action,why:j.why.trim().slice(0,300),
-  code_change:repeated&&typeof j.code_change==='string'&&j.code_change.trim()?j.code_change.trim().slice(0,300):null};
+ const times=facts?.same_failure_before_14_days?.times??0;
+ const repeated=times>=2;
+ let codeChange=repeated&&typeof j.code_change==='string'&&j.code_change.trim()?j.code_change.trim().slice(0,300):null;
+ // Permanent guard: if an internal adapter failure repeats >=3x in 14d and the model still omits code_change, synthesize one.
+ if(!codeChange&&times>=3&&facts?.failure&&CHRONIC_INTERNAL_CODES.has(facts.failure)&&!PLATFORM_SIGNALS.has(facts.failure)){
+  codeChange=`${facts.failure} has recurred ${times} times in 14 days during ${facts.during||'adapter'} operations; inspect and harden the adapter recovery step.`;
+ }
+ return {action:j.action,why:j.why.trim().slice(0,300),code_change:codeChange};
 }
 module.exports={ACTIONS,REST_MIN,caseFacts,prompt,parseDecision,modelName};

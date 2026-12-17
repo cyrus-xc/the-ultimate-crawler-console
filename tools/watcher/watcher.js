@@ -28,7 +28,8 @@ const {runWebAuthHealthCheck}=require('./auth-health');
 const {runWeeklyReflection}=require('./reflection');
 const {probePhoneProxy,NETWORK_SUSPECT_CODES}=require('./phone_proxy');
 const {planDailyRhythm,collectFleetShare,FLEET_TARGET_SHARE}=require('./behavior_planner');
-const {triagePhoneError,TRIAGE_CODES}=require('./vision_triage');
+const {triagePhoneError,dismissPhonePopupWithVision,TRIAGE_CODES}=require('./vision_triage');
+const {AndroidAdb}=require('../../android/android_adb');
 const config=require('../settings');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
@@ -332,7 +333,13 @@ class Watcher {
     else{
      const vt=await this.triageIncidentVision(d,plan.fix.code,now);
      if(vt?.class==='security_captcha')codes.push('PHONE_VISION_CAPTCHA:'+plan.fix.code);
-     else{const r=await this.selfFix(d,plan.fix,now);if(r===false)codes.push('SELF_FIX_FAILED:'+plan.fix.code);}
+     else{
+      if(vt?.class==='harmless_popup'&&(vt.dismiss_label||vt.dismiss_box)){
+       const dr=await this.dismissVisionPopup(d,plan.fix.code,vt,now);
+       if(dr?.guard_blocked)codes.push('PHONE_VISION_CAPTCHA:'+plan.fix.code);
+       else{const r=await this.selfFix(d,plan.fix,now);if(r===false)codes.push('SELF_FIX_FAILED:'+plan.fix.code);}
+      }else{const r=await this.selfFix(d,plan.fix,now);if(r===false)codes.push('SELF_FIX_FAILED:'+plan.fix.code);}
+     }
     }
    }
    }
@@ -652,6 +659,19 @@ class Watcher {
   if(this.visionTriage)return this.visionTriage(device,code,now);
   const src=this.llmSource();if(!src)return null;
   return triagePhoneError({serial:device.serial,code,source:src,logFile:path.join(this.dir,'vision-triage.jsonl'),now}).catch(()=>null);
+ }
+ async dismissVisionPopup(device,code,triage,now){
+  if(!device?.serial||!triage||triage.class!=='harmless_popup')return null;
+  if(this.visionDismiss)return this.visionDismiss(device,code,triage,now);
+  if(process.env.NODE_TEST_CONTEXT)return null;
+  try{
+   const adb=new AndroidAdb(device.serial);
+   const res=await dismissPhonePopupWithVision({adb,serial:device.serial,code,triage,logFile:path.join(this.dir,'vision-triage.jsonl'),now});
+   if(res?.dismissed){
+    this.journal(`Vision 팝업 자동 해제 · ${device.id}`,`- 원인 ${code}\n- Qwen Vision 판별: harmless_popup (${triage.reason||'-'})\n- 실행: ${res.action} (${res.tapped_label||JSON.stringify(res.tapped_point)}) -> 화면 전환 확인`);
+   }
+   return res;
+  }catch{return null;}
  }
  async cycle(){
   const now=this.now();

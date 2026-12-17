@@ -2,6 +2,7 @@
 const {DevicePause}=require('../../android/android_adb');
 const {writeAndroidClipboard}=require('../../android/android_clipboard');
 const {UiLocator,SORT_ANCHORS}=require('../../android/ui_locator');
+const {createPhoneVisionDismisser}=require('../../tools/watcher/vision_triage');
 const RESET_LABELS=['重置','Reset','Clear'];
 const QUICK_ROW=['综合','最新','附近','Top','Latest','Nearby'];
 // The tab bar of a results page: 全部 with 用户 on the same line.
@@ -63,14 +64,26 @@ function knownOplusWarning(nodes){
  const own=nodes.filter(n=>n.package==='com.oplus.battery');
  return own.some(n=>label(n)==='“小红书”异常')&&own.some(n=>label(n)==='“小红书”运行异常，建议前往软件商店更新至最新版本。');
 }
-// Dialogs with one known, harmless dismissal. Never accept an update/install.
-const LATER=/^(?:稍后再说|以后再说|暂不更新|暂不升级)$/;
+// Dialogs with one known, harmless dismissal. Never accept an update/install/permission grant.
+const LATER=/^(?:稍后再说|以后再说|暂不更新|暂不升级|暂不开启|不再提示|下次再说|不用了|跳过|残忍拒绝|Not now|No thanks|No, thanks|Don't show again|Maybe later|Later|Skip|Dismiss|나중에|다시 보지 않기|건너뛰기)$/i;
 const NOTICE_OK=/^(?:知道了|我知道了|好的|Got it|OK|Ok|확인|알겠어요)$/;
+const NOTIF_PROMPT_RE=/Turn on personalized notifications|when people you follow post new content|开启(?:消息)?通知|打开(?:消息)?推送|接收(?:更新|直播)?通知/i;
+const NOTIF_DISMISS_RE=/^(?:Don't show again|Not now|No thanks|Cancel|Later|暂不开启|暂不|以后再说|稍后再说|不再提示|取消|关闭|不用了)$/i;
 const FEED_CARD=/^(?:笔记|视频|图文|图片|Note|Video|Image|Photo|Post)(?:[,，]|\s{2,})[\s\S]+(?:来自|from )/i;
 const AUTH_WORDS=/验证|验证码|登录|滑块|手机号|密码|Verif|Log ?in|Sign ?in|captcha|password|인증|로그인/i;
 const RISK_WORDS=/异常|风险|频繁|违规|限制|封禁|unusual|frequent|restrict|violat|suspend|비정상|제한/i;
 function isFeedScreen(own){return own.filter(n=>FEED_CARD.test(String(n['content-desc']||label(n)))).length>=2;}
 function isFeedAuthorLabel(own,txt){return own.some(n=>{const d=String(n['content-desc']||label(n));return FEED_CARD.test(d)&&(d.includes('来自'+txt)||d.includes('from '+txt));});}
+// A note detail screen (e.g. creator literally named '知道了' on Redmi 12-13/14)
+// carries engagement buttons (Like/Save/Comment or Say something); without risk
+// wording, a single author text node must never be mistaken for an XHS notice modal.
+function isNoteDetailScreen(own){
+ if(isNoteUi(own))return true;
+ const lbls=own.map(label);
+ const hasEngage=lbls.some(t=>/^(?:Like|赞)\s*\d*$/i.test(t))&&lbls.some(t=>/^(?:Save|收藏)\s*\d*$/i.test(t));
+ const hasComment=lbls.some(t=>/^(?:Say something|说点什么|Comment\s*\d*|评论\s*\d*|\d+\s*comment\(s\))$/i.test(t));
+ return hasEngage&&hasComment;
+}
 const KNOWN_DIALOGS=[
  {id:'oplus_battery_warning',match:knownOplusWarning,
   dismiss:n=>n.package==='com.oplus.battery'&&label(n)==='取消'&&n.class==='android.widget.Button'},
@@ -78,17 +91,24 @@ const KNOWN_DIALOGS=[
   match:nodes=>{const own=nodes.filter(n=>n.package==='com.xingin.xhs');
    return own.some(n=>/^(?:免流量升级|发现新版本|版本更新|立即升级|立即更新|立即安装)$/.test(label(n)))&&own.some(n=>LATER.test(label(n)));},
   dismiss:n=>n.package==='com.xingin.xhs'&&LATER.test(label(n))},
+ // Post-follow / feature notification sheet ("Turn on personalized notifications... | Don't show again | Turn on").
+ // Dismiss strictly through the negative/later control; never tap "Turn on" or "开启".
+ {id:'xhs_notification_prompt',
+  match:nodes=>{const own=nodes.filter(n=>n.package==='com.xingin.xhs');
+   if(own.some(n=>AUTH_WORDS.test(label(n))||RISK_WORDS.test(label(n))||/EditText/.test(n.class||'')))return false;
+   return own.some(n=>NOTIF_PROMPT_RE.test(label(n)))&&own.some(n=>NOTIF_DISMISS_RE.test(label(n)));},
+  dismiss:n=>n.package==='com.xingin.xhs'&&NOTIF_DISMISS_RE.test(label(n))},
  // An XHS notice with one acknowledge button and nothing to type.
- // Normal feed cards or author nicknames (e.g. a creator literally named '知道了'
- // on the home feed, 12-12 07:04 OPPO warmup) without risk wording must never
- // match as a dialog. Real untappable dialogs/risk notices still match so ui()
- // records them and pauses on risk. Login/verification prompts never match here.
+ // Normal feed cards, note detail author nicknames (e.g. a creator literally named
+ // '知道了' on home feed or note detail) without risk wording must never match as
+ // a dialog. Real untappable dialogs/risk notices still match so ui() records them
+ // and pauses on risk. Login/verification prompts never match here.
  {id:'xhs_notice',
   match:nodes=>{const own=nodes.filter(n=>n.package==='com.xingin.xhs');
    const hits=own.filter(n=>NOTICE_OK.test(label(n)));
    if(hits.length!==1||own.some(n=>AUTH_WORDS.test(label(n))||/EditText/.test(n.class||'')))return false;
    const hasRisk=own.some(n=>RISK_WORDS.test(label(n)));
-   if(!hasRisk&&(isFeedScreen(own)||isFeedAuthorLabel(own,label(hits[0]))))return false;
+   if(!hasRisk&&(isFeedScreen(own)||isNoteDetailScreen(own)||isFeedAuthorLabel(own,label(hits[0]))))return false;
    return true;},
   dismiss:n=>n.package==='com.xingin.xhs'&&NOTICE_OK.test(label(n))},
 ];
@@ -104,13 +124,30 @@ const fingerprint=nodes=>nodes.map(n=>label(n)).filter(Boolean).join('|');
 const between=(random,min,max)=>min+random()*(max-min);
 
 class XhsNavigation {
-  constructor(adb,{guard,writeClipboard=writeAndroidClipboard,locator,clipboardPort,random=Math.random,searchInput='clipboard'}={}) {
+  constructor(adb,{guard,writeClipboard=writeAndroidClipboard,locator,clipboardPort,random=Math.random,searchInput='clipboard',visionDismiss}={}) {
     if(typeof guard!=='function')throw new Error('Device lease guard required');
     if(!['clipboard','deeplink'].includes(searchInput))throw new Error('Unsupported search input');
     this.adb=adb;this.guard=guard;this.writeClipboard=writeClipboard;this.random=random;this.searchInput=searchInput;this.pendingQuery=null;
     this.clipboardPort=clipboardPort;this.locator=locator||new UiLocator({serial:adb.serial||'offline',appVersion:'unverified'});this.pendingSort=null;
+    const autoVision=visionDismiss===undefined&&!process.env.NODE_TEST_CONTEXT&&process.env.CRAWLER_VISION_POPUP_DISMISS!=='0'&&Boolean(adb?.serial&&adb?.tap&&adb?.shell);
+    this.visionDismiss=typeof visionDismiss==='function'?visionDismiss:(autoVision?createPhoneVisionDismisser({adb,serial:adb.serial}):null);
+    this.visionAttempts=0;
   }
   async action(fn){await this.guard();return await fn();}
+  async tryVisionDismiss(code,nodes){
+    if(!this.visionDismiss||this.visionAttempts>=2)return null;
+    this.visionAttempts++;
+    await this.guard();
+    let res;
+    try{res=await this.visionDismiss(code,nodes);}catch{return null;}
+    if(!res)return null;
+    if(res.class==='security_captcha')throw new DevicePause('VERIFICATION_REQUIRED','PHONE_VISION_CAPTCHA');
+    if(res.dismissed){
+      this.adb.logIncident?.({kind:'dialog_dismissed',dialog:'vision:'+code,labels:(nodes||[]).map(label).filter(Boolean).slice(0,20)});
+      return res.nodes||await this.adb.ui();
+    }
+    return null;
+  }
   async ui(){
     await this.guard();let nodes=await this.adb.ui();
     // Dismiss only listed dialogs through their unique harmless control (the
@@ -128,11 +165,21 @@ class XhsNavigation {
        this.adb.logIncident?.({kind:'dialog_unhandled',dialog:dialog.id,labels});
        // A risk notice we cannot acknowledge is still a restriction, never a repairable UI miss.
        if(risk)throw new DevicePause('XHS_ACCESS_RESTRICTED','XHS_ACCESS_RESTRICTED');
+       if(dialog.id!=='oplus_battery_warning'){
+        const after=await this.tryVisionDismiss('APP_WARNING_CANCEL_UNAVAILABLE',nodes);
+        if(after&&!dialog.match(after)){nodes=after;continue;}
+       }
        throw error;
       }
       await this.tap(control);this.adb.logIncident?.({kind:'dialog_dismissed',dialog:dialog.id,labels});
       await this.adb.wait(600);await this.guard();nodes=await this.adb.ui();
-      if(dialog.match(nodes))failed('APP_WARNING_DISMISS_FAILED');
+      if(dialog.match(nodes)){
+       if(dialog.id!=='oplus_battery_warning'&&!risk){
+        const after=await this.tryVisionDismiss('APP_WARNING_DISMISS_FAILED',nodes);
+        if(after&&!dialog.match(after)){nodes=after;continue;}
+       }
+       failed('APP_WARNING_DISMISS_FAILED');
+      }
       // A notice about the account (unusual activity, too frequent, ...) stops
       // collection like any other restriction signal, after it is recorded.
       if(risk)throw new DevicePause('XHS_ACCESS_RESTRICTED','XHS_ACCESS_RESTRICTED');
@@ -524,7 +571,13 @@ class XhsNavigation {
       const before=(await this.swipe(1,{guard}))?.nodes;
       if(!before)continue;
       if(last!==null&&fingerprint(before)===last){
-        if(++unchanged>=2)this.blocked(before);
+        if(++unchanged>=2){
+          if(overlayIn(before)){
+            const cleared=await this.tryVisionDismiss('UI_BLOCKED_BY_OVERLAY',before);
+            if(cleared){unchanged=0;last=fingerprint(cleared);continue;}
+          }
+          this.blocked(before);
+        }
         await this.adb.wait(Math.round(between(this.random,2500,6000)));guard();
       }else unchanged=0;
       last=fingerprint(before);

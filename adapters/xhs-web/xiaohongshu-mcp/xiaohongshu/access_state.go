@@ -128,6 +128,9 @@ func sampleAccess(page *rod.Page) error {
 // otherwise the readiness probe never advances and the read burns its whole
 // budget. If it does not clear, return CRAWLER_RATE_LIMITED for backoff.
 func waitEvidenceReady(ctx context.Context, page *rod.Page, script string) error {
+	started := time.Now()
+	domDismissTried := false
+	visionDismissTried := false
 	for {
 		if err := checkAccess(page.Context(ctx)); err != nil {
 			return err
@@ -141,6 +144,24 @@ func waitEvidenceReady(ctx context.Context, page *rod.Page, script string) error
 		}
 		if result.Value.Bool() {
 			return nil
+		}
+		if !domDismissTried {
+			domDismissTried = true
+			if DismissHarmlessOverlays(ctx, page) > 0 {
+				continue
+			}
+		} else if !visionDismissTried && time.Since(started) >= 3500*time.Millisecond {
+			visionDismissTried = true
+			if DismissHarmlessOverlays(ctx, page) > 0 {
+				continue
+			}
+			dismissed, verr := DismissOverlayWithVision(ctx, page, "WAIT_EVIDENCE_STALLED")
+			if verr != nil {
+				return verr
+			}
+			if dismissed {
+				continue
+			}
 		}
 		select {
 		case <-ctx.Done():

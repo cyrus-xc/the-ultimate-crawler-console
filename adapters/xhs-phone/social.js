@@ -385,6 +385,15 @@ class XhsSocial {
  async waitFor(predicate,code,{tries=5,min=500,max=1300}={}){
   let nodes;
   for(let attempt=0;attempt<tries;attempt++){nodes=await this.ui();if(predicate(nodes))return nodes;if(attempt<tries-1)await this.pause(min,max);}
+  if(this.nav?.tryVisionDismiss&&['FOLLOW_UNCONFIRMED','PROFILE_UNCONFIRMED','SEARCH_RESULTS_UNOBSERVED','CHAT_UNCONFIRMED'].includes(code)){
+   let cleared=null;
+   try{cleared=await this.nav.tryVisionDismiss('UI_BLOCKED_BY_OVERLAY',nodes);}
+   catch(err){if(err?.code==='VERIFICATION_REQUIRED')fail('VERIFICATION_REQUIRED','platform','PHONE_VISION_CAPTCHA');throw err;}
+   if(cleared){
+    nodes=await this.ui();
+    if(predicate(nodes))return nodes;
+   }
+  }
   this.adb.logIncident?.({kind:'activity_ui_miss',code,labels:(nodes||[]).map(label).filter(Boolean).slice(0,30)});
   fail(code,'item',(nodes||[]).map(label).filter(Boolean).slice(0,12).join('|'));
  }
@@ -441,7 +450,7 @@ class XhsSocial {
  // showing it, which the profile must show again before anything is tapped there.
  // Without a 小红书号, namesakes are told apart by the follower count we know:
  // the one row within 15% of it (12-04: 憨堡爱好者, 40.9万 fans, had namesakes).
- async openProfile(nickname,{redId=null,followers=null}={}){
+ async openProfile(nickname,{redId=null,followers=null,userId=null}={}){
   // A phone that searches through XHS's own search link gets there from any
   // screen; only the typed search starts from home.
   if(this.searchInput==='clipboard')await this.returnHome();
@@ -459,7 +468,21 @@ class XhsSocial {
    if(close.length===1)rows=close;
   }
   if(!rows.length)fail(redId&&named.length?'USER_IDENTITY_UNMATCHED':'USER_NOT_FOUND','item',nickname);
-  if(rows.length>1)fail('USER_AMBIGUOUS','item',nickname);
+  if(rows.length>1){
+   // When search namesakes cannot be disambiguated by redId/followers, fall back to
+   // the verified 24-hex user_id profile link (e.g. 梁一口echo) and confirm nickname/redId on arrival.
+   if(userId&&/^[a-f0-9]{24}$/i.test(String(userId))&&this.nav?.openProfile){
+    this.trace.push('user_deeplink_fallback');
+    await this.nav.openProfile(String(userId).toLowerCase());
+    await this.pause(900,2000);
+    nodes=await this.waitFor(n=>isProfile(n)&&profileName(n,nickname),'PROFILE_UNCONFIRMED',{tries:6});
+    const shown=profileRedId(nodes);
+    if(redId&&shown&&shown!==redId)fail('PROFILE_IDENTITY_MISMATCH','item',nickname);
+    this.trace.push('profile');
+    return nodes;
+   }
+   fail('USER_AMBIGUOUS','item',nickname);
+  }
   this.trace.push('user_result');
   await this.tap(rows[0].node,900,2000);
   nodes=await this.waitFor(n=>isProfile(n)&&profileName(n,nickname),'PROFILE_UNCONFIRMED',{tries:6});
@@ -523,7 +546,7 @@ class XhsSocial {
  // ---- routes -----------------------------------------------------------------
  async follow({nickname,user_id,read_notes=3,followers=null}){
   const identity=user_id?this.identify(user_id):null;
-  let nodes=await this.openProfile(nickname,{redId:identity?.redId||null,followers});
+  let nodes=await this.openProfile(nickname,{redId:identity?.redId||null,followers:followers||identity?.followers||null});
   let state=followState(nodes);
   if(state?.state==='followed')return {state:'already',notes_read:0};
   await this.pause(1500,5000);
@@ -548,17 +571,28 @@ class XhsSocial {
   // The App may show something else for a moment after the tap (seen on the
   // Redmi: the follow had gone through, the profile was not shown for ~12 s).
   // Look a while longer, never tap again, and keep what was on screen.
+  let visionTried=false;
   for(let attempt=0;attempt<6;attempt++){
    nodes=await this.ui();this.actionRisk(nodes);
    // The 小红书号 seen here is kept with the follow: the DM to this creator
    // finds the same account among namesakes by it.
    if(isProfile(nodes)&&followState(nodes)?.state==='followed'){await this.pause(1500,4500);const red=profileRedId(nodes);return {state:'followed',notes_read:read,...(red?{red_id:red}:{})};}
+   if(attempt===2&&!visionTried&&this.nav?.tryVisionDismiss){
+    visionTried=true;
+    let cleared=null;
+    try{cleared=await this.nav.tryVisionDismiss('FOLLOW_UNCONFIRMED',nodes);}
+    catch(err){if(err?.code==='VERIFICATION_REQUIRED')fail('VERIFICATION_REQUIRED','platform','PHONE_VISION_CAPTCHA');throw err;}
+    if(cleared){
+     nodes=await this.ui();this.actionRisk(nodes);
+     if(isProfile(nodes)&&followState(nodes)?.state==='followed'){await this.pause(1500,4500);const red=profileRedId(nodes);return {state:'followed',notes_read:read,...(red?{red_id:red}:{})};}
+    }
+   }
    await this.pause(...(attempt<3?[600,1400]:[2500,4500]));
   }
   fail('FOLLOW_UNCONFIRMED','item',nodes.map(label).filter(Boolean).slice(0,20).join('|'));
  }
- async openChat(nickname,{redId=null}={}){
-  let nodes=await this.openProfile(nickname,{redId});
+ async openChat(nickname,{redId=null,followers=null,userId=null}={}){
+  let nodes=await this.openProfile(nickname,{redId,followers,userId});
   await this.pause(2000,7000);
   if(this.random()<.5){await this.scroll(nodes,1);await this.pause(1500,5000);nodes=await this.profileTop(nickname);}
   const {message}=profileControls(nodes);
@@ -568,12 +602,14 @@ class XhsSocial {
   this.trace.push('chat');
   return nodes;
  }
- async dm({nickname,message,dry_run=false,user_id,red_id}){
+ async dm({nickname,message,dry_run=false,user_id,red_id,followers=null}){
   if(!this.textInput)fail('PHONE_TEXT_INPUT_UNSUPPORTED');
   // The same namesake check as a follow (12-04: DM #38 failed USER_AMBIGUOUS
-  // although this user_id's 小红书号 was known): the follow's own reading first.
-  const redId=red_id||(user_id?this.identify(user_id)?.redId:null)||null;
-  let nodes=await this.openChat(nickname,{redId});
+  // although this user_id's 小红书号 was known): use follow identity + followers + user_id fallback.
+  const ident=user_id?this.identify(user_id):null;
+  const redId=red_id||ident?.redId||null;
+  const knownFans=followers||ident?.followers||null;
+  let nodes=await this.openChat(nickname,{redId,followers:knownFans,userId:user_id||null});
   const wanted=normalizeText(message);
   // A retry after an uncertain send must not send twice.
   if(inChat(nodes,wanted))return {state:'already'};

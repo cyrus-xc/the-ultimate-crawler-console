@@ -178,7 +178,15 @@ func FollowUser(ctx context.Context, page *rod.Page, uid, token string) (string,
 	// 3 of 6 web follows (12-04).
 	_ = Wheel(ctx, page, -(down + 40 + rand.Float64()*160), 1)
 	humanize.Delay(ctx, humanize.BetweenScroll)
+	DismissHarmlessOverlays(ctx, page)
 	button, err := followButton(ctx, page)
+	if err != nil {
+		if dismissed, verr := DismissOverlayWithVision(ctx, page, "FOLLOW_BUTTON_NOT_FOUND"); verr != nil {
+			return "", verr
+		} else if dismissed {
+			button, err = followButton(ctx, page)
+		}
+	}
 	if err != nil {
 		return "", err
 	}

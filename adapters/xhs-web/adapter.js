@@ -68,7 +68,10 @@ class XhsWebAdapter{
    const browserClass=this.deviceId==='web:xhs:default'?'ultimate-crawler-xhs':'ultimate-crawler-'+String(this.deviceId).replace(/[^a-z0-9_-]/gi,'-');
    try{
     childEnv=await this.resolveProxyEnv();
-    child=this.spawnProcess(this.env.XHS_CRAWLER_BIN,['serve'],{env:{...childEnv,XHS_SESSION_READY:ready,XHS_SESSION_TOKEN:token,XHS_CRAWLER_TABS:'1',XHS_CRAWLER_HEADFUL:'true',XHS_BROWSER_CLASS:browserClass,XHS_CRAWLER_DEBUG_LOG:this.env.XHS_WEB_DEBUG_LOG||'',WAYLAND_DISPLAY:this.env.CRAWLER_WAYLAND_DISPLAY||this.env.WAYLAND_DISPLAY,DISPLAY:''},stdio:this.env.XHS_STDIO==='inherit'?['ignore','inherit','inherit']:['ignore','ignore','ignore'],detached:process.platform!=='win32'});
+    const visionDisabled=this.env.XHS_WEB_VISION_DISMISS==='0'||Boolean(process.env.NODE_TEST_CONTEXT);
+    const visionUrl=visionDisabled?'':(this.env.XHS_WEB_VISION_URL||(String(this.env.LOCAL_LLM_URL||'http://127.0.0.1:18199').replace(/\/$/,'')+'/v1/chat/completions'));
+    const visionLog=visionDisabled?'':(this.env.XHS_VISION_TRIAGE_LOG||path.join(root,'watcher','vision-triage.jsonl'));
+    child=this.spawnProcess(this.env.XHS_CRAWLER_BIN,['serve'],{env:{...childEnv,XHS_SESSION_READY:ready,XHS_SESSION_TOKEN:token,XHS_CRAWLER_TABS:'1',XHS_CRAWLER_HEADFUL:'true',XHS_BROWSER_CLASS:browserClass,XHS_CRAWLER_DEBUG_LOG:this.env.XHS_WEB_DEBUG_LOG||'',XHS_WEB_VISION_URL:visionUrl,XHS_WEB_VISION_MODEL:this.env.LOCAL_LLM_MODEL||'local',XHS_VISION_TRIAGE_LOG:visionLog,WAYLAND_DISPLAY:this.env.CRAWLER_WAYLAND_DISPLAY||this.env.WAYLAND_DISPLAY,DISPLAY:''},stdio:this.env.XHS_STDIO==='inherit'?['ignore','inherit','inherit']:['ignore','ignore','ignore'],detached:process.platform!=='win32'});
    }catch(err){removeDir();if(this.proxyBridge){const b=this.proxyBridge;this.proxyBridge=null;await b.close().catch(()=>{});}throw err;}
    const session={child,dir,token,exited:false};session.closed=new Promise(resolve=>{const onExit=()=>{session.exited=true;removeDir();if(this.session===session)this.session=null;resolve();};child.once('error',onExit);child.once('close',onExit);});this.session=session;
    try{

@@ -63,7 +63,7 @@ Operating modes: zero-warmup phone/web mode (no idle feed browsing; real follow/
 Given a device's persona, day-of-week, past 3 days' actual item counts, recent friction signals (timeouts, UI warnings, brakes), fleet 24h/7d platform share % vs 65/25/10 target, and strict [daily_min, daily_max] bounds, output a realistic NON-ROBOTIC daily rhythm plan for TODAY.
 Hard rules:
 1. NEVER pick the same daily_cap two days in a row — deliberately vary by at least 6-15% from yesterday's actual count while staying strictly inside [daily_min, daily_max].
-2. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier between 1.12 and 1.30.
+2. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier between 1.12 and 1.30. Client/item validation bugs in non_antibot_errors_24h (e.g. INVALID_BUDGET) are NOT anti-bot friction and must NEVER trigger friction_prebrake. NEVER cite any error code in reason that does not appear verbatim in this device's telemetry.friction_codes or last_brake_reason.
 3. When clean (no pre-brake), adapt daily_cap intelligently within [daily_min, daily_max] using 7d/24h platform share % (lean higher in bounds if this platform is under its 65/25/10 target, moderate if over target).
 4. Build a natural 24-hour CST human curve using peak_hours (2-4 active hours) and quiet_hours (2-4 WAKING dip hours like 10-11 or 15-17, NEVER sleep hours on phones; for 24/7 web accounts include light overnight hours if appropriate) matching the persona & weekday/weekend.
 Return strict JSON only:
@@ -92,7 +92,30 @@ function buildHourlyWeights(peakHours = [], quietHours = []) {
   return weights;
 }
 
-function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount = null } = {}) {
+// Client/request validation & single-item errors are NOT anti-bot friction.
+const NON_ANTIBOT_CODES = new Set([
+  'INVALID_BUDGET', 'INVALID_NATIVE_REQUEST', 'INVALID_OBSERVED_URL', 'INVALID_KEYWORD',
+  'INVALID_ID', 'INVALID_SEARCH', 'INVALID_COMMENTS', 'INVALID_PROFILE_WALK',
+  'INVALID_PROFILE_END_POLICY', 'TARGET_MISMATCH', 'UNSUPPORTED_OPERATION',
+  'UNSUPPORTED_FILTER', 'CACHE_MISS', 'USER_AMBIGUOUS', 'USER_NOT_FOUND',
+  'DM_SEND_REFUSED', 'FOLLOW_UNCONFIRMED', 'INVALID_ACTIVITY',
+]);
+
+function parseAttemptError(rawError) {
+  if (!rawError) return { code: 'UNKNOWN', scope: 'device' };
+  try {
+    const obj = typeof rawError === 'string' ? JSON.parse(rawError) : rawError;
+    return { code: String(obj?.code || 'UNKNOWN'), scope: String(obj?.scope || 'device') };
+  } catch {
+    return { code: String(rawError).slice(0, 64), scope: 'device' };
+  }
+}
+
+function isNonAntibotError(err) {
+  return err.scope === 'item' || NON_ANTIBOT_CODES.has(err.code);
+}
+
+function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount = null, hoursSinceBrake = null, allowedCodes = null } = {}) {
   const lo = Math.min(bounds.daily_min, bounds.daily_max);
   const hi = Math.max(bounds.daily_min, bounds.daily_max);
   let parsed = null;
@@ -104,7 +127,9 @@ function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount
   if (!parsed || !Number.isFinite(Number(parsed.daily_cap))) return null;
 
   let cap = clamp(Math.round(Number(parsed.daily_cap)), lo, hi);
-  const prebrake = Boolean(parsed.friction_prebrake) || frictionCount >= 3;
+  const recentBrake = hoursSinceBrake !== null && hoursSinceBrake < 72;
+  const prebrakeEligible = frictionCount >= 2 || recentBrake;
+  const prebrake = (Boolean(parsed.friction_prebrake) && (allowedCodes === null || prebrakeEligible)) || frictionCount >= 3;
   if (prebrake) {
     const upperLowThird = Math.round(lo + (hi - lo) * 0.35);
     cap = Math.min(cap, upperLowThird);
@@ -113,12 +138,27 @@ function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount
   if (Number.isFinite(yesterdayCount) && Math.abs(cap - yesterdayCount) < 3 && hi - lo >= 10) {
     cap = cap + 7 <= hi ? cap + 7 : Math.max(lo, cap - 7);
   }
-  const style = ['short_snappy', 'medium_casual', 'cautious_slow'].includes(parsed.burst_style)
+  let style = ['short_snappy', 'medium_casual', 'cautious_slow'].includes(parsed.burst_style)
     ? parsed.burst_style
     : (prebrake ? 'cautious_slow' : 'medium_casual');
-  const gMul = clamp(Number.isFinite(Number(parsed.gap_multiplier)) ? Number(parsed.gap_multiplier) : (prebrake ? 1.18 : 1.0), 0.88, 1.30);
+  let gMul = clamp(Number.isFinite(Number(parsed.gap_multiplier)) ? Number(parsed.gap_multiplier) : (prebrake ? 1.18 : 1.0), 0.88, 1.30);
+  if (!prebrake && Boolean(parsed.friction_prebrake) && allowedCodes !== null) {
+    style = 'medium_casual';
+    gMul = Math.min(gMul, 1.08);
+  }
   const peak = Array.isArray(parsed.peak_hours) ? parsed.peak_hours.map(Number).filter(h => Number.isInteger(h) && h >= 0 && h < 24).slice(0, 5) : [];
   const quiet = Array.isArray(parsed.quiet_hours) ? parsed.quiet_hours.map(Number).filter(h => Number.isInteger(h) && h >= 0 && h < 24).slice(0, 5) : [];
+  let reason = String(parsed.reason || 'qwen daily anti-bot rhythm').slice(0, 140);
+  // Anti-hallucination guard: strip/replace fabricated ALL_CAPS error codes not present in device telemetry
+  if (allowedCodes instanceof Set) {
+    const mentioned = reason.match(/\b[A-Z][A-Z0-9_]{5,}\b/g) || [];
+    const bogus = mentioned.filter(c => !allowedCodes.has(c) && !['XHS_WEB', 'DOUYIN', 'BILIBILI', 'CST'].includes(c));
+    if (bogus.length) {
+      reason = prebrake
+        ? `Friction/recovery pre-brake active (friction=${frictionCount}, brake_h=${hoursSinceBrake ?? 'none'}).`
+        : 'Clean telemetry (0 anti-bot friction); pacing tuned to 65/25/10 fleet target.';
+    }
+  }
   return {
     daily_cap: cap,
     hourly_weights: buildHourlyWeights(peak, quiet),
@@ -127,7 +167,7 @@ function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount
     burst_style: style,
     gap_multiplier: Number(gMul.toFixed(2)),
     friction_prebrake: prebrake,
-    reason: String(parsed.reason || 'qwen daily anti-bot rhythm').slice(0, 140),
+    reason: reason.slice(0, 140),
   };
 }
 
@@ -139,10 +179,23 @@ function collectDeviceTelemetry(db, deviceId, now) {
     const cnt = db.prepare("SELECT count(*) n FROM attempts WHERE device_id=? AND started>=? AND started<?").get(deviceId, d0, d1)?.n || 0;
     last3Days.push({ days_ago: i, items: cnt });
   }
-  const frictionRows = db.prepare(
+  const rawFailedRows = db.prepare(
     "SELECT error, count(*) n FROM attempts WHERE device_id=? AND state='failed' AND started>=? GROUP BY error"
   ).all(deviceId, now - DAY);
-  const frictionTotal = frictionRows.reduce((s, r) => s + r.n, 0);
+  const frictionByCode = new Map();
+  const nonAntibotByCode = new Map();
+  for (const r of rawFailedRows) {
+    const parsed = parseAttemptError(r.error);
+    const n = Number(r.n || 0);
+    const bucket = isNonAntibotError(parsed) ? nonAntibotByCode : frictionByCode;
+    const prev = bucket.get(parsed.code) || { code: parsed.code, scope: parsed.scope, n: 0 };
+    prev.n += n;
+    bucket.set(parsed.code, prev);
+  }
+  const frictionCodes = [...frictionByCode.values()].sort((a, b) => b.n - a.n);
+  const nonAntibotCodes = [...nonAntibotByCode.values()].sort((a, b) => b.n - a.n);
+  const frictionTotal = frictionCodes.reduce((s, r) => s + r.n, 0);
+  const nonAntibotTotal = nonAntibotCodes.reduce((s, r) => s + r.n, 0);
   let pacingRow = {};
   try { pacingRow = db.prepare("SELECT last_brake_at, brake_until, reason, count FROM device_pacing WHERE device_id=?").get(deviceId) || {}; } catch {}
   const brakeRef = Math.max(pacingRow.last_brake_at || 0, pacingRow.brake_until || 0);
@@ -151,7 +204,9 @@ function collectDeviceTelemetry(db, deviceId, now) {
     today_count_so_far: pacingRow.count || 0,
     last_3_days: last3Days,
     friction_24h: frictionTotal,
-    friction_codes: frictionRows.slice(0, 5),
+    friction_codes: frictionCodes.slice(0, 5),
+    non_antibot_errors_24h: nonAntibotTotal,
+    non_antibot_codes: nonAntibotCodes.slice(0, 5),
     hours_since_brake: hoursSinceBrake,
     last_brake_reason: pacingRow.reason || null,
   };
@@ -174,7 +229,7 @@ Given all devices with their personas, weekday, fleet 24h/7d platform share % vs
 Hard rules:
 1. NEVER pick the same daily_cap two days in a row — vary by at least 6-15% from yesterday's count while staying strictly inside [daily_min, daily_max].
 2. ANTI-CORRELATE devices: Android phones (Redmi vs OPPO) MUST have DIFFERENT peak_hours, DIFFERENT daily_cap values, varied burst_style, and quiet_hours picked from WAKING dip hours (never sleep hours). Also stagger peak_hours across web:xhs:default, web:douyin:default, and web:bili:default.
-3. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier in [1.12, 1.30].
+3. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier in [1.12, 1.30]. Client/item validation errors (non_antibot_errors_24h, e.g. INVALID_BUDGET) are NOT anti-bot friction and must NEVER trigger friction_prebrake. NEVER invent or cite an error code that is not verbatim in telemetry.friction_codes or last_brake_reason.
 4. When clean (no pre-brake), adapt caps within [daily_min, daily_max] to steer 7d/24h actual platform share toward 65% XHS / 25% Douyin / 10% Bilibili (e.g., nudge under-target Douyin or Bilibili higher within bounds; keep Douyin 02-07 CST low/quiet for overnight profile refreshes).
 5. Output STRICT JSON ONLY mapping EVERY requested device_id -> plan object:
 {
@@ -243,9 +298,15 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
     try {
       answer = await ask(SYSTEM, JSON.stringify({ ...item.payload, fleet_share: fleetShare, fleet_mode: fleetMode }), { maxTokens: 350, timeoutMs: 60000 });
     } catch { answer = null; }
+    const allowedCodes = new Set([
+      ...(item.tel.friction_codes || []).map(x => x.code),
+      ...(item.tel.last_brake_reason ? [item.tel.last_brake_reason] : []),
+    ]);
     const plan = parseBehaviorAnswer(answer, item.bounds, {
       frictionCount: item.tel.friction_24h,
       yesterdayCount: item.tel.last_3_days[0]?.items ?? null,
+      hoursSinceBrake: item.tel.hours_since_brake,
+      allowedCodes,
     });
     if (plan) {
       updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen3.8', ...plan };
@@ -260,9 +321,15 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
     const map = parseBatchMap(answer) || {};
     for (const item of due) {
       const sub = map[item.id];
+      const allowedCodes = new Set([
+        ...(item.tel.friction_codes || []).map(x => x.code),
+        ...(item.tel.last_brake_reason ? [item.tel.last_brake_reason] : []),
+      ]);
       const plan = sub ? parseBehaviorAnswer(JSON.stringify(sub), item.bounds, {
         frictionCount: item.tel.friction_24h,
         yesterdayCount: item.tel.last_3_days[0]?.items ?? null,
+        hoursSinceBrake: item.tel.hours_since_brake,
+        allowedCodes,
       }) : null;
       if (plan) {
         updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen3.8', ...plan };
@@ -282,4 +349,4 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
   return { planned, total: Object.keys(updated.devices).length, fleet_share: fleetShare };
 }
 
-module.exports = { SYSTEM, BATCH_SYSTEM, PERSONAS, FLEET_TARGET_SHARE, devicePlatform, collectFleetShare, parseBehaviorAnswer, buildHourlyWeights, collectDeviceTelemetry, boundsForDevice, planDailyRhythm };
+module.exports = { NON_ANTIBOT_CODES, isNonAntibotError, parseAttemptError, SYSTEM, BATCH_SYSTEM, PERSONAS, FLEET_TARGET_SHARE, devicePlatform, collectFleetShare, parseBehaviorAnswer, buildHourlyWeights, collectDeviceTelemetry, boundsForDevice, planDailyRhythm };

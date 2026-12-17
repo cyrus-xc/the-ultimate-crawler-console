@@ -2,17 +2,38 @@
 // Field aliases mirror native_phone_evidence_v4. Null is unknown, never zero.
 const first=(o,...keys)=>{for(const k of keys)if(o?.[k]!==undefined&&o[k]!==null&&o[k]!=='')return o[k];return null;};
 const redact=(x,key='')=>Array.isArray(x)?x.map(v=>redact(v)):x&&typeof x==='object'?Object.fromEntries(Object.entries(x).map(([k,v])=>[k,/token|cookie|authorization|session|shield|password|credential|secret|signature|^sign$|^sid$/i.test(k)?'[REDACTED]':redact(v,k)])):x;
+const MIN_VALID_EPOCH_S=946684800; // 2000-01-01T00:00:00Z — never emit 1970 dates
+const MAX_FUTURE_SKEW_MS=48*3600*1000;
+function normalizeEpochMs(v,nowMs=Date.now()){
+ if(v===null||v===undefined||typeof v==='boolean')return null;
+ let ms=null;
+ if(typeof v==='number'&&Number.isFinite(v)){
+  const n=v;
+  if(n>=MIN_VALID_EPOCH_S&&n<1e11)ms=Math.round(n*1000);
+  else if(n>=1e11&&n<1e14)ms=Math.round(n);
+  else if(n>=1e14)ms=Math.round(n/1000);
+  else return null;
+ }else{
+  const s=String(v).trim();
+  if(!s)return null;
+  if(/^\d+(?:\.\d+)?$/.test(s))return normalizeEpochMs(Number(s),nowMs);
+  const parsed=Date.parse(s);
+  if(!Number.isFinite(parsed))return null;
+  ms=Math.round(parsed);
+ }
+ if(!Number.isFinite(ms)||ms<MIN_VALID_EPOCH_S*1000||ms>nowMs+MAX_FUTURE_SKEW_MS)return null;
+ return ms;
+}
 function note(raw){
  const r=raw.note||raw.note_card||raw,m=r.interact_info||r.interactInfo||r,u=r.user||r.user_info||r.author||{};
  const sticky=first(r,'is_top','is_pinned','sticky')??first(m,'sticky','is_top'),tags=r.hash_tag||r.tag_info||r.tag_list||[];
- return {noteId:String(first(r,'id','note_id','noteId')||''),type:first(r,'type','note_type'),title:first(r,'title','display_title')||'',displayTitle:first(r,'title','display_title')||'',desc:first(r,'desc','description')||'',time:first(r,'time','create_time','timestamp'),lastUpdateTime:first(r,'last_update_time','update_time'),user:{userId:String(first(u,'userid','user_id','userId','id')||''),nickname:first(u,'nickname','nick_name','name')||'',avatar:first(u,'images','image','avatar')||''},ipLocation:first(r,'ip_location','ipLocation'),interactInfo:{likedCount:first(m,'liked_count','likes','likedCount'),collectedCount:first(m,'collected_count','collectedCount','collect_count'),commentCount:first(m,'comments_count','comment_count','commentCount'),shareCount:first(m,'shared_count','share_count','shareCount'),sticky},imageList:r.images_list||r.image_list||r.images||r.imageList||[],video:r.video_info_v2||r.video||{},tagList:(Array.isArray(tags)?tags:[]).filter(t=>t&&typeof t==='object').map(t=>({name:t.name??null})),poi:r.poi||r.poi_info||{},_native_original:redact(r)};
+ return {noteId:String(first(r,'id','note_id','noteId')||''),type:first(r,'type','note_type'),title:first(r,'title','display_title')||'',displayTitle:first(r,'title','display_title')||'',desc:first(r,'desc','description')||'',time:normalizeEpochMs(first(r,'time','create_time','timestamp')),lastUpdateTime:normalizeEpochMs(first(r,'last_update_time','update_time')),user:{userId:String(first(u,'userid','user_id','userId','id')||''),nickname:first(u,'nickname','nick_name','name')||'',avatar:first(u,'images','image','avatar')||''},ipLocation:first(r,'ip_location','ipLocation'),interactInfo:{likedCount:first(m,'liked_count','likes','likedCount'),collectedCount:first(m,'collected_count','collectedCount','collect_count'),commentCount:first(m,'comments_count','comment_count','commentCount'),shareCount:first(m,'shared_count','share_count','shareCount'),sticky},imageList:r.images_list||r.image_list||r.images||r.imageList||[],video:r.video_info_v2||r.video||{},tagList:(Array.isArray(tags)?tags:[]).filter(t=>t&&typeof t==='object').map(t=>({name:t.name??null})),poi:r.poi||r.poi_info||{},_native_original:redact(r)};
 }
 const count=v=>v===null||v===undefined||typeof v==='boolean'||String(v).trim()===''?null:Number.isSafeInteger(Number(v))&&Number(v)>=0?Number(v):null;
 function listObservation(record,provenance){
- const n=note(record),m=n.interactInfo;let time=n.time;
- if(typeof time==='boolean'||time===null)time=null;
- else if(typeof time==='number'||/^\d+$/.test(String(time)))time=Number(time)>1e12?Number(time)/1000:Number(time);
- else time=Number.isFinite(Date.parse(time))?Date.parse(time)/1000:null;
+ const n=note(record),m=n.interactInfo;
+ const ms=normalizeEpochMs(n.time);
+ const time=ms!==null?ms/1000:null;
  return {source_type:'xhs_native_app_user_posted',note_id:n.noteId,user_id:n.user.userId||null,author_user_id:n.user.userId||null,create_time:time,liked_count:count(m.likedCount),collected_count:count(m.collectedCount),comment_count:count(m.commentCount),shared_count:count(m.shareCount),collected_at:provenance.observed_at,is_pinned:typeof m.sticky==='boolean'?m.sticky:null,native_evidence:[provenance]};
 }
 function card(r){const n=note(r);return {id:n.noteId,modelType:'note',noteCard:n};}
@@ -70,4 +91,4 @@ function envelope(result,operation,target){
 // neither before, nor the web. A paid scraper's data had them from June on. Taken for a
 // platform signal (XHS does not say so); nothing here turns them back into the real ids.
 const alteredNoteIds=feeds=>(feeds||[]).map(f=>String(f?.id||'')).filter(id=>/^[0-9a-f]{8}0000000[1-9a-f][0-9a-f]{8}$/.test(id));
-module.exports={first,note,card,comment,items,envelope,redact,listObservation,alteredNoteIds};
+module.exports={normalizeEpochMs,first,note,card,comment,items,envelope,redact,listObservation,alteredNoteIds};
