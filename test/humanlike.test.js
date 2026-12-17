@@ -519,10 +519,11 @@ test('each phone has its own day/hour caps and excluded operations; probation lo
  assert.equal(live[REDMI].daily_cap,120,'the live config caps the Redmi steady-state at 120 (randomized [102,138])');
  assert.equal(live[ONEPLUS].daily_cap,120,'and OPPO at 120');
  assert.equal(live[ONEPLUS].exclude_ops,undefined,'OPPO searches again');
+ assert.deepEqual(live[REDMI].exclude_ops,['search.posts'],'Redmi permanently excludes phone search.posts');
  const f=pacing(t,afternoon,{devices:live});
  assert.equal(f.pacer.settings(REDMI).daily_cap,120);assert.equal(f.pacer.settings(ONEPLUS).daily_cap,120);
  assert.equal(f.pacer.settings(ONEPLUS).hourly_cap,18);assert.equal(f.pacer.settings('web:xhs:default').daily_cap,100,'web keeps its own');
- assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),false);assert.equal(f.pacer.excludes(REDMI,'search.posts'),false);
+ assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),false);assert.equal(f.pacer.excludes(REDMI,'search.posts'),true);assert.equal(f.pacer.excludes(REDMI,'profile.posts'),false);
  // A device's excluded operation (how OPPO was held back) still works.
  const held=pacing(t,afternoon,{devices:{...live,[ONEPLUS]:{...live[ONEPLUS],exclude_ops:['search.posts']}}});
  assert.equal(held.pacer.excludes(ONEPLUS,'search.posts'),true);assert.equal(held.pacer.excludes(ONEPLUS,'profile.posts'),false);
@@ -546,7 +547,8 @@ test('a device can search less than the others and keeps the shared spacing',t=>
  let at=afternoon;
  for(let i=0;i<4;i++){f.at(at);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),false,'search '+(i+1));f.pacer.started(ONEPLUS,'search.posts');f.pacer.finished(ONEPLUS,null,f.now(),'search.posts');at+=31*MIN;}
  f.at(at);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true,'a fifth search waits for tomorrow');
- assert.equal(f.pacer.excludes(REDMI,'search.posts'),false);
+ assert.equal(f.pacer.excludes(REDMI,'search.posts'),true,'Redmi permanently excludes unpinned search.posts');
+ assert.equal(f.pacer.excludes(REDMI,'search.posts',undefined,{pinned:true}),false,'OPPO cap does not spill over to Redmi');
  assert.equal(profile.android.speed.max,1.5);assert.equal(profile.web.speed.max,1.5,'the pace never passes 1.5');
 });
 

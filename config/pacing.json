@@ -112,6 +112,9 @@
       "devices": {
         "android:7e9c701e": {
           "daily_cap": 120,
+          "exclude_ops": [
+            "search.posts"
+          ],
           "hourly_cap": 18,
           "speed": {
             "max": 1.0
@@ -343,7 +346,10 @@
               ]
             }
           },
-          "why": "2026-12-12 5-day recovery probation after 12-11 Security Restrictions (Account abnormal); auto-returns to steady-state caps after 2026-12-17 CST"
+          "why": "2026-12-12 5-day recovery probation after 12-11 Security Restrictions (Account abnormal); search.posts permanently excluded via devices.android:7e9c701e.exclude_ops past 2026-12-17 CST",
+          "exclude_ops": [
+            "search.posts"
+          ]
         }
       },
       "phone_cross_stagger_s": 30
