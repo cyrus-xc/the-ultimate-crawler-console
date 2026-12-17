@@ -34,6 +34,7 @@ const TIMERS={
  'bili-catalog-refresh.timer':'Bilibili catalog refresh',
  'kol-enrichment-backfill.timer':'KOL enrichment backfill',
  'crawler-data-audit.timer':'daily data quality audit',
+ 'kol-taxonomy-sync.timer':'KOL multi-vertical taxonomy sync',
 };
 const JOBS={
  'crawler-posts-tick.service':'post drafting',
@@ -51,6 +52,7 @@ const JOBS={
  'bili-catalog-refresh.service':'Bilibili catalog refresh',
  'kol-enrichment-backfill.service':'KOL enrichment backfill',
  'crawler-data-audit.service':'daily data quality audit',
+ 'kol-taxonomy-sync.service':'KOL multi-vertical taxonomy sync',
 };
 const SOURCING_JOBS=new Set(Object.keys(JOBS).filter(u=>!/^crawler-(?:posts-tick|fix-draft)\.service$/.test(u)));
 const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web','web:douyin:default':'Douyin web','web:bili:default':'Bilibili web','web:youtube:default':'YouTube web','headless:bili':'Bilibili headless','headless:youtube':'YouTube headless'};

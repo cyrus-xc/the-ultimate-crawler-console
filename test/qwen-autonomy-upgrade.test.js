@@ -47,10 +47,11 @@ function setupCheckup(t, { units, readJournal = async () => '', restartUnit = as
 }
 
 test('Q1/Q6: checkup monitors all 12+ sourcing/backfill/audit timers & detects prod schema drift without retry', async (t) => {
-  for (const unit of ['kol-enrichment-backfill.timer', 'douyin-food-daily-am.timer', 'bili-food-daily-am.timer', 'food-creator-daily-am.timer', 'crawler-data-audit.timer']) {
+  for (const unit of ['kol-enrichment-backfill.timer', 'douyin-food-daily-am.timer', 'bili-food-daily-am.timer', 'food-creator-daily-am.timer', 'crawler-data-audit.timer', 'kol-taxonomy-sync.timer']) {
     assert.ok(TIMERS[unit], `missing timer ${unit}`);
   }
   assert.ok(SOURCING_JOBS.has('kol-enrichment-backfill.service'));
+  assert.ok(SOURCING_JOBS.has('kol-taxonomy-sync.service'));
   assert.ok(SOURCING_JOBS.has('bili-food-daily@am.service'));
 
   const restarted = [];
