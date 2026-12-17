@@ -183,8 +183,10 @@ class Pacer {
  kept(id,priority='normal'){
   if(priority==='campaign')return 0;
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
-  const r=(kind==='android'?this.profile.android:this.profile.web)?.devices?.[id]?.reserve||{};
-  return (r.campaign?.daily||0)+(priority==='background'?r.normal?.daily||0:0);
+  const prof=kind==='android'?this.profile.android:this.profile.web;
+  const r=prof?.devices?.[id]?.reserve||prof?.reserve||{};
+  const daily=v=>Number.isFinite(v)?v:(Number.isFinite(v?.daily)?v.daily:0);
+  return daily(r.campaign)+(priority==='background'?daily(r.normal):0);
  }
  reserved(id,now=this.now(),priority='normal'){const n=this.kept(id,priority);return n>0&&this.row(id,now).count>=this.effectiveDailyCap(id,now).cap-n;}
  probation(id,now=this.now()){

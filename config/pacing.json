@@ -115,6 +115,15 @@
           "exclude_ops": [
             "search.posts"
           ],
+          "reserve": {
+            "why": "2026-12-17: keep 10/day for campaign reads and 20/day for normal reads on Redmi; background backfill stops at daily_cap - 30",
+            "campaign": {
+              "daily": 10
+            },
+            "normal": {
+              "daily": 20
+            }
+          },
           "hourly_cap": 18,
           "speed": {
             "max": 1.0
@@ -210,6 +219,15 @@
         },
         "android:c7dee0b3": {
           "daily_cap": 120,
+          "reserve": {
+            "why": "2026-12-17: keep 10/day for campaign reads and 20/day for normal reads on OPPO; background backfill stops at daily_cap - 30",
+            "campaign": {
+              "daily": 10
+            },
+            "normal": {
+              "daily": 20
+            }
+          },
           "hourly_cap": 18,
           "op_caps": {
             "search.posts": {
