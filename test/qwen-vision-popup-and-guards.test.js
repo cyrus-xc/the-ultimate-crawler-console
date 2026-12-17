@@ -263,3 +263,78 @@ test('8. social.js openProfile falls back to verified user_id deep-link on USER_
   assert.equal(openedUid, '5b3c477be8ac2b6f7b0b58e0');
   assert.ok(nodes.some(n => n.text === '梁一口echo'));
 });
+
+
+test('behavior_planner over-target share guard blocks ceiling cap, short_snappy, and contradictory deficit reason', () => {
+  const res = bp.parseBehaviorAnswer(
+    JSON.stringify({
+      daily_cap: 176,
+      peak_hours: [10, 14, 20],
+      quiet_hours: [3, 4, 5],
+      burst_style: 'short_snappy',
+      gap_multiplier: 0.95,
+      friction_prebrake: false,
+      reason: 'Max cap to aggressively correct XHS share deficit; errors are non-anti-bot.',
+    }),
+    { daily_min: 142, daily_max: 176 },
+    {
+      frictionCount: 0,
+      yesterdayCount: 120,
+      hoursSinceBrake: null,
+      allowedCodes: new Set(),
+      shareStatus: { platform: 'xiaohongshu', actual_pct: 83.4, target_pct: 65, delta_pp: 18.4, status: 'OVER_TARGET' },
+    }
+  );
+  assert.ok(res.daily_cap <= 164, `over-target cap should be moderated (<=164), got ${res.daily_cap}`);
+  assert.notEqual(res.burst_style, 'short_snappy');
+  assert.ok(res.gap_multiplier >= 1.02, `gap_multiplier >= 1.02, got ${res.gap_multiplier}`);
+  assert.doesNotMatch(res.reason, /deficit|max cap/i);
+  assert.match(res.reason, /over target/i);
+});
+
+test('behavior_planner strips phone sleep_hours from quiet/peak and deconflicts Redmi vs OPPO peak_hours', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-deconflict-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const planFile = path.join(dir, 'rhythm-plan.json');
+  const now = Date.parse('2026-12-18T00:05:00+08:00');
+  const store = new Store(':memory:', { now: () => now, leaseMs: 30000 });
+  t.after(() => store.close());
+  for (const id of ['android:7e9c701e', 'android:c7dee0b3']) {
+    store.register({ id, kind: 'android', serial: id, capabilities: [{ platform: 'xiaohongshu', operation: 'profile.posts' }] });
+  }
+  const pacingCfg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'pacing.json'), 'utf8'));
+  const res = await bp.planDailyRhythm({
+    db: store.db, pacingCfg, outFile: planFile,
+    deviceIds: ['android:7e9c701e', 'android:c7dee0b3'], now, force: true,
+    ask: async () => JSON.stringify({
+      'android:7e9c701e': {
+        daily_cap: 125, peak_hours: [12, 13, 21, 22], quiet_hours: [5, 6, 7, 8, 9],
+        burst_style: 'medium_casual', gap_multiplier: 1.05, friction_prebrake: false,
+        reason: 'Redmi schedule',
+      },
+      'android:c7dee0b3': {
+        daily_cap: 72, peak_hours: [8, 9, 12, 13], quiet_hours: [0, 1, 2, 3, 4],
+        burst_style: 'cautious_slow', gap_multiplier: 1.2, friction_prebrake: false,
+        reason: 'OPPO schedule',
+      },
+    }),
+  });
+  assert.equal(res.planned.length, 2);
+  const saved = JSON.parse(fs.readFileSync(planFile, 'utf8')).devices;
+  const redmi = saved['android:7e9c701e'];
+  const oppo = saved['android:c7dee0b3'];
+  // Neither phone has sleep hours in quiet_hours or peak_hours
+  for (const h of [5, 6, 7, 8, 9]) {
+    assert.ok(!redmi.quiet_hours.includes(h), `Redmi quiet_hours must exclude sleep hour ${h}`);
+    assert.ok(!redmi.peak_hours.includes(h), `Redmi peak_hours must exclude sleep hour ${h}`);
+  }
+  assert.ok(redmi.quiet_hours.length >= 2, 'Redmi must still get >=2 waking dip quiet_hours');
+  for (const h of [23, 0, 1, 2, 3, 4]) {
+    assert.ok(!oppo.quiet_hours.includes(h), `OPPO quiet_hours must exclude sleep hour ${h}`);
+    assert.ok(!oppo.peak_hours.includes(h), `OPPO peak_hours must exclude sleep hour ${h}`);
+  }
+  assert.ok(oppo.quiet_hours.length >= 2, 'OPPO must still get >=2 waking dip quiet_hours');
+  // ZERO overlap between Redmi and OPPO peak_hours
+  const overlap = oppo.peak_hours.filter(h => redmi.peak_hours.includes(h));
+  assert.deepEqual(overlap, [], `Redmi and OPPO peak_hours must not collide, got overlap ${overlap}`);
+});

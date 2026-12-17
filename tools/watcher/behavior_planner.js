@@ -19,6 +19,24 @@ const PERSONAS = {
   'web:bili:default': { name: 'Web Bilibili', profile: '24/7 Shanghai F&B Bilibili HTTP+WBI crawler (10% fleet share, zero phone contention, escalating backoff on RATE_LIMITED); steady daytime discovery+metrics and light overnight refresh' },
 };
 
+const PHONE_SLEEP_HOURS = {
+  'android:7e9c701e': [5, 6, 7, 8, 9],
+  'android:c7dee0b3': [23, 0, 1, 2, 3, 4],
+};
+
+function computeShareStatus(platform, fleetShare) {
+  const target = FLEET_TARGET_SHARE[platform];
+  if (!Number.isFinite(target)) return null;
+  const w24 = fleetShare?.actual_24h;
+  const w7d = fleetShare?.actual_7d;
+  const use24 = Number(w24?.core_total || 0) >= 30 && Number.isFinite(w24?.pct?.[platform]);
+  const actual = use24 ? w24.pct[platform] : (Number.isFinite(w7d?.pct?.[platform]) ? w7d.pct[platform] : null);
+  if (!Number.isFinite(actual)) return null;
+  const deltaPp = Math.round((actual - target) * 10) / 10;
+  const status = deltaPp >= 10 ? 'OVER_TARGET' : (deltaPp <= -10 ? 'UNDER_TARGET' : 'ON_TARGET');
+  return { platform, actual_pct: actual, target_pct: target, delta_pp: deltaPp, status };
+}
+
 function devicePlatform(deviceId) {
   const id = String(deviceId || '');
   if (id.startsWith('web:douyin:')) return 'douyin';
@@ -64,8 +82,8 @@ Given a device's persona, day-of-week, past 3 days' actual item counts, recent f
 Hard rules:
 1. NEVER pick the same daily_cap two days in a row — deliberately vary by at least 6-15% from yesterday's actual count while staying strictly inside [daily_min, daily_max].
 2. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier between 1.12 and 1.30. Client/item validation bugs in non_antibot_errors_24h (e.g. INVALID_BUDGET) are NOT anti-bot friction and must NEVER trigger friction_prebrake. NEVER cite any error code in reason that does not appear verbatim in this device's telemetry.friction_codes or last_brake_reason.
-3. When clean (no pre-brake), adapt daily_cap intelligently within [daily_min, daily_max] using 7d/24h platform share % (lean higher in bounds if this platform is under its 65/25/10 target, moderate if over target).
-4. Build a natural 24-hour CST human curve using peak_hours (2-4 active hours) and quiet_hours (2-4 WAKING dip hours like 10-11 or 15-17, NEVER sleep hours on phones; for 24/7 web accounts include light overnight hours if appropriate) matching the persona & weekday/weekend.
+3. When clean (no pre-brake), strictly obey share_status: if status is "OVER_TARGET" (actual_pct > target_pct + 10pp), keep daily_cap MODERATE (<= lower-to-mid 65% of [daily_min, daily_max]), burst_style="medium_casual", gap_multiplier >= 1.02, and NEVER claim a "deficit" or raise to max. If "UNDER_TARGET", lean higher within bounds.
+4. Build a natural 24-hour CST human curve using peak_hours (2-4 active hours) and quiet_hours (2-4 WAKING dip hours like 10-11 or 15-17; on phones NEVER include any hour listed in sleep_hours; for 24/7 web accounts include light overnight hours if appropriate) matching the persona & weekday/weekend.
 Return strict JSON only:
 {
   "daily_cap": <int inside [daily_min, daily_max]>,
@@ -115,7 +133,7 @@ function isNonAntibotError(err) {
   return err.scope === 'item' || NON_ANTIBOT_CODES.has(err.code);
 }
 
-function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount = null, hoursSinceBrake = null, allowedCodes = null } = {}) {
+function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount = null, hoursSinceBrake = null, allowedCodes = null, shareStatus = null, sleepHours = null } = {}) {
   const lo = Math.min(bounds.daily_min, bounds.daily_max);
   const hi = Math.max(bounds.daily_min, bounds.daily_max);
   let parsed = null;
@@ -146,18 +164,44 @@ function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount
     style = 'medium_casual';
     gMul = Math.min(gMul, 1.08);
   }
-  const peak = Array.isArray(parsed.peak_hours) ? parsed.peak_hours.map(Number).filter(h => Number.isInteger(h) && h >= 0 && h < 24).slice(0, 5) : [];
-  const quiet = Array.isArray(parsed.quiet_hours) ? parsed.quiet_hours.map(Number).filter(h => Number.isInteger(h) && h >= 0 && h < 24).slice(0, 5) : [];
+  // Share-direction guard: when platform is significantly OVER_TARGET (+10pp+), prevent ceiling cap / short_snappy / contradictory "deficit" reason
+  const overTarget = !prebrake && shareStatus && shareStatus.status === 'OVER_TARGET';
+  if (overTarget) {
+    const moderateMax = Math.round(lo + (hi - lo) * 0.65);
+    if (cap > moderateMax) cap = moderateMax;
+    if (Number.isFinite(yesterdayCount) && Math.abs(cap - yesterdayCount) < 3 && moderateMax - lo >= 10) {
+      cap = cap - 7 >= lo ? cap - 7 : Math.min(moderateMax, cap + 7);
+    }
+    if (style === 'short_snappy') style = 'medium_casual';
+    gMul = Math.max(gMul, 1.02);
+  }
+
+  const sleepSet = new Set(Array.isArray(sleepHours) ? sleepHours.map(Number).filter(h => Number.isInteger(h) && h >= 0 && h < 24) : []);
+  const uniq = arr => [...new Set(arr)];
+  let peak = uniq(Array.isArray(parsed.peak_hours) ? parsed.peak_hours.map(Number).filter(h => Number.isInteger(h) && h >= 0 && h < 24 && !sleepSet.has(h)) : []).slice(0, 5);
+  let quiet = uniq(Array.isArray(parsed.quiet_hours) ? parsed.quiet_hours.map(Number).filter(h => Number.isInteger(h) && h >= 0 && h < 24 && !sleepSet.has(h) && !peak.includes(h)) : []).slice(0, 5);
+  // Phone waking-only quiet_hours guard: if sleep hours were stripped leaving <2 waking dip hours, fill from natural waking dip slots
+  if (sleepSet.size > 0 && quiet.length < 2) {
+    const fallbackDip = [10, 15, 16, 11, 14, 17, 18];
+    for (const h of fallbackDip) {
+      if (quiet.length >= 3) break;
+      if (!sleepSet.has(h) && !peak.includes(h) && !quiet.includes(h)) quiet.push(h);
+    }
+  }
+
   let reason = String(parsed.reason || 'qwen daily anti-bot rhythm').slice(0, 140);
   // Anti-hallucination guard: strip/replace fabricated ALL_CAPS error codes not present in device telemetry
   if (allowedCodes instanceof Set) {
     const mentioned = reason.match(/\b[A-Z][A-Z0-9_]{5,}\b/g) || [];
-    const bogus = mentioned.filter(c => !allowedCodes.has(c) && !['XHS_WEB', 'DOUYIN', 'BILIBILI', 'CST'].includes(c));
+    const bogus = mentioned.filter(c => !allowedCodes.has(c) && !['XHS_WEB', 'DOUYIN', 'BILIBILI', 'CST', 'OVER_TARGET', 'UNDER_TARGET', 'ON_TARGET'].includes(c));
     if (bogus.length) {
       reason = prebrake
         ? `Friction/recovery pre-brake active (friction=${frictionCount}, brake_h=${hoursSinceBrake ?? 'none'}).`
         : 'Clean telemetry (0 anti-bot friction); pacing tuned to 65/25/10 fleet target.';
     }
+  }
+  if (overTarget && /\b(deficit|boost|raise[ds]?\s+to\s+max|max\s+cap|under[- ]?target)\b/i.test(reason)) {
+    reason = `${shareStatus.platform} over target (${shareStatus.actual_pct}% vs ${shareStatus.target_pct}%); kept moderate cap (${cap}) with steady pacing.`;
   }
   return {
     daily_cap: cap,
@@ -228,9 +272,9 @@ Fleet mode: zero-warmup phone & web mode (idle feed browsing OFF; real follow/DM
 Given all devices with their personas, weekday, fleet 24h/7d platform share % vs 65/25/10 target, past 3 days' item counts, 24h friction counts, and strict [daily_min, daily_max] bounds, output a realistic NON-ROBOTIC daily rhythm plan for EACH device.
 Hard rules:
 1. NEVER pick the same daily_cap two days in a row — vary by at least 6-15% from yesterday's count while staying strictly inside [daily_min, daily_max].
-2. ANTI-CORRELATE devices: Android phones (Redmi vs OPPO) MUST have DIFFERENT peak_hours, DIFFERENT daily_cap values, varied burst_style, and quiet_hours picked from WAKING dip hours (never sleep hours). Also stagger peak_hours across web:xhs:default, web:douyin:default, and web:bili:default.
+2. ANTI-CORRELATE devices: Android phones (Redmi vs OPPO) MUST have ZERO overlapping peak_hours, DIFFERENT daily_cap values, varied burst_style, and quiet_hours picked strictly from WAKING dip hours (NEVER include any hour from that phone's sleep_hours!). Also stagger peak_hours across web:xhs:default, web:douyin:default, and web:bili:default.
 3. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier in [1.12, 1.30]. Client/item validation errors (non_antibot_errors_24h, e.g. INVALID_BUDGET) are NOT anti-bot friction and must NEVER trigger friction_prebrake. NEVER invent or cite an error code that is not verbatim in telemetry.friction_codes or last_brake_reason.
-4. When clean (no pre-brake), adapt caps within [daily_min, daily_max] to steer 7d/24h actual platform share toward 65% XHS / 25% Douyin / 10% Bilibili (e.g., nudge under-target Douyin or Bilibili higher within bounds; keep Douyin 02-07 CST low/quiet for overnight profile refreshes).
+4. When clean (no pre-brake), strictly follow each device's share_status (actual_pct vs target_pct): if share_status.status === "OVER_TARGET", keep daily_cap MODERATE (<= lower-to-mid 65% of bounds, NEVER max cap, NEVER burst_style="short_snappy", NEVER call it a "deficit"). Only nudge caps higher when share_status.status === "UNDER_TARGET" (e.g., Douyin/Bilibili below target; keep Douyin 02-07 CST quiet for overnight profile refreshes).
 5. Output STRICT JSON ONLY mapping EVERY requested device_id -> plan object:
 {
   "<device_id>": {
@@ -253,6 +297,28 @@ function parseBatchMap(answer) {
     const obj = JSON.parse(m[0]);
     return obj && typeof obj === 'object' ? (obj.devices && typeof obj.devices === 'object' ? obj.devices : obj) : null;
   } catch { return null; }
+}
+
+function deconflictPhonePeaks(devicesMap, day) {
+  const redmi = devicesMap?.['android:7e9c701e'];
+  const oppo = devicesMap?.['android:c7dee0b3'];
+  if (!redmi || !oppo || Number(redmi.day) !== day || Number(oppo.day) !== day) return;
+  const redmiPeaks = new Set(redmi.peak_hours || []);
+  const oppoSleep = new Set(PHONE_SLEEP_HOURS['android:c7dee0b3'] || []);
+  const oppoQuiet = new Set(oppo.quiet_hours || []);
+  const orig = Array.isArray(oppo.peak_hours) ? oppo.peak_hours : [];
+  if (!orig.some(h => redmiPeaks.has(h))) return;
+  const kept = orig.filter(h => !redmiPeaks.has(h) && !oppoSleep.has(h));
+  const pool = [8, 9, 10, 14, 18, 19, 20, 21, 22, 11, 17, 15, 16];
+  for (const h of pool) {
+    if (kept.length >= Math.max(2, orig.length)) break;
+    if (!redmiPeaks.has(h) && !oppoSleep.has(h) && !oppoQuiet.has(h) && !kept.includes(h)) {
+      kept.push(h);
+    }
+  }
+  oppo.peak_hours = kept.slice(0, 5);
+  oppo.quiet_hours = (oppo.quiet_hours || []).filter(h => !oppo.peak_hours.includes(h) && !oppoSleep.has(h));
+  oppo.hourly_weights = buildHourlyWeights(oppo.peak_hours, oppo.quiet_hours);
 }
 
 async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null, deviceIds = Object.keys(PERSONAS), now = Date.now(), force = false } = {}) {
@@ -279,14 +345,19 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
     const needsFrictionRefresh = tel.friction_24h >= 2 && prev && prev.day === day && !prev.friction_prebrake;
     if (!force && prev && Number(prev.day) === day && !needsFrictionRefresh) continue;
     if (bounds.daily_min === bounds.daily_max) continue;
+    const plat = devicePlatform(id);
+    const shareStatus = computeShareStatus(plat, fleetShare);
+    const sleepHours = PHONE_SLEEP_HOURS[id] || [];
     due.push({
-      id, tel, bounds,
+      id, tel, bounds, shareStatus, sleepHours,
       payload: {
         device_id: id,
-        platform: devicePlatform(id),
+        platform: plat,
         persona: PERSONAS[id] || { name: id, profile: 'general XHS/Douyin/Bilibili account' },
         weekday, tier: bounds.tier,
         bounds: { daily_min: bounds.daily_min, daily_max: bounds.daily_max },
+        ...(sleepHours.length ? { sleep_hours: sleepHours } : {}),
+        ...(shareStatus ? { share_status: shareStatus } : {}),
         telemetry: tel,
       },
     });
@@ -307,6 +378,8 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
       yesterdayCount: item.tel.last_3_days[0]?.items ?? null,
       hoursSinceBrake: item.tel.hours_since_brake,
       allowedCodes,
+      shareStatus: item.shareStatus,
+      sleepHours: item.sleepHours,
     });
     if (plan) {
       updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen3.8', ...plan };
@@ -330,6 +403,8 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
         yesterdayCount: item.tel.last_3_days[0]?.items ?? null,
         hoursSinceBrake: item.tel.hours_since_brake,
         allowedCodes,
+        shareStatus: item.shareStatus,
+        sleepHours: item.sleepHours,
       }) : null;
       if (plan) {
         updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen3.8', ...plan };
@@ -339,6 +414,10 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
   }
 
   if (planned.length) {
+    deconflictPhonePeaks(updated.devices, day);
+    for (const p of planned) {
+      if (updated.devices[p.device_id]) Object.assign(p, updated.devices[p.device_id]);
+    }
     fs.mkdirSync(path.dirname(outFile), { recursive: true, mode: 0o700 });
     fs.writeFileSync(outFile + '.tmp', JSON.stringify(updated, null, 2), { mode: 0o600 });
     fs.renameSync(outFile + '.tmp', outFile);
@@ -349,4 +428,4 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
   return { planned, total: Object.keys(updated.devices).length, fleet_share: fleetShare };
 }
 
-module.exports = { NON_ANTIBOT_CODES, isNonAntibotError, parseAttemptError, SYSTEM, BATCH_SYSTEM, PERSONAS, FLEET_TARGET_SHARE, devicePlatform, collectFleetShare, parseBehaviorAnswer, buildHourlyWeights, collectDeviceTelemetry, boundsForDevice, planDailyRhythm };
+module.exports = { NON_ANTIBOT_CODES, PHONE_SLEEP_HOURS, isNonAntibotError, parseAttemptError, computeShareStatus, deconflictPhonePeaks, SYSTEM, BATCH_SYSTEM, PERSONAS, FLEET_TARGET_SHARE, devicePlatform, collectFleetShare, parseBehaviorAnswer, buildHourlyWeights, collectDeviceTelemetry, boundsForDevice, planDailyRhythm };
