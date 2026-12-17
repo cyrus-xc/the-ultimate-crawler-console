@@ -38,6 +38,7 @@ function readRecentFixReports(runtime, sinceMs) {
       if ((r.at || 0) >= sinceMs) {
         out.push({
           id: name,
+          device: r.request?.device || null,
           failure: r.request?.failure || null,
           op: r.request?.op || null,
           status: r.status,
@@ -68,7 +69,7 @@ function collectWeeklySummary(runtime, nowMs = Date.now()) {
   const findingCounts = {};
   for (const c of checkups) {
     for (const f of c.findings || []) {
-      const k = `${f.kind || 'unknown'}:${f.code || 'none'}`;
+      const k = `${f.device || 'fleet'}:${f.kind || 'unknown'}:${f.code || 'none'}`;
       findingCounts[k] = (findingCounts[k] || 0) + 1;
     }
   }
@@ -78,7 +79,12 @@ function collectWeeklySummary(runtime, nowMs = Date.now()) {
     operator_breakdown: opCounts,
     checkup_runs: checkups.length,
     checkup_findings: findingCounts,
-    incidents: incidents.map((i) => ({ device: i.device, code: i.code, cause: i.analysis?.cause || null })),
+    incidents: incidents.map((i) => ({
+      device: i.device,
+      code: i.code,
+      meaning: i.facts?.meaning ? String(i.facts.meaning).slice(0, 140) : null,
+      cause: i.analysis?.cause || null,
+    })),
     fix_drafts: drafts,
   };
 }
@@ -115,7 +121,9 @@ async function runWeeklyReflection({
       'Hard rules:',
       '- Write operational triage rules ONLY (how to interpret failure signals, distinguish root causes, or choose between reconnect/wait/escalate). NEVER write code-change requests or developer TODOs (do not write "Implement...", "Fix file.js...", or "Add validation/retry logic...").',
       '- NEVER suggest aggressive or shorter timeouts, reducing wait delays, adding retry loops or exponential backoff, bypassing CAPTCHAs/logins, disabling pacing/caps/brakes, running adb kill-server, or auto-passing confirmed:true.',
-      '- Each rule must be 1 concise English sentence grounded in exact error codes, devices, or outcomes from the evidence. Prefer 1-4 high-signal rules rather than padding.',
+      '- Each rule must be 1 concise English sentence grounded strictly in exact error codes, devices, and meanings present in the evidence. NEVER guess or misattribute a failure to a different device (if device is null, do not invent one).',
+      '- Use ONE short error code or subsystem tag in "scope" (e.g. "SEARCH_CONTROL_UNAVAILABLE", "XHS_NOTE_IDS_ALTERED", "web:xhs:default") — NEVER comma-separated or truncated device lists.',
+      '- Authoritative Error Semantics (NEVER contradict): XHS_NOTE_IDS_ALTERED is an XHS anti-bot platform trust signal (discard list & rest — NOT a data integrity or payload bug); CRAWLER_TIMEOUT/ECONNRESET/ETIMEDOUT are transient network faults eligible for bounded WEB_SELF_FIX auto-recovery (NOT manual verification); VERIFICATION_REQUIRED/LOGIN_REQUIRED are platform auth/captcha faults requiring human verification & Resume.',
     ].join('\n');
     try {
       const raw = await ask(sys, JSON.stringify(summary).slice(0, 3200), { maxTokens: 500, timeoutMs: 120000 });

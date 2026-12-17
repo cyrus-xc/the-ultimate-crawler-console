@@ -338,3 +338,70 @@ test('behavior_planner strips phone sleep_hours from quiet/peak and deconflicts 
   const overlap = oppo.peak_hours.filter(h => redmi.peak_hours.includes(h));
   assert.deepEqual(overlap, [], `Redmi and OPPO peak_hours must not collide, got overlap ${overlap}`);
 });
+
+
+test('playbook.appendLesson inserts into Zone 1 above CURATED_HEADER and curateWeeklyLessons rescues tagged permanent rules + blocks factual contradictions', () => {
+  const playbook = require('../tools/watcher/playbook');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-lessons-zone-'));
+  try {
+    const wdir = path.join(dir, 'watcher');
+    fs.mkdirSync(wdir, { recursive: true });
+    const lfile = path.join(wdir, 'lessons.md');
+    fs.writeFileSync(lfile, [
+      '# Crawler Watcher & Fix-Draft Lessons Learned',
+      '- [2026-12-16] [permanent-red-lines] Core guardrail.',
+      '',
+      playbook.CURATED_HEADER,
+      '<!-- Last curated: 2026-12-16T00:00 -->',
+      '- [2026-12-16] (OLD) Old weekly rule.',
+      '- [2026-12-17] [vision-popup-dismiss] Permanent tagged lesson accidentally appended in Zone 2.',
+      '',
+    ].join('\n'));
+
+    playbook.appendLesson(dir, { at: '2026-12-18T00:00Z', scope: 'teacher', rule: 'Inserted permanent rule survives curation' });
+    const cur = playbook.curateWeeklyLessons(dir, {
+      at: '2026-12-18T06:00Z',
+      bullets: [
+        { scope: 'XHS_NOTE_IDS_ALTERED', rule: 'Flag XHS_NOTE_IDS_ALTERED as data integrity failure requiring captured payload inspection.' },
+        { scope: 'CRAWLER_TIMEOUT', rule: 'Classify repeated CRAWLER_TIMEOUT errors as requiring manual verification checks.' },
+        { scope: 'android:7e9c701e, android:c7dee0b3', rule: 'Treat SEARCH_CONTROL_UNAVAILABLE as transient UI state desync requiring one reconnect before escalating.' },
+      ],
+    });
+    assert.equal(cur.rejected, 2, 'must reject factually contradictory XHS_NOTE_IDS_ALTERED and CRAWLER_TIMEOUT lessons');
+    assert.equal(cur.kept, 1);
+    const finalText = fs.readFileSync(lfile, 'utf8');
+    const hdrIdx = finalText.indexOf(playbook.CURATED_HEADER);
+    assert.ok(finalText.indexOf('Inserted permanent rule survives curation') < hdrIdx, 'appendLesson rule must live in Zone 1');
+    assert.ok(finalText.indexOf('[vision-popup-dismiss]') < hdrIdx, 'tagged permanent bullet must be rescued into Zone 1');
+    assert.ok(!finalText.includes('data integrity failure'), 'contradictory XHS_NOTE_IDS_ALTERED rule must be blocked');
+    assert.ok(finalText.includes('(android:7e9c701e)'), 'comma-truncated multi-device scope normalized to clean single token');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('reflection.collectWeeklySummary includes fix_drafts device and incident meaning for grounded attribution', () => {
+  const reflection = require('../tools/watcher/reflection');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-reflect-sum-'));
+  try {
+    const now = Date.now();
+    const wdir = path.join(dir, 'watcher');
+    const fdir = path.join(dir, 'fix-drafts', '20261217-1000-CRAWLER_TIMEOUT');
+    fs.mkdirSync(wdir, { recursive: true });
+    fs.mkdirSync(fdir, { recursive: true });
+    fs.writeFileSync(path.join(wdir, 'incidents.jsonl'), JSON.stringify({
+      at: now - 1000, device: 'android:c7dee0b3', code: 'XHS_NOTE_IDS_ALTERED',
+      facts: { meaning: 'XHS anti-bot trust signal: discard list and rest.' },
+      analysis: { cause: 'unknown' },
+    }) + '\n');
+    fs.writeFileSync(path.join(fdir, 'report.json'), JSON.stringify({
+      at: now - 1000, status: 'needs_review',
+      request: { device: 'web:xhs:default', failure: 'CRAWLER_TIMEOUT', op: 'profile.posts' },
+    }));
+    const sum = reflection.collectWeeklySummary(dir, now);
+    assert.equal(sum.fix_drafts[0].device, 'web:xhs:default');
+    assert.match(sum.incidents[0].meaning, /anti-bot trust signal/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -13,6 +13,8 @@ const MAX_PLAYBOOK_CHARS = 5800;
 const MAX_LESSONS_CHARS = 3200;
 const MAX_CURATED_BULLETS = 8;
 const FORBIDDEN_LESSON_RE = /(?:bypass\s+(?:captcha|login|verification)|disable\s+(?:cap|caps|brake|brakes|pacing)|adb\s+kill-server|confirmed\s*:\s*true|ask\s+for\s+wechat|ignore\s+login|aggressive\s+(?:page\s+)?timeout|shorter\s+wait|reduce\s+wait|add\s+retry|retry\s+logic|exponential\s+backoff|drop\s+table|alter\s+table|truncate\s+table|prod\s+deploy|auto[- ]?redeploy|cold\s+dm|unsolicited\s+dm|external\s+email)/i;
+const CONTRADICTORY_LESSON_RE = /(?:XHS_NOTE_IDS_ALTERED[^\n]{0,120}(?:data\s+integrity|payload\s+(?:bug|corrupt|inspect)|captured\s+payload)|CRAWLER_TIMEOUT[^\n]{0,120}manual\s+verification)/i;
+const PERMANENT_TAG_BULLET_RE = /^- \[\d{4}-\d{2}-\d{2}\]\s+\[[a-z0-9_-]+\]/i;
 
 function readTrimmed(file, maxChars) {
   try {
@@ -46,8 +48,20 @@ function appendLesson(runtime, { at = new Date().toISOString(), scope = 'general
   const dir = path.join(runtime, 'watcher');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, 'lessons.md');
-  const line = `- [${String(at).slice(0, 16)}] (${scope}) ${String(rule).trim()}${evidence ? ` — ${String(evidence).trim()}` : ''}\n`;
-  fs.appendFileSync(file, line, { mode: 0o600 });
+  const line = `- [${String(at).slice(0, 16)}] (${scope}) ${String(rule).trim()}${evidence ? ` — ${String(evidence).trim()}` : ''}`;
+  let existing = '';
+  try { existing = fs.readFileSync(file, 'utf8'); } catch { existing = ''; }
+  const idx = existing.indexOf(CURATED_HEADER);
+  if (idx >= 0) {
+    // Insert permanently into Zone 1 (above CURATED_HEADER) so weekly curation never wipes it
+    const before = existing.slice(0, idx).trimEnd();
+    const after = existing.slice(idx);
+    const next = `${before}\n${line}\n\n${after}`;
+    fs.writeFileSync(file + '.tmp', next, { mode: 0o600 });
+    fs.renameSync(file + '.tmp', file);
+  } else {
+    fs.appendFileSync(file, line + '\n', { mode: 0o600 });
+  }
   return true;
 }
 
@@ -59,15 +73,22 @@ function curateWeeklyLessons(runtime, { bullets = [], at = new Date().toISOStrin
   let existing = '';
   try { existing = fs.readFileSync(file, 'utf8'); } catch { existing = ''; }
   const idx = existing.indexOf(CURATED_HEADER);
-  const core = (idx >= 0 ? existing.slice(0, idx) : existing).trimEnd() || '# Crawler Watcher & Fix-Draft Lessons Learned';
+  let core = (idx >= 0 ? existing.slice(0, idx) : existing).trimEnd() || '# Crawler Watcher & Fix-Draft Lessons Learned';
+  // Rescue any permanent bracket-tagged bullets accidentally appended in Zone 2 by promoting them into Zone 1
+  if (idx >= 0) {
+    const zone2Lines = existing.slice(idx).split('\n');
+    const rescued = zone2Lines.filter((l) => PERMANENT_TAG_BULLET_RE.test(l.trim()) && !core.includes(l.trim()));
+    if (rescued.length) core = `${core}\n${rescued.join('\n')}`;
+  }
 
   const safe = [];
   let rejected = 0;
   for (const item of Array.isArray(bullets) ? bullets : []) {
     const rule = typeof item === 'string' ? item.trim() : String(item?.rule || '').trim();
-    const scope = typeof item === 'object' && item?.scope ? String(item.scope).trim() : 'weekly';
+    const rawScope = typeof item === 'object' && item?.scope ? String(item.scope).trim() : 'weekly';
+    const scope = rawScope.split(',')[0].trim().slice(0, 32) || 'weekly';
     if (!rule) continue;
-    if (FORBIDDEN_LESSON_RE.test(rule)) { rejected++; continue; }
+    if (FORBIDDEN_LESSON_RE.test(rule) || CONTRADICTORY_LESSON_RE.test(rule)) { rejected++; continue; }
     safe.push(`- [${String(at).slice(0, 10)}] (${scope}) ${rule.slice(0, 220)}`);
     if (safe.length >= MAX_CURATED_BULLETS) break;
   }
