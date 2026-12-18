@@ -2,13 +2,14 @@
 // The overall check, every three hours: what nobody alerts on the moment it
 // happens. Until 12-08 a Claude session on a laptop did this; the owner wants
 // the local model on hpc to run the crawler. Code collects the findings from
-// the queue database and systemd (including all sourcing/backfill/audit timers).
+// the queue database and systemd (core services, unified V2 3-loop units, and
+// any still-enabled legacy sourcing/backfill/audit timers).
 // The model decides which of them people should hear about now, says why, and
 // names the step of our code that keeps failing. It cannot drop a finding marked
 // `must`, the rest goes into the daily summary, and without a usable answer
 // everything is told. Transient non-timeout sourcing failures may auto-retry
-// at most once per day per unit; prod schema drift never auto-retries and alerts
-// immediately.
+// at most once per day per unit; prod schema drift and orchestrator ingest-burn
+// loops never auto-retry and alert immediately.
 const {execFile}=require('node:child_process');
 const {uiCode}=require('../../service/store');
 const {GLOSSARY,PLATFORM_SIGNALS}=require('./facts');
@@ -17,10 +18,20 @@ const {collectFleetShare}=require('./behavior_planner');
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR,EVERY=3*HOUR;
 const RETRY=30*MIN;          // how long a check waits for the model before it goes without
 const SERVICES={'ultimate-crawler.service':'the crawler itself','local-llm-proxy.service':'the local Qwen LLM proxy'};
-const OPTIONAL_SERVICES={'xhs-outreach.service':'the outreach and pipeline alerts service'};
+const V2_SERVICES={
+ 'kol-collector-orchestrator.service':'the KOL collector orchestrator',
+ 'kol-qwen-analyzer.service':'the KOL Qwen analyzer daemon',
+ 'rockhouse-media-origin.service':'the ROCK-HOUSE media origin',
+ 'rockhouse-media-tunnel.service':'the ROCK-HOUSE media tunnel',
+};
+const OPTIONAL_SERVICES={
+ 'xhs-outreach.service':'the outreach and pipeline alerts service',
+ ...V2_SERVICES,
+};
 const TIMERS={
  'crawler-posts-tick.timer':'post drafting',
  'crawler-fix-draft.timer':'the fix drafts',
+ 'kol-asset-auditor.timer':'KOL unified asset auditor',
  'food-creator-daily-am.timer':'XHS food daily (am)',
  'food-creator-daily-pm.timer':'XHS food daily (pm)',
  'food-creator-daily-eve.timer':'XHS food daily (eve)',
@@ -39,6 +50,7 @@ const TIMERS={
 const JOBS={
  'crawler-posts-tick.service':'post drafting',
  'crawler-fix-draft.service':'the fix drafts',
+ 'kol-asset-auditor.service':'KOL unified asset auditor',
  'food-creator-daily@am.service':'XHS food daily (am)',
  'food-creator-daily@pm.service':'XHS food daily (pm)',
  'food-creator-daily@eve.service':'XHS food daily (eve)',
@@ -54,7 +66,26 @@ const JOBS={
  'crawler-data-audit.service':'daily data quality audit',
  'kol-taxonomy-sync.service':'KOL multi-vertical taxonomy sync',
 };
+const LEGACY_JOB_TO_TIMER={
+ 'food-creator-daily@am.service':'food-creator-daily-am.timer',
+ 'food-creator-daily@pm.service':'food-creator-daily-pm.timer',
+ 'food-creator-daily@eve.service':'food-creator-daily-eve.timer',
+ 'food-catalog-refresh.service':'food-catalog-refresh.timer',
+ 'douyin-food-daily@am.service':'douyin-food-daily-am.timer',
+ 'douyin-food-daily@pm.service':'douyin-food-daily-pm.timer',
+ 'douyin-food-daily@eve.service':'douyin-food-daily-eve.timer',
+ 'douyin-catalog-refresh.service':'douyin-catalog-refresh.timer',
+ 'bili-food-daily@am.service':'bili-food-daily-am.timer',
+ 'bili-food-daily@pm.service':'bili-food-daily-pm.timer',
+ 'bili-catalog-refresh.service':'bili-catalog-refresh.timer',
+ 'kol-enrichment-backfill.service':'kol-enrichment-backfill.timer',
+ 'crawler-data-audit.service':'crawler-data-audit.timer',
+ 'kol-taxonomy-sync.service':'kol-taxonomy-sync.timer',
+};
+const LEGACY_TIMERS=new Set(Object.values(LEGACY_JOB_TO_TIMER));
 const SOURCING_JOBS=new Set(Object.keys(JOBS).filter(u=>!/^crawler-(?:posts-tick|fix-draft)\.service$/.test(u)));
+const ORCHESTRATOR_UNIT='kol-collector-orchestrator.service';
+const ORCHESTRATOR_INGEST_ERR_THRESHOLD=3;
 const NAMES={'android:7e9c701e':'Redmi','android:c7dee0b3':'OPPO','web:xhs:default':'web','web:douyin:default':'Douyin web','web:bili:default':'Bilibili web','web:youtube:default':'YouTube web','headless:bili':'Bilibili headless','headless:youtube':'YouTube headless'};
 const BAD_AUTH=new Set(['expired','verification_required','restricted','banned']);
 const ACTIVITY_UI_FIX_CODES=new Set(['FOLLOW_BUTTON_NOT_FOUND','DM_SEND_CONTROL_UNAVAILABLE','PUBLISH_SHEET_UNCONFIRMED','PUBLISH_CONTENT_MISMATCH','PUBLISH_UNCONFIRMED']);
@@ -62,16 +93,32 @@ const ACTIVITY_DATA_HINT_CODES=new Set(['INVALID_USER_ID','USER_AMBIGUOUS']);
 const MAX_JOB_RETRIES_PER_DAY=1;
 const nameOf=id=>{if(NAMES[id])return NAMES[id];const m=String(id||'').match(/^web:xhs:(.+)$/);return m?`XHS web (${m[1]})`:id;};
 const parse=text=>{try{return JSON.parse(text);}catch{return null;}};
+const parseUnixTs=v=>/^@\d+/.test(v||'')?+v.slice(1)*1000:null;
 const times=n=>n===1?'once':`${n} times`;
 const dayBucket=ms=>Math.floor((ms+OFFSET)/DAY);
 const redactSecrets=text=>String(text||'').replace(/(Bearer\s+|(?:xsec_token|token|password|secret|cookie|authorization)\s*[=:]\s*)[^\s&;,"']+/gi,'$1<redacted>');
+const isDisabledOrMissing=u=>!u||u.loadState==='not-found'||u.unitFileState==='disabled'||u.unitFileState==='not-found'||(u.unitFileState==null&&u.enabled===false);
+const isInstalledAndEnabled=u=>{if(!u||isDisabledOrMissing(u))return false;return Boolean(u.enabled||(u.loadState==='loaded'&&u.unitFileState==='static'));};
 
 // One block of Key=Value lines per unit, blocks separated by an empty line.
 function parseUnits(text){
  return String(text).split(/\n\s*\n/).map(b=>Object.fromEntries(b.split('\n').filter(l=>l.includes('=')).map(l=>[l.slice(0,l.indexOf('=')),l.slice(l.indexOf('=')+1)]))).filter(u=>u.Id)
-  .map(u=>({id:u.Id,enabled:u.UnitFileState==='enabled',active:u.ActiveState,result:u.Result||null,ended:/^@\d+/.test(u.ExecMainExitTimestamp||'')?+u.ExecMainExitTimestamp.slice(1)*1000:null}));
+  .map(u=>{
+   const loadState=u.LoadState||null;
+   const unitFileState=u.UnitFileState||(loadState==='not-found'?'not-found':null);
+   return {
+    id:u.Id,
+    enabled:u.UnitFileState==='enabled',
+    unitFileState,
+    loadState,
+    active:u.ActiveState,
+    result:u.Result||null,
+    ended:parseUnixTs(u.ExecMainExitTimestamp),
+    activeEnter:parseUnixTs(u.ActiveEnterTimestamp),
+   };
+  });
 }
-const readUnits=()=>new Promise(resolve=>execFile('systemctl',['--user','show','--timestamp=unix','-p','Id,UnitFileState,ActiveState,Result,ExecMainExitTimestamp',...Object.keys(SERVICES),...Object.keys(OPTIONAL_SERVICES),...Object.keys(TIMERS),...Object.keys(JOBS)],
+const readUnits=()=>new Promise(resolve=>execFile('systemctl',['--user','show','--timestamp=unix','-p','Id,LoadState,UnitFileState,ActiveState,Result,ExecMainExitTimestamp,ActiveEnterTimestamp',...Object.keys(SERVICES),...Object.keys(OPTIONAL_SERVICES),...Object.keys(TIMERS),...Object.keys(JOBS)],
  {timeout:15000},(error,stdout)=>resolve(error&&!stdout?null:parseUnits(stdout))));
 const readJobJournal=(unit,{lines=60,sinceMs=null}={})=>{
  const args=['--user','-u',String(unit),'-n',String(lines),'--no-pager'];
@@ -80,6 +127,79 @@ const readJobJournal=(unit,{lines=60,sinceMs=null}={})=>{
 };
 const restartSystemdUnit=unit=>new Promise(resolve=>execFile('systemctl',['--user','start','--no-block',String(unit)],
  {timeout:10000},error=>resolve(!error)));
+
+// Inspect bounded kol-collector-orchestrator.service journal for silent crawl-burn
+// ingest failure loops (e.g. V2IngestError / API_TOKEN_MISSING with 0 ok).
+const ORCHESTRATOR_INGEST_ERR_RE=/(?:V2IngestError|rockhouse_api_token_missing|API_TOKEN_MISSING)/i;
+function inspectOrchestratorJournal(logText){
+ const lines=String(logText||'').split('\n').map(l=>l.trim()).filter(Boolean);
+ let ingestErrors=0,preflightErrors=0,okCount=0,sampleError=null;
+ const platforms=new Set();
+ for(const line of lines){
+  const jIdx=line.indexOf('{');
+  const rec=jIdx>=0?parse(line.slice(jIdx)):null;
+  if(rec&&typeof rec==='object'&&typeof rec.event==='string'){
+   if(rec.event==='work_item_ok'){
+    okCount++;
+   }else if(rec.event==='work_item_error'){
+    const err=redactSecrets(String(rec.error||''));
+    if(ORCHESTRATOR_INGEST_ERR_RE.test(err)){
+     ingestErrors++;
+     if(rec.platform)platforms.add(String(rec.platform));
+     sampleError=err.slice(0,180);
+    }
+   }else if(rec.event==='ingest_preflight_failed'){
+    preflightErrors++;
+    sampleError=redactSecrets(String(rec.error||rec.reason||'ingest_preflight_failed')).slice(0,180);
+   }
+   continue;
+  }
+  const safeLine=redactSecrets(line);
+  if(/"event"\s*:\s*"work_item_ok"|\bwork_item_ok\b/.test(safeLine)){
+   okCount++;
+  }else if(/(?:"event"\s*:\s*"work_item_error"|\bwork_item_error\b)/.test(safeLine)&&ORCHESTRATOR_INGEST_ERR_RE.test(safeLine)){
+   ingestErrors++;
+   sampleError=safeLine.slice(-180);
+  }else if(/(?:"event"\s*:\s*"ingest_preflight_failed"|\bingest_preflight_failed\b)/.test(safeLine)){
+   preflightErrors++;
+   sampleError=safeLine.slice(-180);
+  }
+ }
+ const totalErrors=ingestErrors+preflightErrors;
+ return {
+  ingestErrors,
+  preflightErrors,
+  okCount,
+  platforms:[...platforms],
+  sampleError,
+  broken:totalErrors>=ORCHESTRATOR_INGEST_ERR_THRESHOLD&&okCount===0,
+ };
+}
+
+function orchestratorFinding(logText,windowHours){
+ if(!logText)return null;
+ const insp=inspectOrchestratorJournal(logText);
+ if(!insp.broken)return null;
+ const detail=insp.ingestErrors>0
+  ?`${insp.ingestErrors} work_item_error(s) with V2IngestError/API_TOKEN_MISSING${insp.preflightErrors?` (+${insp.preflightErrors} preflight_failed)`:''}`
+  :`${insp.preflightErrors} ingest_preflight_failed event(s)`;
+ return {
+  key:'orchestrator_ingest_broken',
+  must:true,
+  lasting:true,
+  kind:'orchestrator_ingest_broken',
+  unit:ORCHESTRATOR_UNIT,
+  what:`${ORCHESTRATOR_UNIT} silent crawl-burn / ingest failure loop: ${detail} and 0 work_item_ok in last ${windowHours} h`+(insp.sampleError?` (${insp.sampleError.slice(0,140)})`:''),
+  numbers:{
+   unit:ORCHESTRATOR_UNIT,
+   ingest_errors:insp.ingestErrors,
+   preflight_errors:insp.preflightErrors,
+   work_item_ok:insp.okCount,
+   platforms:insp.platforms,
+   sample_error:insp.sampleError,
+  },
+ };
+}
 
 // Classify a failed sourcing/backfill systemd job journal into:
 // 1. prod_schema_drift (RockhouseError 400 validation -> must alert, NEVER retry)
@@ -114,20 +234,35 @@ function classifyJobJournal(unitId,logText,result=null){
 
 function unitFindings(units,from,now){
  const out=[];
+ const byId=new Map((units||[]).map(u=>[u.id,u]));
  for(const u of units||[]){
   if(SERVICES[u.id]&&u.active!=='active')out.push({key:'service:'+u.id,must:true,lasting:true,kind:'service_down',unit:u.id,what:`${SERVICES[u.id]} is not running (${u.id}: ${u.active})`});
-  if(OPTIONAL_SERVICES[u.id]&&u.enabled&&u.active!=='active')out.push({key:'service:'+u.id,must:true,lasting:true,kind:'service_down',unit:u.id,what:`${OPTIONAL_SERVICES[u.id]} is not running (${u.id}: ${u.active})`});
-  if(TIMERS[u.id]&&u.enabled&&u.active!=='active')out.push({key:'timer:'+u.id,must:true,lasting:true,kind:'schedule_stopped',unit:u.id,what:`the schedule of ${TIMERS[u.id]} is stopped (${u.id}: ${u.active})`});
-  if(JOBS[u.id]&&u.result&&u.result!=='success'&&u.ended>from&&u.ended<=now)out.push({key:`job:${u.id}:${u.ended}`,must:true,kind:'job_failed',unit:u.id,result:u.result,ended:u.ended,what:`the last run of ${JOBS[u.id]} failed (${u.id}: ${u.result})`});
+  if(OPTIONAL_SERVICES[u.id]){
+   const activeReq=V2_SERVICES[u.id]?isInstalledAndEnabled(u):Boolean(u.enabled&&!isDisabledOrMissing(u));
+   if(activeReq&&u.active!=='active')out.push({key:'service:'+u.id,must:true,lasting:true,kind:'service_down',unit:u.id,what:`${OPTIONAL_SERVICES[u.id]} is not running (${u.id}: ${u.active})`});
+  }
+  if(TIMERS[u.id]){
+   const retired=LEGACY_TIMERS.has(u.id)&&isDisabledOrMissing(u);
+   if(!retired&&u.enabled&&!isDisabledOrMissing(u)&&u.active!=='active')out.push({key:'timer:'+u.id,must:true,lasting:true,kind:'schedule_stopped',unit:u.id,what:`the schedule of ${TIMERS[u.id]} is stopped (${u.id}: ${u.active})`});
+  }
+  if(JOBS[u.id]){
+   const legacyTimerId=LEGACY_JOB_TO_TIMER[u.id];
+   const pairedTimer=legacyTimerId?byId.get(legacyTimerId):null;
+   const retired=Boolean(legacyTimerId&&(isDisabledOrMissing(u)||(pairedTimer&&isDisabledOrMissing(pairedTimer))));
+   if(!retired&&u.result&&u.result!=='success'&&u.ended>from&&u.ended<=now)out.push({key:`job:${u.id}:${u.ended}`,must:true,kind:'job_failed',unit:u.id,result:u.result,ended:u.ended,what:`the last run of ${JOBS[u.id]} failed (${u.id}: ${u.result})`});
+  }
  }
  return out;
 }
 
-function gather(db,{now,from,units=null}){
+function gather(db,{now,from,units=null,orchestratorJournal=null}){
  const rows=db.prepare(`SELECT a.device_id device,a.state,a.error,a.finished at,json_extract(r.payload,'$.operation') op FROM attempts a
   JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.finished>? AND a.finished<=? ORDER BY a.rowid`).all(now-14*DAY,now)
   .map(r=>{const e=parse(r.error);return {...r,code:r.state==='succeeded'?null:e?uiCode(e):'UNKNOWN'};});
+ const windowHours=Math.round((now-from)/HOUR*10)/10;
  const findings=[...unitFindings(units,from,now)],devices={};
+ const orchBreak=orchestratorFinding(orchestratorJournal,windowHours);
+ if(orchBreak)findings.push(orchBreak);
  const all=db.prepare('SELECT id,kind,health,quarantined,faults FROM devices').all();
  for(const d of all){
   const own=rows.filter(r=>r.device===d.id),win=own.filter(r=>r.at>from),last=own.at(-1);
@@ -193,13 +328,13 @@ function gather(db,{now,from,units=null}){
    if(web_recoveries_24h.details.length<10)web_recoveries_24h.details.push({device:pl.device_id,type:e.type,code:pl.code||pl.reason||null});
   }
  }
- return {window_hours:Math.round((now-from)/HOUR*10)/10,devices,...(Object.keys(accounts).length?{accounts}:{}),fleet_share,web_recoveries_24h,waiting:waiting.n,findings};
+ return {window_hours:windowHours,devices,...(Object.keys(accounts).length?{accounts}:{}),fleet_share,web_recoveries_24h,waiting:waiting.n,findings};
 }
 
 function prompt(facts,playbook=''){
  const system='You run the overall check of a multi-platform data crawler (XHS phones & web, Douyin web, Bilibili web/headless, YouTube web/headless) targeting 65% XHS / 25% Douyin / 10% Bilibili in zero-warmup 24/7 web mode. Code found the items below since the last check; they are correct, use only them and invent nothing. '+
   'For each finding decide whether people should be told now.\n'+
-  '- tell true: something stays broken or was lost unless a person or a code change deals with it. That is so when the same failure keeps coming back (in_14_days or same_result_30_days is 4 or more), when nothing worked after the last failure, when prod schema drift is detected, or when approved work was not done.\n'+
+  '- tell true: something stays broken or was lost unless a person or a code change deals with it. That is so when the same failure keeps coming back (in_14_days or same_result_30_days is 4 or more), when nothing worked after the last failure, when prod schema drift or orchestrator ingest breakage is detected, or when approved work was not done.\n'+
   '- tell false: a small number beside many that worked, and it worked again afterwards (including auto-recovered transient Douyin/Bilibili web faults or Bilibili rate-limit backoffs). It still goes into the daily summary.\n'+
   'code_change: only for a finding with a failure code that came 4 times or more (or a verified Python sourcing_code_error): one sentence naming the step of our adapter or sourcing script that keeps failing, from the code, its meaning and the operation; do not say how to fix it, and never ask for retries. Otherwise null.\n'+
   'Return only JSON: {"findings":[{"id":1,"tell":true,"why":"one plain English sentence for partners that cites a number from that finding","code_change":null}]} with one entry for every finding.'+(playbook?'\n\n'+playbook:'');
@@ -271,7 +406,13 @@ class Checkup {
   // Everything since the last check, so a stopped watcher leaves no hole.
   const from=Math.max(s.at??now-EVERY,now-DAY);
   const units=await this.units();
-  const facts=gather(this.w.db,{now,from,units});
+  let orchestratorJournal=null;
+  const orch=(units||[]).find(u=>u.id===ORCHESTRATOR_UNIT);
+  if(orch&&orch.active==='active'){
+   const sinceMs=Math.max(from,Number.isFinite(orch.activeEnter)&&orch.activeEnter<=now?orch.activeEnter:0);
+   try{orchestratorJournal=await this.readJournal(ORCHESTRATOR_UNIT,{lines:2000,sinceMs});}catch{orchestratorJournal='';}
+  }
+  const facts=gather(this.w.db,{now,from,units,orchestratorJournal});
   if(!units)facts.findings.push({key:'systemd',lasting:true,kind:'check_incomplete',what:'the state of the services and schedules could not be read'});
   const open=new Set(facts.findings.map(f=>f.key));
   const rawFresh=facts.findings.filter(f=>!s.told[f.key]);
@@ -318,4 +459,5 @@ class Checkup {
  // What the model kept for the daily summary instead of telling at once.
  notes(since){return Object.values(this.state.notes).filter(n=>n.at>=since).map(n=>n.what);}
 }
-module.exports={Checkup,gather,prompt,parseDecision,parseUnits,unitFindings,readUnits,classifyJobJournal,readJobJournal,restartSystemdUnit,TIMERS,JOBS,SOURCING_JOBS,EVERY};
+module.exports={Checkup,gather,prompt,parseDecision,parseUnits,unitFindings,readUnits,classifyJobJournal,readJobJournal,restartSystemdUnit,inspectOrchestratorJournal,orchestratorFinding,V2_SERVICES,TIMERS,JOBS,LEGACY_JOB_TO_TIMER,SOURCING_JOBS,ORCHESTRATOR_UNIT,EVERY};
+

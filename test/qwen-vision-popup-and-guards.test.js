@@ -405,3 +405,188 @@ test('reflection.collectWeeklySummary includes fix_drafts device and incident me
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test('V2 cutover: checkup monitors all 5 unified V2 units and alerts when a V2 daemon stops or auditor fails', () => {
+  const checkup = require('../tools/watcher/checkup');
+  const { parseUnits, unitFindings, V2_SERVICES, TIMERS, JOBS, SOURCING_JOBS } = checkup;
+  for (const svc of [
+    'kol-collector-orchestrator.service',
+    'kol-qwen-analyzer.service',
+    'rockhouse-media-origin.service',
+    'rockhouse-media-tunnel.service',
+  ]) {
+    assert.ok(V2_SERVICES[svc], `missing V2 daemon ${svc}`);
+  }
+  assert.ok(TIMERS['kol-asset-auditor.timer'], 'missing kol-asset-auditor.timer');
+  assert.ok(JOBS['kol-asset-auditor.service'], 'missing kol-asset-auditor.service');
+  assert.ok(SOURCING_JOBS.has('kol-asset-auditor.service'));
+
+  const at = 1797555769000;
+  const HOUR = 3600000;
+  const healthyRaw = [
+    'Id=ultimate-crawler.service\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nResult=success\nExecMainExitTimestamp=\nActiveEnterTimestamp=@1797500000',
+    'Id=kol-collector-orchestrator.service\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nResult=success\nExecMainExitTimestamp=\nActiveEnterTimestamp=@1797540539',
+    'Id=kol-qwen-analyzer.service\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nResult=success\nExecMainExitTimestamp=\nActiveEnterTimestamp=@1797540539',
+    'Id=rockhouse-media-origin.service\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nResult=success\nExecMainExitTimestamp=\nActiveEnterTimestamp=@1797539424',
+    'Id=rockhouse-media-tunnel.service\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nResult=success\nExecMainExitTimestamp=\nActiveEnterTimestamp=@1797539446',
+    'Id=kol-asset-auditor.timer\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nResult=success\nExecMainExitTimestamp=',
+    'Id=kol-asset-auditor.service\nLoadState=loaded\nUnitFileState=static\nActiveState=inactive\nResult=success\nExecMainExitTimestamp=@1797555769',
+  ].join('\n\n');
+  assert.deepEqual(unitFindings(parseUnits(healthyRaw), at - HOUR, at + HOUR), []);
+
+  const brokenRaw = [
+    'Id=ultimate-crawler.service\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nResult=success\nExecMainExitTimestamp=',
+    'Id=kol-collector-orchestrator.service\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nResult=success\nExecMainExitTimestamp=',
+    'Id=kol-qwen-analyzer.service\nLoadState=loaded\nUnitFileState=enabled\nActiveState=inactive\nResult=exit-code\nExecMainExitTimestamp=@1797555769',
+    'Id=rockhouse-media-origin.service\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nResult=success\nExecMainExitTimestamp=',
+    'Id=rockhouse-media-tunnel.service\nLoadState=loaded\nUnitFileState=enabled\nActiveState=failed\nResult=exit-code\nExecMainExitTimestamp=@1797555769',
+    'Id=kol-asset-auditor.timer\nLoadState=loaded\nUnitFileState=enabled\nActiveState=inactive\nResult=success\nExecMainExitTimestamp=',
+    'Id=kol-asset-auditor.service\nLoadState=loaded\nUnitFileState=static\nActiveState=failed\nResult=exit-code\nExecMainExitTimestamp=@1797555769',
+  ].join('\n\n');
+  const findings = unitFindings(parseUnits(brokenRaw), at - HOUR, at + HOUR);
+  assert.deepEqual(
+    findings.map((f) => [f.kind, f.unit, f.must]),
+    [
+      ['service_down', 'kol-qwen-analyzer.service', true],
+      ['service_down', 'rockhouse-media-tunnel.service', true],
+      ['schedule_stopped', 'kol-asset-auditor.timer', true],
+      ['job_failed', 'kol-asset-auditor.service', true],
+    ],
+  );
+});
+
+test('V2 cutover: checkup stays silent on disabled/not-found legacy timers & jobs, and catches rollback re-enable', () => {
+  const { parseUnits, unitFindings } = require('../tools/watcher/checkup');
+  const at = 1797555769000;
+  const HOUR = 3600000;
+
+  const retiredRaw = [
+    'Id=food-creator-daily-am.timer\nLoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nResult=success\nExecMainExitTimestamp=',
+    'Id=douyin-food-daily-am.timer\nLoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nResult=success\nExecMainExitTimestamp=',
+    'Id=bili-food-daily-am.timer\nLoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nResult=success\nExecMainExitTimestamp=',
+    'Id=food-catalog-refresh.timer\nLoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nResult=success\nExecMainExitTimestamp=',
+    'Id=bili-catalog-refresh.timer\nLoadState=not-found\nUnitFileState=\nActiveState=inactive\nResult=success\nExecMainExitTimestamp=',
+    'Id=kol-taxonomy-sync.timer\nLoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nResult=success\nExecMainExitTimestamp=',
+    'Id=crawler-data-audit.timer\nLoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nResult=success\nExecMainExitTimestamp=',
+    'Id=kol-enrichment-backfill.timer\nLoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\nResult=success\nExecMainExitTimestamp=',
+    'Id=kol-enrichment-backfill.service\nLoadState=loaded\nUnitFileState=static\nActiveState=failed\nResult=timeout\nExecMainExitTimestamp=@1797555769',
+  ].join('\n\n');
+  assert.deepEqual(
+    unitFindings(parseUnits(retiredRaw), at - HOUR, at + HOUR),
+    [],
+    'cutover-retired disabled/not-found legacy timers and their paired static services must stay silent',
+  );
+
+  // Rollback: re-enabling legacy timers immediately restores monitoring for both timer_down and job_failed
+  const rollbackRaw = [
+    'Id=food-creator-daily-am.timer\nLoadState=loaded\nUnitFileState=enabled\nActiveState=inactive\nResult=success\nExecMainExitTimestamp=',
+    'Id=kol-enrichment-backfill.timer\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\nResult=success\nExecMainExitTimestamp=',
+    'Id=kol-enrichment-backfill.service\nLoadState=loaded\nUnitFileState=static\nActiveState=failed\nResult=exit-code\nExecMainExitTimestamp=@1797555769',
+  ].join('\n\n');
+  assert.deepEqual(
+    unitFindings(parseUnits(rollbackRaw), at - HOUR, at + HOUR).map((f) => [f.kind, f.unit, f.must]),
+    [
+      ['schedule_stopped', 'food-creator-daily-am.timer', true],
+      ['job_failed', 'kol-enrichment-backfill.service', true],
+    ],
+  );
+});
+
+test('V2 cutover: checkup detects kol-collector-orchestrator silent crawl-burn (>=3 ROCKHOUSE_API_TOKEN_MISSING, 0 ok) with bounded --since', async (t) => {
+  const { Watcher } = require('../tools/watcher/watcher');
+  const { Checkup, inspectOrchestratorJournal } = require('../tools/watcher/checkup');
+  const HOUR = 3600000;
+
+  // Below threshold or unrelated QUEUE_DEADLINE stays silent
+  const okCheck = inspectOrchestratorJournal([
+    'Dec 18 07:01:10 hpc python[1]: {"event":"work_item_error","platform":"xiaohongshu","error":"CrawlerConsoleError: QUEUE_DEADLINE"}',
+    'Dec 18 07:33:40 hpc python[1]: {"event":"work_item_error","platform":"bili","error":"V2IngestError: ROCKHOUSE_API_TOKEN_MISSING"}',
+    'Dec 18 07:42:21 hpc python[1]: {"event":"work_item_error","platform":"bili","error":"V2IngestError: ROCKHOUSE_API_TOKEN_MISSING"}',
+  ].join('\n'));
+  assert.equal(okCheck.broken, false);
+  assert.equal(okCheck.ingestErrors, 2);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ucc-v2-orch-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const runtime = path.join(dir, 'runtime');
+  fs.mkdirSync(runtime, { recursive: true });
+  let now = Date.UTC(2026, 11, 18, 5, 5);
+  const store = new Store(path.join(runtime, 'queue.db'), { now: () => now });
+  t.after(() => store.close());
+  store.register({ id: 'web:xhs:default', kind: 'web', capabilities: [{ platform: 'xiaohongshu', operation: 'post.detail' }] });
+
+  const sent = [];
+  const journalCalls = [];
+  let journalLog = [
+    'Dec 18 12:25:38 hpc python[41]: {"at":"2026-12-18T12:25:38+08:00","event":"work_item_error","platform":"xiaohongshu","error":"V2IngestError: ROCKHOUSE_API_TOKEN_MISSING"}',
+    'Dec 18 12:53:27 hpc python[41]: {"at":"2026-12-18T12:53:27+08:00","event":"work_item_error","platform":"xiaohongshu","error":"V2IngestError: ROCKHOUSE_API_TOKEN_MISSING"}',
+    'Dec 18 12:57:37 hpc python[41]: {"at":"2026-12-18T12:57:37+08:00","event":"work_item_error","platform":"bili","error":"V2IngestError: ROCKHOUSE_API_TOKEN_MISSING"}',
+  ].join('\n');
+  let activeEnter = now - 6 * HOUR;
+
+  const fetchImpl = async (url, options) => {
+    const body = JSON.parse(options.body || '{}');
+    let json = { code: 0 };
+    if (url.includes('tenant_access_token')) json = { tenant_access_token: 't' };
+    else if (url.includes('chat/completions')) {
+      const q = JSON.parse(body.messages[1].content);
+      // Even if Qwen tries to return tell:false, must:true forces alert!
+      json = { choices: [{ message: { content: JSON.stringify({ findings: q.findings.map((x) => ({ id: x.id, tell: false, why: 'trying to suppress' })) }) } }] };
+    } else if (url.includes('/im/v1/messages')) sent.push(JSON.parse(body.content).text);
+    else if (url.endsWith('/v1/models')) json = { served_model: 'qwen3.8-flash' };
+    return { ok: true, json: async () => json };
+  };
+  const w = new Watcher({ runtime, env: { FEISHU_APP_ID: 'app', PIPELINE_AGENT_APP_SECRET: 'sec', FEISHU_CHAT_ID: 'chat' }, until: now + 1, now: () => now, fetchImpl });
+  w.state.model = { up: true, served: 'qwen3.8-flash' };
+  w.checkup = new Checkup(w, {
+    units: async () => [
+      { id: 'ultimate-crawler.service', enabled: true, active: 'active', result: 'success', ended: null },
+      { id: 'kol-collector-orchestrator.service', enabled: true, loadState: 'loaded', unitFileState: 'enabled', active: 'active', result: 'success', ended: null, activeEnter },
+    ],
+    readJournal: async (unit, opts) => {
+      journalCalls.push({ unit, opts });
+      return journalLog;
+    },
+  });
+
+  await w.checkup.cycle(now);
+  assert.equal(journalCalls.length, 1);
+  assert.equal(journalCalls[0].unit, 'kol-collector-orchestrator.service');
+  assert.equal(journalCalls[0].opts.sinceMs, now - 3 * HOUR, 'must pass bounded --since window');
+  assert.equal(sent.length, 1, 'must alert despite LLM tell:false because orchestrator_ingest_broken is must:true');
+  assert.match(sent[0], /kol-collector-orchestrator\.service.*3 work_item_error.*0 work_item_ok/);
+  assert.match(sent[0], /ROCKHOUSE_API_TOKEN_MISSING/);
+
+  // Next cycle after restart + recovery (work_item_ok logged & newer activeEnter)
+  now += 3 * HOUR;
+  activeEnter = now - 30 * 60000;
+  journalLog = [
+    'Dec 18 15:40:00 hpc python[99]: {"at":"2026-12-18T15:40:00+08:00","event":"work_item_error","platform":"bili","error":"V2IngestError: ROCKHOUSE_API_TOKEN_MISSING"}',
+    'Dec 18 15:45:00 hpc python[99]: {"at":"2026-12-18T15:45:00+08:00","event":"work_item_ok","platform":"bili","uid":"123"}',
+  ].join('\n');
+  await w.checkup.cycle(now);
+  assert.equal(journalCalls[1].opts.sinceMs, activeEnter, 'fresh restart activeEnter must tighten --since window');
+  assert.equal(sent.length, 2);
+  assert.match(sent[1], /Resolved: previous alert cleared — kol-collector-orchestrator\.service/);
+});
+
+test('V2 cutover: CRAWLER_BRAIN_PLAYBOOK.md stays well under MAX_PLAYBOOK_CHARS and covers all 5 unified V2 units', () => {
+  const playbook = require('../tools/watcher/playbook');
+  const raw = fs.readFileSync(playbook.DEFAULT_PLAYBOOK, 'utf8').trim();
+  assert.ok(raw.length <= playbook.MAX_PLAYBOOK_CHARS, `playbook ${raw.length} exceeds MAX_PLAYBOOK_CHARS=${playbook.MAX_PLAYBOOK_CHARS}`);
+  assert.ok(raw.length <= 5400, `playbook should stay well under 5800 chars, got ${raw.length}`);
+  for (const token of [
+    'kol-collector-orchestrator',
+    'kol-qwen-analyzer',
+    'kol-asset-auditor',
+    'rockhouse-media-origin',
+    'rockhouse-media-tunnel',
+    'orchestrator_ingest_broken',
+  ]) {
+    assert.ok(raw.includes(token), `playbook missing ${token}`);
+  }
+  const loaded = playbook.loadContext();
+  assert.ok(!loaded.includes('...(truncated)'), 'playbook must not be truncated by loadContext()');
+});
+
