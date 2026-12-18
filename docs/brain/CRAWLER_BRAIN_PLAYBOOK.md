@@ -4,6 +4,7 @@ Loaded by `tools/watcher/*` and `tools/fixer/*`. Code enforces hard limits; Qwen
 
 ## Fleet & 65/25/10 Multi-Platform Model
 - **Target share**: **65% XHS / 25% Douyin / 10% Bilibili** across 5 active devices (YouTube web/headless = idle on-demand; 0 reads + 0 errors normal).
+- **Faulted platform** (all devices await verification): leaves the split, targets renormalize (Douyin down: XHS 86.7/Bili 13.3); never compensate.
 - **XHS 3 accounts (keep personas, follow/DM/posting & campaign SLA)**:
   - `android:7e9c701e` (Redmi, EN, `阿杰`): recovery `[68,92]/d` -> steady `[102,138]/d`, `search.posts` excluded, reserve `{campaign:10, normal:20}`, sleep `05:00-10:00`.
   - `android:c7dee0b3` (OPPO, ZH, `小满`): rooted QiyunIP Unicom TPROXY fail-closed kill-switch; recovery `[68,92]/d` -> steady `[102,138]/d`, reserve `{campaign:10, normal:20}`, sleep `23:30-04:30`.
@@ -20,7 +21,7 @@ Loaded by `tools/watcher/*` and `tools/fixer/*`. Code enforces hard limits; Qwen
 
 ## Core Decision Rules
 1. **Recovery (`operator.js`/`watcher.js`)**: `reconnect` (>2h since last stop or >=10 ok reads); `rest` 30-60m (<2h & <10 ok); `person` (caps hit, `PHONE_PROXY_UNREACHABLE`, non-`SELF_FIX`). `CLIPBOARD_PORT_BUSY` is host-side (safe 1x reconnect).
-2. **Checkup (`checkup.js`)**: Monitor 8 devices, `devices.faults`, `accounts.auth_state`, core services, 5 V2 units (+ orchestrator ingest-burn check), and any re-enabled legacy timers. `RockhouseError` HTTP 400 = immediate `Prod schema drift detected — redeploy required` (NEVER retry). Transient non-timeout sourcing/audit failure auto-retries <=1/day; repeat failure or Python Traceback escalates immediately.
+2. **Checkup (`checkup.js`)**: Monitor 8 devices, `devices.faults`, `accounts.auth_state`, core services, 5 V2 units (+ orchestrator ingest-burn check), re-enabled legacy timers, repeated `QUEUE_DEADLINE`, unified audit JSON, helper units. `RockhouseError` HTTP 400 = immediate `Prod schema drift detected — redeploy required` (NEVER retry). Transient non-timeout sourcing/audit failure auto-retries <=1/day; repeat failure or Python Traceback escalates immediately.
 3. **Fixer Tiers (`tools/fixer/`)**:
    - **Tier 1 (auto-deploy + canary revert)**: UCC only, <=2 allowlisted adapter/locator files (`ui_locator.js`, `projection.js`, `consumer.js`, `xhs-web/adapter.js`, `bili/adapter.js`, `youtube/adapter.js`, `douyin-web/{adapter,worker,transport}.py`, `media-web/adapter.js`), <=60 diff lines, 5-pt review + tests + failing-on-old regression, max 1/day, zero forbidden tokens.
    - **Tier 2 (review-only)**: larger diffs, `service/*`, or any `xhs-analysis/` Python draft (NEVER auto-deployed).

@@ -10,13 +10,23 @@
 // everything is told. Transient non-timeout sourcing failures may auto-retry
 // at most once per day per unit; prod schema drift and orchestrator ingest-burn
 // loops never auto-retry and alert immediately.
+// 12-18: also repeated QUEUE_DEADLINE, the xhs-analysis unified audit (ok:false,
+// stale file, stalled Qwen analyzer), campaign/cover/quickshell helper units and
+// rulab-fashion-hydrate (only while its timer is enabled). Helper findings that are
+// not `must` stay in the daily summary only (summaryOnly), never in Feishu.
 const {execFile}=require('node:child_process');
+const fs=require('node:fs');
 const {uiCode}=require('../../service/store');
 const {GLOSSARY,PLATFORM_SIGNALS}=require('./facts');
 const {collectFleetShare}=require('./behavior_planner');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR,EVERY=3*HOUR;
 const RETRY=30*MIN;          // how long a check waits for the model before it goes without
+const QUEUE_DEADLINE_WINDOW=6*HOUR;
+const QUEUE_DEADLINE_MIN=Number(process.env.CHECKUP_QUEUE_DEADLINE_MIN)>0?Number(process.env.CHECKUP_QUEUE_DEADLINE_MIN):6;
+const AUDIT_STALE_MS=8*HOUR;
+// The crawler knows no other repository (test/repository-boundary): the audit file path
+// is operator configuration (UNIFIED_AUDIT_FILE in ~/.config/crawler-watcher.env); unset = off.
 const SERVICES={'ultimate-crawler.service':'the crawler itself','local-llm-proxy.service':'the local Qwen LLM proxy'};
 const V2_SERVICES={
  'kol-collector-orchestrator.service':'the KOL collector orchestrator',
@@ -46,6 +56,7 @@ const TIMERS={
  'kol-enrichment-backfill.timer':'KOL enrichment backfill',
  'crawler-data-audit.timer':'daily data quality audit',
  'kol-taxonomy-sync.timer':'KOL multi-vertical taxonomy sync',
+ 'rulab-fashion-hydrate.timer':'R.u.LAB fashion pool hydrate',
 };
 const JOBS={
  'crawler-posts-tick.service':'post drafting',
@@ -65,6 +76,7 @@ const JOBS={
  'kol-enrichment-backfill.service':'KOL enrichment backfill',
  'crawler-data-audit.service':'daily data quality audit',
  'kol-taxonomy-sync.service':'KOL multi-vertical taxonomy sync',
+ 'rulab-fashion-hydrate.service':'R.u.LAB fashion pool hydrate',
 };
 const LEGACY_JOB_TO_TIMER={
  'food-creator-daily@am.service':'food-creator-daily-am.timer',
@@ -81,7 +93,16 @@ const LEGACY_JOB_TO_TIMER={
  'kol-enrichment-backfill.service':'kol-enrichment-backfill.timer',
  'crawler-data-audit.service':'crawler-data-audit.timer',
  'kol-taxonomy-sync.service':'kol-taxonomy-sync.timer',
+ 'rulab-fashion-hydrate.service':'rulab-fashion-hydrate.timer',
 };
+// Helper jobs with their own timers. A failure stays one lasting finding until the
+// job succeeds again (they run every 5-30 min, so a per-run key would repeat).
+const AUX_JOBS={
+ 'campaign-posts-check.service':{timer:'campaign-posts-check.timer',what:'the campaign post check',must:true},
+ 'post-cover-sweep.service':{timer:'post-cover-sweep.timer',what:'the post cover sweep',must:true},
+ 'qs-watchdog.service':{timer:'qs-watchdog.timer',what:'the quickshell watchdog',must:false},
+};
+const AUX_TIMERS=Object.fromEntries(Object.values(AUX_JOBS).map(j=>[j.timer,j]));
 const LEGACY_TIMERS=new Set(Object.values(LEGACY_JOB_TO_TIMER));
 const SOURCING_JOBS=new Set(Object.keys(JOBS).filter(u=>!/^crawler-(?:posts-tick|fix-draft)\.service$/.test(u)));
 const ORCHESTRATOR_UNIT='kol-collector-orchestrator.service';
@@ -118,7 +139,7 @@ function parseUnits(text){
    };
   });
 }
-const readUnits=()=>new Promise(resolve=>execFile('systemctl',['--user','show','--timestamp=unix','-p','Id,LoadState,UnitFileState,ActiveState,Result,ExecMainExitTimestamp,ActiveEnterTimestamp',...Object.keys(SERVICES),...Object.keys(OPTIONAL_SERVICES),...Object.keys(TIMERS),...Object.keys(JOBS)],
+const readUnits=()=>new Promise(resolve=>execFile('systemctl',['--user','show','--timestamp=unix','-p','Id,LoadState,UnitFileState,ActiveState,Result,ExecMainExitTimestamp,ActiveEnterTimestamp',...Object.keys(SERVICES),...Object.keys(OPTIONAL_SERVICES),...Object.keys(TIMERS),...Object.keys(JOBS),...Object.keys(AUX_JOBS),...Object.keys(AUX_TIMERS)],
  {timeout:15000},(error,stdout)=>resolve(error&&!stdout?null:parseUnits(stdout))));
 const readJobJournal=(unit,{lines=60,sinceMs=null}={})=>{
  const args=['--user','-u',String(unit),'-n',String(lines),'--no-pager'];
@@ -251,11 +272,70 @@ function unitFindings(units,from,now){
    const retired=Boolean(legacyTimerId&&(isDisabledOrMissing(u)||(pairedTimer&&isDisabledOrMissing(pairedTimer))));
    if(!retired&&u.result&&u.result!=='success'&&u.ended>from&&u.ended<=now)out.push({key:`job:${u.id}:${u.ended}`,must:true,kind:'job_failed',unit:u.id,result:u.result,ended:u.ended,what:`the last run of ${JOBS[u.id]} failed (${u.id}: ${u.result})`});
   }
+  if(AUX_TIMERS[u.id]){
+   const j=AUX_TIMERS[u.id];
+   if(u.enabled&&!isDisabledOrMissing(u)&&u.active!=='active')out.push({key:'timer:'+u.id,must:j.must,lasting:true,kind:'schedule_stopped',unit:u.id,...(j.must?{}:{summaryOnly:true}),what:`the schedule of ${j.what} is stopped (${u.id}: ${u.active})`});
+  }
+  if(AUX_JOBS[u.id]){
+   const j=AUX_JOBS[u.id],timer=byId.get(j.timer);
+   const live=!isDisabledOrMissing(u)||u.loadState==='loaded';
+   const scheduled=!timer||(timer.enabled&&!isDisabledOrMissing(timer));
+   if(live&&scheduled&&u.result&&u.result!=='success')out.push({key:'aux:'+u.id,must:j.must,lasting:true,kind:'helper_job_failed',unit:u.id,result:u.result,...(j.must?{}:{summaryOnly:true}),what:`the last run of ${j.what} failed (${u.id}: ${u.result})`});
+  }
  }
  return out;
 }
 
-function gather(db,{now,from,units=null,orchestratorJournal=null}){
+// Units that waited in the queue past their deadline (no device could take them),
+// grouped by platform: a capacity problem no attempt row ever shows.
+function queueDeadlineFindings(db,now,min=QUEUE_DEADLINE_MIN){
+ let rows=[];
+ try{
+  rows=db.prepare(`SELECT json_extract(r.payload,'$.platform') platform,json_extract(r.payload,'$.operation') op,json_extract(r.payload,'$.priority') priority,count(*) n
+   FROM units u JOIN requests r ON r.id=u.request_id
+   WHERE u.state='failed' AND json_extract(u.error,'$.code')='QUEUE_DEADLINE' AND r.updated>? AND r.updated<=? GROUP BY 1,2,3`).all(now-QUEUE_DEADLINE_WINDOW,now);
+ }catch{return [];}
+ const byPlat=new Map();
+ for(const r of rows){const p=r.platform||'unknown';const e=byPlat.get(p)||{n:0,ops:{}};e.n+=Number(r.n||0);const k=`${r.op||'?'}${r.priority?'/'+r.priority:''}`;e.ops[k]=(e.ops[k]||0)+Number(r.n||0);byPlat.set(p,e);}
+ const out=[];
+ for(const [plat,e] of byPlat){
+  if(e.n<min)continue;
+  const ops=Object.entries(e.ops).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`${k}×${v}`).join(', ');
+  out.push({key:'queue_deadline:'+plat,must:true,lasting:true,kind:'queue_deadline_repeated',
+   what:`${e.n} ${plat} read unit(s) expired in the queue (QUEUE_DEADLINE) in the last ${QUEUE_DEADLINE_WINDOW/HOUR} h — no capable device had room (${ops})`,
+   numbers:{platform:plat,queue_deadline_6h:e.n,threshold:min,by_operation:e.ops}});
+ }
+ return out;
+}
+
+// runtime/audit/unified-audit-latest.json written by xhs-analysis kol-asset-auditor
+// (every 6 h). Read tolerantly: missing keys add nothing; device faults are already
+// findings of their own, so only other alerts count for ok:false.
+function auditFindings(audit,now){
+ if(!audit||typeof audit!=='object')return [];
+ const out=[];
+ const checkedAt=Date.parse(audit.checked_at||'')||Number(audit._mtimeMs)||null;
+ if(checkedAt&&now-checkedAt>AUDIT_STALE_MS)out.push({key:'audit:stale',must:true,lasting:true,kind:'audit_stale',
+  what:`the unified KOL asset audit has not run for ${Math.floor((now-checkedAt)/HOUR)} h (last ${new Date(checkedAt).toISOString()})`,numbers:{hours_since_audit:Math.floor((now-checkedAt)/HOUR)}});
+ const alerts=(Array.isArray(audit.alerts)?audit.alerts:[]).map(String).filter(a=>!/^device_fault:/.test(a));
+ if(audit.ok===false&&alerts.length)out.push({key:'audit:not_ok',must:true,lasting:true,kind:'audit_not_ok',
+  what:`the unified KOL asset audit reports ok:false: ${alerts.slice(0,5).join('; ').slice(0,300)}`,numbers:{alerts:alerts.slice(0,8)}});
+ const q=audit.qwen_and_crawler?.qwen||audit.qwen||null;
+ if(q&&typeof q==='object'){
+  const cur=Number(q.pending_v2_upgrade),prev=Number(q.pending_v2_upgrade_prev);
+  const notDecreasing=Number.isFinite(cur)&&Number.isFinite(prev)&&q.pending_v2_upgrade!==null&&q.pending_v2_upgrade_prev!==null&&cur>0&&cur>=prev;
+  if(q.stalled===true||notDecreasing)out.push({key:'audit:qwen_stalled',must:true,lasting:true,kind:'qwen_analyzer_stalled',
+   what:`the Qwen KOL analyzer is not working through its backlog: pending_v2_upgrade ${Number.isFinite(cur)?cur:'?'} (previous audit ${Number.isFinite(prev)?prev:'?'})${Number.isFinite(Number(q.pending_detail_ready))?`, pending_detail_ready ${q.pending_detail_ready}`:''}`,
+   numbers:{pending_v2_upgrade:Number.isFinite(cur)?cur:null,pending_v2_upgrade_prev:Number.isFinite(prev)?prev:null,pending_detail_ready:q.pending_detail_ready??null,stalled:q.stalled===true}});
+ }
+ return out;
+}
+const readAuditFile=file=>{
+ if(!file)return null;
+ try{const st=fs.statSync(file);const j=JSON.parse(fs.readFileSync(file,'utf8'));if(j&&typeof j==='object')j._mtimeMs=st.mtimeMs;return j;}catch{return null;}
+};
+
+function gather(db,{now,from,units=null,orchestratorJournal=null,audit=null}){
  const rows=db.prepare(`SELECT a.device_id device,a.state,a.error,a.finished at,json_extract(r.payload,'$.operation') op FROM attempts a
   JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.finished>? AND a.finished<=? ORDER BY a.rowid`).all(now-14*DAY,now)
   .map(r=>{const e=parse(r.error);return {...r,code:r.state==='succeeded'?null:e?uiCode(e):'UNKNOWN'};});
@@ -263,6 +343,7 @@ function gather(db,{now,from,units=null,orchestratorJournal=null}){
  const findings=[...unitFindings(units,from,now)],devices={};
  const orchBreak=orchestratorFinding(orchestratorJournal,windowHours);
  if(orchBreak)findings.push(orchBreak);
+ findings.push(...queueDeadlineFindings(db,now),...auditFindings(audit,now));
  const all=db.prepare('SELECT id,kind,health,quarantined,faults FROM devices').all();
  for(const d of all){
   const own=rows.filter(r=>r.device===d.id),win=own.filter(r=>r.at>from),last=own.at(-1);
@@ -353,8 +434,25 @@ function parseDecision(text,findings){
  });
 }
 
+// Which device a told finding was about: web:<id>, headless:<id>, fault:<id>:<platform>
+// and account:<id> (via facts.accounts or the stored text) all resolve to a device id.
+function deviceOfKey(key,told={},facts={}){
+ const k=String(key||'');
+ let m=k.match(/^(?:web|headless):(.+)$/);if(m)return m[1];
+ m=k.match(/^fault:(.+):[^:]+$/);if(m)return m[1];
+ m=k.match(/^account:(.+)$/);if(m){const acc=facts.accounts?.[m[1]];if(acc?.device)return acc.device;}
+ if(told.device)return told.device;
+ return null;
+}
+
 class Checkup {
- constructor(watcher,{units=readUnits,readJournal=readJobJournal,restartUnit=restartSystemdUnit}={}){Object.assign(this,{w:watcher,units,readJournal,restartUnit});}
+ constructor(watcher,{units=readUnits,readJournal=readJobJournal,restartUnit=restartSystemdUnit,readAudit=null}={}){
+  const env=watcher?.settings||{};
+  const auditFile=env.UNIFIED_AUDIT_FILE||process.env.UNIFIED_AUDIT_FILE||null;
+  // Under node --test the real hpc audit file must not leak into fixtures.
+  const defaultRead=process.env.NODE_TEST_CONTEXT?()=>null:()=>readAuditFile(auditFile);
+  Object.assign(this,{w:watcher,units,readJournal,restartUnit,readAudit:readAudit||defaultRead});
+ }
  get state(){return this.w.state.checkup??={told:{},notes:{},jobRetries:{}};}
  async inspectSourcingFailures(findings,now){
   const s=this.state;
@@ -412,10 +510,13 @@ class Checkup {
    const sinceMs=Math.max(from,Number.isFinite(orch.activeEnter)&&orch.activeEnter<=now?orch.activeEnter:0);
    try{orchestratorJournal=await this.readJournal(ORCHESTRATOR_UNIT,{lines:2000,sinceMs});}catch{orchestratorJournal='';}
   }
-  const facts=gather(this.w.db,{now,from,units,orchestratorJournal});
+  let audit=null;
+  try{audit=await this.readAudit();}catch{audit=null;}
+  const facts=gather(this.w.db,{now,from,units,orchestratorJournal,audit});
   if(!units)facts.findings.push({key:'systemd',lasting:true,kind:'check_incomplete',what:'the state of the services and schedules could not be read'});
   const open=new Set(facts.findings.map(f=>f.key));
-  const rawFresh=facts.findings.filter(f=>!s.told[f.key]);
+  const rawFresh=facts.findings.filter(f=>!s.told[f.key]&&!f.summaryOnly);
+  for(const f of facts.findings)if(f.summaryOnly&&!s.notes[f.key])s.notes[f.key]={at:now,what:f.what,why:'helper unit (summary only)'};
   const fresh=await this.inspectSourcingFailures(rawFresh,now);
   // A follow or DM that fails like one already told goes into the daily summary.
   for(const f of facts.findings)if(s.told[f.key]&&f.ref&&s.told[f.key].ref!==f.ref)s.notes[f.key+':'+f.ref]??={at:now,what:f.what};
@@ -440,8 +541,8 @@ class Checkup {
   const over=Object.entries(s.told).filter(([k,v])=>v.lasting&&!open.has(k));
   for(const [k,v] of over){
    let live='';
-   const dm=k.match(/^(?:web|headless):(.+)$/);
-   const dev=dm?facts.devices[nameOf(dm[1])]:null;
+   const devId=deviceOfKey(k,v,facts);
+   const dev=devId?facts.devices[nameOf(devId)]:null;
    if(dev)live=` (now ${dev.health}, ${dev.worked}/${dev.reads} reads ok in last ${facts.window_hours} h)`;
    lines.push(`- Resolved${live}: previous alert cleared — ${v.what}`);
   }
@@ -459,5 +560,5 @@ class Checkup {
  // What the model kept for the daily summary instead of telling at once.
  notes(since){return Object.values(this.state.notes).filter(n=>n.at>=since).map(n=>n.what);}
 }
-module.exports={Checkup,gather,prompt,parseDecision,parseUnits,unitFindings,readUnits,classifyJobJournal,readJobJournal,restartSystemdUnit,inspectOrchestratorJournal,orchestratorFinding,V2_SERVICES,TIMERS,JOBS,LEGACY_JOB_TO_TIMER,SOURCING_JOBS,ORCHESTRATOR_UNIT,EVERY};
+module.exports={Checkup,gather,prompt,parseDecision,parseUnits,unitFindings,queueDeadlineFindings,auditFindings,readAuditFile,deviceOfKey,AUX_JOBS,readUnits,classifyJobJournal,readJobJournal,restartSystemdUnit,inspectOrchestratorJournal,orchestratorFinding,V2_SERVICES,TIMERS,JOBS,LEGACY_JOB_TO_TIMER,SOURCING_JOBS,ORCHESTRATOR_UNIT,EVERY};
 

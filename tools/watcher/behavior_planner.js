@@ -19,22 +19,96 @@ const PERSONAS = {
   'web:bili:default': { name: 'Web Bilibili', profile: '24/7 Shanghai F&B Bilibili HTTP+WBI crawler (10% fleet share, zero phone contention, escalating backoff on RATE_LIMITED); steady daytime discovery+metrics and light overnight refresh' },
 };
 
+// Fallback only: the live sleep windows come from config/pacing.json human_v1.android.sleep.
 const PHONE_SLEEP_HOURS = {
   'android:7e9c701e': [5, 6, 7, 8, 9],
   'android:c7dee0b3': [23, 0, 1, 2, 3, 4],
 };
 
+const hhmm = (s) => {
+  const m = String(s || '').match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const h = Number(m[1]), mi = Number(m[2]);
+  return h >= 0 && h < 24 && mi >= 0 && mi < 60 ? h * 60 + mi : null;
+};
+
+// ["23:30","04:30"] -> every clock hour the window touches: [23,0,1,2,3,4].
+function sleepWindowHours(win) {
+  if (!Array.isArray(win) || win.length !== 2) return null;
+  const a = hhmm(win[0]), b = hhmm(win[1]);
+  if (a === null || b === null || a === b) return null;
+  const hours = [];
+  const span = (b - a + 1440) % 1440;
+  for (let t = Math.floor(a / 60) * 60; t < a + span; t += 60) hours.push(((t / 60) % 24 + 24) % 24);
+  return [...new Set(hours)];
+}
+
+function phoneSleepHours(pacingCfg) {
+  const out = { ...PHONE_SLEEP_HOURS };
+  const cfg = pacingCfg?.human_v1?.android?.sleep;
+  if (cfg && typeof cfg === 'object') {
+    for (const [id, win] of Object.entries(cfg)) {
+      const hours = sleepWindowHours(win);
+      if (hours && hours.length) out[id] = hours;
+    }
+  }
+  return out;
+}
+
+const round1 = (v) => Math.round(v * 10) / 10;
+
 function computeShareStatus(platform, fleetShare) {
-  const target = FLEET_TARGET_SHARE[platform];
-  if (!Number.isFinite(target)) return null;
-  const w24 = fleetShare?.actual_24h;
-  const w7d = fleetShare?.actual_7d;
-  const use24 = Number(w24?.core_total || 0) >= 30 && Number.isFinite(w24?.pct?.[platform]);
-  const actual = use24 ? w24.pct[platform] : (Number.isFinite(w7d?.pct?.[platform]) ? w7d.pct[platform] : null);
+  if (!Number.isFinite(FLEET_TARGET_SHARE[platform])) return null;
+  const excluded = new Set(Array.isArray(fleetShare?.excluded_platforms) ? fleetShare.excluded_platforms : []);
+  // A platform whose every device waits for human verification is not part of the split.
+  if (excluded.has(platform)) return null;
+  const healthy = Object.keys(FLEET_TARGET_SHARE).filter((p) => !excluded.has(p));
+  const targetSum = healthy.reduce((s, p) => s + FLEET_TARGET_SHARE[p], 0);
+  const target = excluded.size && targetSum > 0 ? round1(FLEET_TARGET_SHARE[platform] / targetSum * 100) : FLEET_TARGET_SHARE[platform];
+  const actualOf = (w) => {
+    if (!w) return { total: 0, pct: null };
+    if (!excluded.size) return { total: Number(w.core_total || 0), pct: Number.isFinite(w.pct?.[platform]) ? w.pct[platform] : null };
+    const total = healthy.reduce((s, p) => s + Number(w.counts?.[p] || 0), 0);
+    return { total, pct: total > 0 ? round1(Number(w.counts?.[platform] || 0) / total * 100) : null };
+  };
+  const a24 = actualOf(fleetShare?.actual_24h);
+  const a7 = actualOf(fleetShare?.actual_7d);
+  const use24 = a24.total >= 30 && Number.isFinite(a24.pct);
+  const actual = use24 ? a24.pct : (Number.isFinite(a7.pct) ? a7.pct : null);
   if (!Number.isFinite(actual)) return null;
-  const deltaPp = Math.round((actual - target) * 10) / 10;
+  const deltaPp = round1(actual - target);
   const status = deltaPp >= 10 ? 'OVER_TARGET' : (deltaPp <= -10 ? 'UNDER_TARGET' : 'ON_TARGET');
-  return { platform, actual_pct: actual, target_pct: target, delta_pp: deltaPp, status };
+  return {
+    platform, actual_pct: actual, target_pct: target, delta_pp: deltaPp, status,
+    ...(excluded.size ? { renormalized: true, excluded_platforms: [...excluded] } : {}),
+  };
+}
+
+// Same rule as the store's healthy(): ready, not quarantined, no fault for that platform.
+// A platform is excluded only when it has registered fleet devices and none is usable;
+// it rejoins the 65/25/10 split as soon as one device is resumed.
+function collectFaultedPlatforms(db, deviceIds = Object.keys(PERSONAS)) {
+  let rows = [];
+  try { rows = db.prepare('SELECT id, health, quarantined, faults FROM devices').all(); } catch { return []; }
+  const fleet = new Set(deviceIds);
+  const byPlat = {};
+  for (const r of rows) {
+    if (!fleet.has(r.id)) continue;
+    const plat = devicePlatform(r.id);
+    if (!Number.isFinite(FLEET_TARGET_SHARE[plat])) continue;
+    let faults = {};
+    try { faults = JSON.parse(r.faults || '{}') || {}; } catch { faults = {}; }
+    const usable = r.health === 'ready' && !r.quarantined && !faults[plat];
+    (byPlat[plat] ??= []).push(usable);
+  }
+  return Object.entries(byPlat).filter(([, list]) => list.length && !list.some(Boolean)).map(([p]) => p).sort();
+}
+
+function effectiveTargets(excluded) {
+  const ex = new Set(excluded || []);
+  const healthy = Object.keys(FLEET_TARGET_SHARE).filter((p) => !ex.has(p));
+  const sum = healthy.reduce((s, p) => s + FLEET_TARGET_SHARE[p], 0);
+  return Object.fromEntries(Object.keys(FLEET_TARGET_SHARE).map((p) => [p, ex.has(p) || !sum ? 0 : (ex.size ? round1(FLEET_TARGET_SHARE[p] / sum * 100) : FLEET_TARGET_SHARE[p])]));
 }
 
 function devicePlatform(deviceId) {
@@ -63,14 +137,17 @@ function summarizeWindowShare(rows) {
   };
 }
 
-function collectFleetShare(db, now = Date.now()) {
+function collectFleetShare(db, now = Date.now(), { deviceIds = Object.keys(PERSONAS) } = {}) {
   let rows24 = [], rows7d = [];
   try {
     rows24 = db.prepare('SELECT device_id, count(*) n FROM attempts WHERE started>=? GROUP BY device_id').all(now - DAY);
     rows7d = db.prepare('SELECT device_id, count(*) n FROM attempts WHERE started>=? GROUP BY device_id').all(now - 7 * DAY);
   } catch {}
+  const excluded = collectFaultedPlatforms(db, deviceIds);
   return {
     target_pct: { ...FLEET_TARGET_SHARE },
+    excluded_platforms: excluded,
+    effective_target_pct: effectiveTargets(excluded),
     actual_24h: summarizeWindowShare(rows24),
     actual_7d: summarizeWindowShare(rows7d),
   };
@@ -82,7 +159,7 @@ Given a device's persona, day-of-week, past 3 days' actual item counts, recent f
 Hard rules:
 1. NEVER pick the same daily_cap two days in a row — deliberately vary by at least 6-15% from yesterday's actual count while staying strictly inside [daily_min, daily_max].
 2. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier between 1.12 and 1.30. Client/item validation bugs in non_antibot_errors_24h (e.g. INVALID_BUDGET) are NOT anti-bot friction and must NEVER trigger friction_prebrake. NEVER cite any error code in reason that does not appear verbatim in this device's telemetry.friction_codes or last_brake_reason.
-3. When clean (no pre-brake), strictly obey share_status: if status is "OVER_TARGET" (actual_pct > target_pct + 10pp), keep daily_cap MODERATE (<= lower-to-mid 65% of [daily_min, daily_max]), burst_style="medium_casual", gap_multiplier >= 1.02, and NEVER claim a "deficit" or raise to max. If "UNDER_TARGET", lean higher within bounds.
+3. When clean (no pre-brake), strictly obey share_status (when fleet_share.excluded_platforms is non-empty, every device of those platforms waits for human verification: share_status already uses fleet_share.effective_target_pct renormalized over the healthy platforms, so never raise caps to compensate for an excluded platform): if status is "OVER_TARGET" (actual_pct > target_pct + 10pp), keep daily_cap MODERATE (<= lower-to-mid 65% of [daily_min, daily_max]), burst_style="medium_casual", gap_multiplier >= 1.02, and NEVER claim a "deficit" or raise to max. If "UNDER_TARGET", lean higher within bounds.
 4. Build a natural 24-hour CST human curve using peak_hours (2-4 active hours) and quiet_hours (2-4 WAKING dip hours like 10-11 or 15-17; on phones NEVER include any hour listed in sleep_hours; for 24/7 web accounts include light overnight hours if appropriate) matching the persona & weekday/weekend.
 Return strict JSON only:
 {
@@ -274,7 +351,7 @@ Hard rules:
 1. NEVER pick the same daily_cap two days in a row — vary by at least 6-15% from yesterday's count while staying strictly inside [daily_min, daily_max].
 2. ANTI-CORRELATE devices: Android phones (Redmi vs OPPO) MUST have ZERO overlapping peak_hours, DIFFERENT daily_cap values, varied burst_style, and quiet_hours picked strictly from WAKING dip hours (NEVER include any hour from that phone's sleep_hours!). Also stagger peak_hours across web:xhs:default, web:douyin:default, and web:bili:default.
 3. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier in [1.12, 1.30]. Client/item validation errors (non_antibot_errors_24h, e.g. INVALID_BUDGET) are NOT anti-bot friction and must NEVER trigger friction_prebrake. NEVER invent or cite an error code that is not verbatim in telemetry.friction_codes or last_brake_reason.
-4. When clean (no pre-brake), strictly follow each device's share_status (actual_pct vs target_pct): if share_status.status === "OVER_TARGET", keep daily_cap MODERATE (<= lower-to-mid 65% of bounds, NEVER max cap, NEVER burst_style="short_snappy", NEVER call it a "deficit"). Only nudge caps higher when share_status.status === "UNDER_TARGET" (e.g., Douyin/Bilibili below target; keep Douyin 02-07 CST quiet for overnight profile refreshes).
+4. When clean (no pre-brake), strictly follow each device's share_status (actual_pct vs target_pct; if fleet_share.excluded_platforms is non-empty those platforms wait for human verification and target_pct is already renormalized over healthy platforms — never compensate for them): if share_status.status === "OVER_TARGET", keep daily_cap MODERATE (<= lower-to-mid 65% of bounds, NEVER max cap, NEVER burst_style="short_snappy", NEVER call it a "deficit"). Only nudge caps higher when share_status.status === "UNDER_TARGET" (e.g., Douyin/Bilibili below target; keep Douyin 02-07 CST quiet for overnight profile refreshes).
 5. Output STRICT JSON ONLY mapping EVERY requested device_id -> plan object:
 {
   "<device_id>": {
@@ -299,12 +376,12 @@ function parseBatchMap(answer) {
   } catch { return null; }
 }
 
-function deconflictPhonePeaks(devicesMap, day) {
+function deconflictPhonePeaks(devicesMap, day, sleepMap = PHONE_SLEEP_HOURS) {
   const redmi = devicesMap?.['android:7e9c701e'];
   const oppo = devicesMap?.['android:c7dee0b3'];
   if (!redmi || !oppo || Number(redmi.day) !== day || Number(oppo.day) !== day) return;
   const redmiPeaks = new Set(redmi.peak_hours || []);
-  const oppoSleep = new Set(PHONE_SLEEP_HOURS['android:c7dee0b3'] || []);
+  const oppoSleep = new Set(sleepMap['android:c7dee0b3'] || []);
   const oppoQuiet = new Set(oppo.quiet_hours || []);
   const orig = Array.isArray(oppo.peak_hours) ? oppo.peak_hours : [];
   if (!orig.some(h => redmiPeaks.has(h))) return;
@@ -327,7 +404,9 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
   try { existing = JSON.parse(fs.readFileSync(outFile, 'utf8')); } catch {}
   const updated = { updated_at: now, devices: { ...(existing.devices || {}) } };
   const weekday = new Date(now + OFFSET).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
-  const fleetShare = collectFleetShare(db, now);
+  // Fault exclusion looks at the whole fleet, not just the devices due for a plan.
+  const fleetShare = collectFleetShare(db, now, { deviceIds: [...new Set([...Object.keys(PERSONAS), ...deviceIds])] });
+  const sleepMap = phoneSleepHours(pacingCfg);
   const fleetMode = {
     target_share_pct: FLEET_TARGET_SHARE,
     phone_warmup: false,
@@ -347,7 +426,7 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
     if (bounds.daily_min === bounds.daily_max) continue;
     const plat = devicePlatform(id);
     const shareStatus = computeShareStatus(plat, fleetShare);
-    const sleepHours = PHONE_SLEEP_HOURS[id] || [];
+    const sleepHours = sleepMap[id] || [];
     due.push({
       id, tel, bounds, shareStatus, sleepHours,
       payload: {
@@ -414,7 +493,7 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
   }
 
   if (planned.length) {
-    deconflictPhonePeaks(updated.devices, day);
+    deconflictPhonePeaks(updated.devices, day, sleepMap);
     for (const p of planned) {
       if (updated.devices[p.device_id]) Object.assign(p, updated.devices[p.device_id]);
     }
@@ -428,4 +507,4 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
   return { planned, total: Object.keys(updated.devices).length, fleet_share: fleetShare };
 }
 
-module.exports = { NON_ANTIBOT_CODES, PHONE_SLEEP_HOURS, isNonAntibotError, parseAttemptError, computeShareStatus, deconflictPhonePeaks, SYSTEM, BATCH_SYSTEM, PERSONAS, FLEET_TARGET_SHARE, devicePlatform, collectFleetShare, parseBehaviorAnswer, buildHourlyWeights, collectDeviceTelemetry, boundsForDevice, planDailyRhythm };
+module.exports = { NON_ANTIBOT_CODES, PHONE_SLEEP_HOURS, phoneSleepHours, sleepWindowHours, collectFaultedPlatforms, effectiveTargets, isNonAntibotError, parseAttemptError, computeShareStatus, deconflictPhonePeaks, SYSTEM, BATCH_SYSTEM, PERSONAS, FLEET_TARGET_SHARE, devicePlatform, collectFleetShare, parseBehaviorAnswer, buildHourlyWeights, collectDeviceTelemetry, boundsForDevice, planDailyRhythm };

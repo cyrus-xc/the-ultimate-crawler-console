@@ -89,6 +89,64 @@ function collectWeeklySummary(runtime, nowMs = Date.now()) {
   };
 }
 
+// The model must always get valid JSON. A string slice (pre 12-18) cut the summary
+// mid-object once it passed the budget. Trim structurally instead, least useful first:
+// shorten long strings, drop single-count finding/decision keys, then drop the oldest
+// incidents/fix drafts; `_trimmed` tells the model what was left out.
+const MAX_SUMMARY_CHARS = 3200;
+
+// Idempotent: a shortened string is exactly `max` long, so a second pass changes nothing.
+function shortenStrings(node, max) {
+  let changed = false;
+  const walk = (o) => {
+    if (Array.isArray(o)) { o.forEach((v, i) => { if (typeof v === 'string' && v.length > max) { o[i] = v.slice(0, max - 1) + '…'; changed = true; } else if (v && typeof v === 'object') walk(v); }); return; }
+    for (const [k, v] of Object.entries(o)) {
+      if (typeof v === 'string' && v.length > max) { o[k] = v.slice(0, max - 1) + '…'; changed = true; } else if (v && typeof v === 'object') walk(v);
+    }
+  };
+  walk(node);
+  return changed;
+}
+
+function dropSmallestKey(map) {
+  const entries = Object.entries(map || {});
+  if (!entries.length) return false;
+  entries.sort((a, b) => Number(a[1]) - Number(b[1]));
+  delete map[entries[0][0]];
+  return true;
+}
+
+function fitSummaryJson(summary, maxChars = MAX_SUMMARY_CHARS) {
+  const s = JSON.parse(JSON.stringify(summary || {}));
+  const trimmed = { strings_shortened: false, checkup_keys_dropped: 0, operator_keys_dropped: 0, incidents_dropped: 0, fix_drafts_dropped: 0 };
+  const text = () => JSON.stringify(Object.values(trimmed).some(Boolean) ? { ...s, _trimmed: trimmed } : s);
+  if (text().length <= maxChars) return text();
+  const minCount = (m) => Math.min(...Object.values(m || {}).map(Number));
+  const steps = [
+    () => { const c = shortenStrings(s, 100); if (c) trimmed.strings_shortened = true; return c; },
+    () => { if (s.checkup_findings && Object.keys(s.checkup_findings).length && minCount(s.checkup_findings) <= 1) { dropSmallestKey(s.checkup_findings); trimmed.checkup_keys_dropped++; return true; } return false; },
+    () => { if (s.operator_breakdown && Object.keys(s.operator_breakdown).length && minCount(s.operator_breakdown) <= 1) { dropSmallestKey(s.operator_breakdown); trimmed.operator_keys_dropped++; return true; } return false; },
+    () => {
+      const inc = Array.isArray(s.incidents) ? s.incidents.length : 0, fx = Array.isArray(s.fix_drafts) ? s.fix_drafts.length : 0;
+      if (!inc && !fx) return false;
+      if (inc >= fx) { s.incidents.shift(); trimmed.incidents_dropped++; } else { s.fix_drafts.shift(); trimmed.fix_drafts_dropped++; }
+      return true;
+    },
+    () => { const c = shortenStrings(s, 48); if (c) trimmed.strings_shortened = true; return c; },
+    () => { if (dropSmallestKey(s.checkup_findings)) { trimmed.checkup_keys_dropped++; return true; } return false; },
+    () => { if (dropSmallestKey(s.operator_breakdown)) { trimmed.operator_keys_dropped++; return true; } return false; },
+  ];
+  for (const step of steps) {
+    for (let guard = 0; guard < 500 && text().length > maxChars && step(); guard++) { /* keep trimming this way */ }
+    if (text().length <= maxChars) return text();
+  }
+  // Last resort: counts only (always valid JSON).
+  return JSON.stringify({
+    window_days: s.window_days, operator_decisions: s.operator_decisions, checkup_runs: s.checkup_runs,
+    incidents: [], fix_drafts: [], _trimmed: { ...trimmed, counts_only: true },
+  });
+}
+
 async function runWeeklyReflection({
   runtime,
   ask = null,
@@ -126,7 +184,7 @@ async function runWeeklyReflection({
       '- Authoritative Error Semantics (NEVER contradict): XHS_NOTE_IDS_ALTERED is an XHS anti-bot platform trust signal (discard list & rest — NOT a data integrity or payload bug); CRAWLER_TIMEOUT/ECONNRESET/ETIMEDOUT are transient network faults eligible for bounded WEB_SELF_FIX auto-recovery (NOT manual verification); VERIFICATION_REQUIRED/LOGIN_REQUIRED are platform auth/captcha faults requiring human verification & Resume.',
     ].join('\n');
     try {
-      const raw = await ask(sys, JSON.stringify(summary).slice(0, 3200), { maxTokens: 500, timeoutMs: 120000 });
+      const raw = await ask(sys, fitSummaryJson(summary, MAX_SUMMARY_CHARS), { maxTokens: 500, timeoutMs: 120000 });
       const m = raw && String(raw).replace(/```(?:json)?/gi, '').match(/\{[\s\S]*\}/);
       if (m) {
         const parsed = JSON.parse(m[0]);
@@ -185,6 +243,8 @@ async function runWeeklyReflection({
 
 module.exports = {
   REFLECT_EVERY_MS,
+  MAX_SUMMARY_CHARS,
+  fitSummaryJson,
   collectWeeklySummary,
   runWeeklyReflection,
 };
