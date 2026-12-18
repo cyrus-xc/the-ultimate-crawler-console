@@ -621,3 +621,30 @@ test('V2 cutover: CRAWLER_BRAIN_PLAYBOOK.md stays well under MAX_PLAYBOOK_CHARS 
   assert.ok(!loaded.includes('...(truncated)'), 'playbook must not be truncated by loadContext()');
 });
 
+
+
+test('Android post.detail obeys rate.ops spacing on Redmi and OPPO (steady + recovery) to prevent OPEN_LINK_BURST', () => {
+  const { Pacer, loadProfile } = require('../service/pacer');
+  const now = Date.parse('2026-12-18T16:00:00+08:00');
+  const store = new Store(':memory:', { now: () => now, leaseMs: 30000 });
+  try {
+    const profile = loadProfile('human_v1');
+    for (const devId of ['android:7e9c701e', 'android:c7dee0b3']) {
+      store.register({ id: devId, kind: 'android', serial: devId, capabilities: [{ platform: 'xiaohongshu', operation: 'post.detail' }] });
+    }
+    const pacer = new Pacer(store, profile, { now: () => now, random: () => 0.5 });
+    for (const devId of ['android:7e9c701e', 'android:c7dee0b3']) {
+      const rate = pacer.rateFor(devId, 'post.detail');
+      assert.ok(rate, `${devId} must register post.detail in rate.ops`);
+      assert.ok(rate.ops.includes('post.detail'));
+      pacer.started(devId, 'post.detail', now);
+      pacer.finished(devId, null, now + 5000, 'post.detail');
+      assert.equal(pacer.rateTimes(devId, now + 10000).length, 1, `${devId} post.detail must record into rate_times`);
+      const st = pacer.state(devId, now + 10000);
+      assert.notEqual(st.state, 'ready', `${devId} must space back-to-back post.detail deep links instead of firing immediately`);
+      assert.ok((st.until || 0) > now + 60000, `${devId} next post.detail gap should be >60s (got ${Math.round(((st.until || 0) - now)/1000)}s)`);
+    }
+  } finally {
+    store.close();
+  }
+});

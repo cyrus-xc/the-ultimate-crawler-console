@@ -101,7 +101,8 @@
       "rate": {
         "ops": [
           "profile.get",
-          "profile.posts"
+          "profile.posts",
+          "post.detail"
         ],
         "per_hour": 60,
         "spread": [
@@ -126,12 +127,13 @@
           },
           "hourly_cap": 18,
           "speed": {
-            "max": 1.0
+            "max": 1
           },
           "rate": {
             "ops": [
               "profile.get",
-              "profile.posts"
+              "profile.posts",
+              "post.detail"
             ],
             "per_hour": 24,
             "spread": [
@@ -185,7 +187,8 @@
             "rate": {
               "ops": [
                 "profile.get",
-                "profile.posts"
+                "profile.posts",
+                "post.detail"
               ],
               "per_hour": 18,
               "spread": [
@@ -237,12 +240,13 @@
           },
           "why": "2026-12-15 Qwen-randomized anti-bot pacing: 48h recovery [68,92] (avg 80) -> auto-promote to [102,138] (avg 120) with hourly jitter [10,16]->[14,22]",
           "speed": {
-            "max": 1.0
+            "max": 1
           },
           "rate": {
             "ops": [
               "profile.get",
-              "profile.posts"
+              "profile.posts",
+              "post.detail"
             ],
             "per_hour": 24,
             "spread": [
@@ -295,7 +299,8 @@
             "rate": {
               "ops": [
                 "profile.get",
-                "profile.posts"
+                "profile.posts",
+                "post.detail"
               ],
               "per_hour": 18,
               "spread": [
@@ -346,13 +351,13 @@
             "search.posts"
           ],
           "speed": {
-            "max": 1.0
+            "max": 1
           }
         },
         "android:7e9c701e": {
           "until": "2026-12-17T23:59:59+08:00",
           "speed": {
-            "max": 1.0
+            "max": 1
           },
           "op_caps": {
             "search.posts": {
