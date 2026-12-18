@@ -139,7 +139,7 @@ function inspectOrchestratorJournal(logText){
   const jIdx=line.indexOf('{');
   const rec=jIdx>=0?parse(line.slice(jIdx)):null;
   if(rec&&typeof rec==='object'&&typeof rec.event==='string'){
-   if(rec.event==='work_item_ok'){
+   if(rec.event==='work_item_done'||rec.event==='work_item_ok'){
     okCount++;
    }else if(rec.event==='work_item_error'){
     const err=redactSecrets(String(rec.error||''));
@@ -155,7 +155,7 @@ function inspectOrchestratorJournal(logText){
    continue;
   }
   const safeLine=redactSecrets(line);
-  if(/"event"\s*:\s*"work_item_ok"|\bwork_item_ok\b/.test(safeLine)){
+  if(/"event"\s*:\s*"work_item_(?:done|ok)"|\bwork_item_(?:done|ok)\b/.test(safeLine)){
    okCount++;
   }else if(/(?:"event"\s*:\s*"work_item_error"|\bwork_item_error\b)/.test(safeLine)&&ORCHESTRATOR_INGEST_ERR_RE.test(safeLine)){
    ingestErrors++;
@@ -189,7 +189,7 @@ function orchestratorFinding(logText,windowHours){
   lasting:true,
   kind:'orchestrator_ingest_broken',
   unit:ORCHESTRATOR_UNIT,
-  what:`${ORCHESTRATOR_UNIT} silent crawl-burn / ingest failure loop: ${detail} and 0 work_item_ok in last ${windowHours} h`+(insp.sampleError?` (${insp.sampleError.slice(0,140)})`:''),
+  what:`${ORCHESTRATOR_UNIT} silent crawl-burn / ingest failure loop: ${detail} and 0 work_item_done/ok in last ${windowHours} h`+(insp.sampleError?` (${insp.sampleError.slice(0,140)})`:''),
   numbers:{
    unit:ORCHESTRATOR_UNIT,
    ingest_errors:insp.ingestErrors,

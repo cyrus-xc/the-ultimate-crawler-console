@@ -507,6 +507,35 @@ test('V2 cutover: checkup detects kol-collector-orchestrator silent crawl-burn (
   assert.equal(okCheck.broken, false);
   assert.equal(okCheck.ingestErrors, 2);
 
+  // Real orchestrator success event (work_item_done) AND work_item_ok prevent false-positive broken alert (both JSON and raw fallback)
+  const donePrevents = inspectOrchestratorJournal([
+    'Dec 18 12:25:38 hpc python[41]: {"event":"work_item_error","platform":"xiaohongshu","error":"V2IngestError: ROCKHOUSE_API_TOKEN_MISSING"}',
+    'Dec 18 12:28:00 hpc python[41]: {"event":"work_item_error","platform":"bili","error":"V2IngestError: ROCKHOUSE_API_TOKEN_MISSING"}',
+    'Dec 18 12:30:00 hpc python[41]: {"event":"work_item_error","platform":"bili","error":"V2IngestError: ROCKHOUSE_API_TOKEN_MISSING"}',
+    'Dec 18 12:32:00 hpc python[41]: {"event":"work_item_done","platform":"bili","uid":"123"}',
+  ].join("\n"));
+  assert.equal(donePrevents.ingestErrors, 3);
+  assert.equal(donePrevents.okCount, 1);
+  assert.equal(donePrevents.broken, false, "work_item_done must prevent orchestrator_ingest_broken");
+
+  const fallbackDone = inspectOrchestratorJournal([
+    "work_item_error V2IngestError: transient",
+    "work_item_error V2IngestError: transient",
+    "work_item_error V2IngestError: transient",
+    "non-json work_item_done uid=42",
+  ].join("\n"));
+  assert.equal(fallbackDone.okCount, 1);
+  assert.equal(fallbackDone.broken, false, "regex fallback must also count work_item_done");
+
+  const okAliasPrevents = inspectOrchestratorJournal([
+    'Dec 18 12:25:38 hpc python[41]: {"event":"work_item_error","platform":"bili","error":"V2IngestError: x"}',
+    'Dec 18 12:26:38 hpc python[41]: {"event":"work_item_error","platform":"bili","error":"V2IngestError: x"}',
+    'Dec 18 12:27:38 hpc python[41]: {"event":"work_item_error","platform":"bili","error":"V2IngestError: x"}',
+    'Dec 18 12:28:38 hpc python[41]: {"event":"work_item_ok","platform":"bili","uid":"123"}',
+  ].join("\n"));
+  assert.equal(okAliasPrevents.okCount, 1);
+  assert.equal(okAliasPrevents.broken, false, "work_item_ok must also prevent orchestrator_ingest_broken");
+
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ucc-v2-orch-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const runtime = path.join(dir, 'runtime');
@@ -555,15 +584,17 @@ test('V2 cutover: checkup detects kol-collector-orchestrator silent crawl-burn (
   assert.equal(journalCalls[0].unit, 'kol-collector-orchestrator.service');
   assert.equal(journalCalls[0].opts.sinceMs, now - 3 * HOUR, 'must pass bounded --since window');
   assert.equal(sent.length, 1, 'must alert despite LLM tell:false because orchestrator_ingest_broken is must:true');
-  assert.match(sent[0], /kol-collector-orchestrator\.service.*3 work_item_error.*0 work_item_ok/);
+  assert.match(sent[0], /kol-collector-orchestrator\.service.*3 work_item_error.*0 work_item_done\/ok/);
   assert.match(sent[0], /ROCKHOUSE_API_TOKEN_MISSING/);
 
-  // Next cycle after restart + recovery (work_item_ok logged & newer activeEnter)
+  // Next cycle after restart + recovery (work_item_done logged even with >=3 transient V2IngestErrors & newer activeEnter)
   now += 3 * HOUR;
   activeEnter = now - 30 * 60000;
   journalLog = [
-    'Dec 18 15:40:00 hpc python[99]: {"at":"2026-12-18T15:40:00+08:00","event":"work_item_error","platform":"bili","error":"V2IngestError: ROCKHOUSE_API_TOKEN_MISSING"}',
-    'Dec 18 15:45:00 hpc python[99]: {"at":"2026-12-18T15:45:00+08:00","event":"work_item_ok","platform":"bili","uid":"123"}',
+    'Dec 18 15:40:00 hpc python[99]: {"at":"2026-12-18T15:40:00+08:00","event":"work_item_error","platform":"bili","error":"V2IngestError: transient 502"}',
+    'Dec 18 15:41:00 hpc python[99]: {"at":"2026-12-18T15:41:00+08:00","event":"work_item_error","platform":"bili","error":"V2IngestError: transient 502"}',
+    'Dec 18 15:42:00 hpc python[99]: {"at":"2026-12-18T15:42:00+08:00","event":"work_item_error","platform":"bili","error":"V2IngestError: transient 502"}',
+    'Dec 18 15:45:00 hpc python[99]: {"at":"2026-12-18T15:45:00+08:00","event":"work_item_done","platform":"bili","uid":"123"}',
   ].join('\n');
   await w.checkup.cycle(now);
   assert.equal(journalCalls[1].opts.sinceMs, activeEnter, 'fresh restart activeEnter must tighten --since window');

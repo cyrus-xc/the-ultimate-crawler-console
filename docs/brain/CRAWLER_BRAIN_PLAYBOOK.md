@@ -13,7 +13,7 @@ Loaded by `tools/watcher/*` and `tools/fixer/*`. Code enforces hard limits; Qwen
 
 ## Unified V2 3-Loop Cutover (2026-12-18)
 - 19 legacy sourcing timers (`food-creator-daily-*`, `douyin-food-daily-*`, `bili-food-daily-*`, `*-catalog-refresh`, `kol-enrichment-backfill`, `kol-taxonomy-sync`, `crawler-data-audit`) are `disabled` (ignored by `checkup.js` unless re-enabled on rollback) and replaced by **5 unified units**:
-  1. `kol-collector-orchestrator.service` (Loop 1 Collect, `active`): drives `:18323` -> V2 ingest; `checkup.js` scans bounded journal and alerts `must:true` `orchestrator_ingest_broken` on `>=3` `V2IngestError`/`ROCKHOUSE_API_TOKEN_MISSING` (or `ingest_preflight_failed`) with `0` `work_item_ok`.
+  1. `kol-collector-orchestrator.service` (Loop 1 Collect, `active`): drives `:18323` -> V2 ingest; `checkup.js` scans bounded journal and alerts `must:true` `orchestrator_ingest_broken` on `>=3` `V2IngestError`/`ROCKHOUSE_API_TOKEN_MISSING` (or `ingest_preflight_failed`) with `0` `work_item_done`/`work_item_ok`.
   2. `kol-qwen-analyzer.service` (Loop 2 Analyze, `active`): local Qwen 3.8FN taxonomy/scoring/vision daemon.
   3. `kol-asset-auditor.timer` + `kol-asset-auditor.service` (Loop 3 Audit): timer `active`, service `Result=success`.
   4. `rockhouse-media-origin.service` & `rockhouse-media-tunnel.service` (`active`): media origin & tunnel.
