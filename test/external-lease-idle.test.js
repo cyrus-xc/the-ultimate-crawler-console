@@ -32,6 +32,13 @@ test('isRfbUserActivity ignores passive RFB polling/handshake and detects real u
  assert.equal(isRfbUserActivity(Buffer.from([248,0,0,0,0,0,0,0,0])),false); // ClientFence (9B)
  assert.equal(isRfbUserActivity(Buffer.from([3,1,0,0,0,0,5,0,3,132,3,1,0,0,0,0,5,0,3,132])),false); // 2x FramebufferUpdateRequest
  assert.equal(isRfbUserActivity(Buffer.from([255,1,0,0,0,0,0,0,0,0,0,0])),false); // QEMU non-key submessage
+ // SetDesktopSize (type 251): byte +6 is number-of-screens; screen-ID starting with 4 or 5 must NOT false-positive
+ const sds4=Buffer.alloc(24,0);sds4[0]=251;sds4[6]=1;sds4[8]=4;
+ const sds5=Buffer.alloc(24,0);sds5[0]=251;sds5[6]=1;sds5[8]=5;
+ assert.equal(isRfbUserActivity(sds4),false);
+ assert.equal(isRfbUserActivity(sds5),false);
+ // Coalesced SetDesktopSize + PointerEvent -> true
+ assert.equal(isRfbUserActivity(Buffer.concat([sds4,Buffer.from([5,1,0,10,0,20])])),true);
 
  // Real user input -> true
  assert.equal(isRfbUserActivity(Buffer.from([4,1,0,0,0,0,0,65])),true); // KeyEvent (8B)

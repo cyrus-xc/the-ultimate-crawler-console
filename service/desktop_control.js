@@ -24,7 +24,7 @@ function isRfbUserActivity(data){
   if(type===3){if(off+10>buf.length)return false;off+=10;continue;}
   if(type===150){if(off+10>buf.length)return false;off+=10;continue;}
   if(type===248){if(off+9>buf.length)return false;const sz=9+buf[off+8];if(off+sz>buf.length)return false;off+=sz;continue;}
-  if(type===251){if(off+8>buf.length)return false;const sz=8+16*buf[off+1];if(off+sz>buf.length)return false;off+=sz;continue;}
+  if(type===251){if(off+8>buf.length)return false;const sz=8+16*buf[off+6];if(off+sz>buf.length)return false;off+=sz;continue;}
   if(type===255)return off+12<=buf.length&&buf[off+1]===0;
   return false;
  }
