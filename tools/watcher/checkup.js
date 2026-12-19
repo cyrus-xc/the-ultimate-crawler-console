@@ -405,7 +405,7 @@ function auditFindings(audit,now){
   }
  }
  if(hasNotOk||qwenStalled){
-  const nonQwenAlerts=qwenStalled?alerts.filter(a=>!/^qwen_analyzer_stalled\b/i.test(a)):alerts;
+  const nonQwenAlerts=qwenStalled?alerts.filter(a=>!/^qwen_(?:analyzer|v2_upgrade)_stalled(?:\b|:)/i.test(a)):alerts;
   const parts=[];
   if(hasNotOk&&nonQwenAlerts.length)parts.push(`ok:false (${nonQwenAlerts.slice(0,5).join('; ').slice(0,260)})`);
   else if(hasNotOk&&!qwenStalled)parts.push(`ok:false (${alerts.slice(0,5).join('; ').slice(0,260)})`);
@@ -414,7 +414,7 @@ function auditFindings(audit,now){
    key:'audit:health',
    must:true,
    lasting:true,
-   kind:qwenStalled&&!hasNotOk?'qwen_analyzer_stalled':'audit_issue',
+   kind:qwenStalled&&!nonQwenAlerts.length?'qwen_analyzer_stalled':'audit_issue',
    what:`the unified KOL asset audit reports an issue — ${parts.join('; ')}`,
    numbers:{...(hasNotOk?{alerts:alerts.slice(0,8)}:{}),...(qwenStalled?qInfo:{})},
   });

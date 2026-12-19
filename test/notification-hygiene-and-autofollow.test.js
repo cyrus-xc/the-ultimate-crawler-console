@@ -319,17 +319,32 @@ test('5. Merged audit:health finding + QUEUE_DEADLINE demoted to infra tier', as
   const store = new Store(path.join(runtime, 'queue.db'), { now: () => now });
   t.after(() => store.close());
 
-  // Merged audit finding when BOTH ok:false alerts AND qwen stalled are true
+  // Merged audit finding when BOTH ok:false alerts AND qwen stalled are true (including real auditor.py qwen_v2_upgrade_stalled:... alert format)
   const af = auditFindings({
     checked_at: new Date(now - HOUR).toISOString(),
     ok: false,
-    alerts: ['cloud_media_health_error', 'qwen_analyzer_stalled'],
-    qwen_and_crawler: { qwen: { stalled: true, pending_v2_upgrade: 1485, pending_v2_upgrade_prev: 1485 } },
+    alerts: ['cloud_media_health_error', 'qwen_v2_upgrade_stalled:pending=1465,prev=7@2026-12-19T03:00:00Z'],
+    qwen_and_crawler: { qwen: { stalled: true, pending_v2_upgrade: 1465, pending_v2_upgrade_prev: 7 } },
   }, now);
   assert.equal(af.length, 1, 'audit:not_ok + audit:qwen_stalled merged into 1 single finding');
   assert.equal(af[0].key, 'audit:health');
+  assert.equal(af[0].kind, 'audit_issue');
   assert.match(af[0].what, /cloud_media_health_error/);
-  assert.match(af[0].what, /pending_v2_upgrade 1485/);
+  assert.match(af[0].what, /pending_v2_upgrade 1465/);
+  assert.ok(!/qwen_v2_upgrade_stalled/.test(af[0].what), 'real qwen_v2_upgrade_stalled string must not repeat Qwen stall text');
+
+  // When qwen_v2_upgrade_stalled is the SOLE alert, kind is qwen_analyzer_stalled with zero ok:false duplication
+  const afQwenOnly = auditFindings({
+    checked_at: new Date(now - HOUR).toISOString(),
+    ok: false,
+    alerts: ['qwen_v2_upgrade_stalled:pending=1465,prev=7@2026-12-19T03:00:00Z'],
+    qwen_and_crawler: { qwen: { stalled: true, pending_v2_upgrade: 1465, pending_v2_upgrade_prev: 7 } },
+  }, now);
+  assert.equal(afQwenOnly.length, 1);
+  assert.equal(afQwenOnly[0].key, 'audit:health');
+  assert.equal(afQwenOnly[0].kind, 'qwen_analyzer_stalled');
+  assert.ok(!/ok:false/.test(afQwenOnly[0].what), 'sole qwen stall should not emit redundant ok:false wrapper');
+  assert.match(afQwenOnly[0].what, /pending_v2_upgrade 1465/);
 
   // QUEUE_DEADLINE repeated (6 in 6h) demoted to tier:'infra' -> 0 push to FEISHU_CHAT_ID when FEISHU_INFRA_CHAT_ID unset!
   for (let i = 0; i < 6; i++) {
@@ -481,4 +496,32 @@ test('7. Android phone captcha (devices.faults + accounts.auth_state + attempt +
   assert.match(messages[0].text, /Meaning:/);
   assert.ok(!messages[0].text.includes('<at user_id="all">'));
   assert.ok(!/[가-힣]/.test(messages[0].text), 'strictly English');
+
+  // Quarantined Android phone with active VERIFICATION_REQUIRED fault ALSO stays strictly 1 consolidated alert (no watcher+incident+checkup duplicate)
+  const dir2 = tmpDir(t, 'dedup-android-quar-');
+  const runtime2 = path.join(dir2, 'runtime');
+  fs.mkdirSync(runtime2, { recursive: true });
+  const store2 = new Store(path.join(runtime2, 'queue.db'), { now: () => now });
+  t.after(() => store2.close());
+  store2.register({ id: REDMI, kind: 'android', serial: '7e9c701e', capabilities: [{ platform: 'xiaohongshu', operation: 'profile.posts' }] });
+  const f2 = makeFeishuFetch();
+  const w2 = new Watcher({
+    runtime: runtime2,
+    env: { FEISHU_APP_ID: 'app', FEISHU_APP_SECRET: 'sec', FEISHU_CHAT_ID: 'main-chat' },
+    now: () => now,
+    fetchImpl: f2.fetchImpl,
+  });
+  t.after(() => w2.db.close());
+  w2.state.model = { up: true, served: 'qwen3.8-flash' };
+  w2.checkup = new Checkup(w2, { units: async () => [], readAudit: () => null });
+  store2.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'redmi-q1', platform: 'xiaohongshu', operation: 'profile.posts', effort: 'full', targets: [{ user_id: '5a8abefce8ac2b469601e010' }] });
+  const c2 = store2.claim({ deviceIds: [REDMI] });
+  now += 5000;
+  store2.fail(c2, { code: 'VERIFICATION_REQUIRED', scope: 'platform' });
+  store2.db.prepare('UPDATE devices SET quarantined=1 WHERE id=?').run(REDMI);
+  await w2.cycle();
+  assert.equal(f2.messages.length, 1, 'quarantined Android phone with auth fault must still emit strictly 1 consolidated P0 alert');
+  assert.match(f2.messages[0].text, /Crawler watcher alert \(person needed\): Redmi/);
+  assert.match(f2.messages[0].text, /DEVICE_FAULT:VERIFICATION_REQUIRED/);
+  assert.equal(w2.state.alerts[REDMI], 'DEVICE_FAULT:VERIFICATION_REQUIRED');
 });

@@ -371,8 +371,9 @@ class Watcher {
      }
     }
    }
-   }else if(!d.quarantined&&Object.keys(faults).length){
-    codes.push('DEVICE_FAULT:'+Object.values(faults)[0]);
+   }else if(Object.keys(faults).length){
+    const authVal=Object.values(faults).find(v=>/(?:VERIFICATION|CAPTCHA|LOGIN|RELOGIN|RESTRICT|BANNED)/i.test(String(v||'')));
+    if(!d.quarantined||authVal)codes.push('DEVICE_FAULT:'+(authVal||Object.values(faults)[0]));
    }
    // Not seen by adb at all (unplugged, off, or USB switched away from file
    // transfer: the OPPO came back as a MIDI device 12-02 23:28 and sat silent
