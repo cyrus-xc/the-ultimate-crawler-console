@@ -107,7 +107,7 @@ test('Q1.4 WebActivity preserves approved follows while device is braked and gra
   const act = new WebActivity(store, new Map([['android:c7dee0b3', { activity: async () => ({}) }]]), { pacer, phoneActivity: true });
 
   const a = act.propose('follow', 'android:c7dee0b3', { user_id: '5a754bc1e8ac2b03736f5aa3', nickname: '小羊ura' });
-  act.decide(a.id, true, 'tester');
+  assert.equal(a.state, 'approved');
 
   // Brake the phone at +30h until +54h (crossing the 48h FOLLOW_TTL mark!)
   now += 30 * HOUR;

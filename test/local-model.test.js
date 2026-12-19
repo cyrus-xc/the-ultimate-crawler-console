@@ -6,7 +6,7 @@ const {Watcher}=require('../tools/watcher/watcher.js');
 
 test('the watcher tells Feishu once when the local model deploy switches, naming both models',async t=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'watcher-model-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
- const runtime=path.join(dir,'runtime'),env={FEISHU_APP_ID:'app',PIPELINE_AGENT_APP_SECRET:'secret',FEISHU_CHAT_ID:'chat'};
+ const runtime=path.join(dir,'runtime'),env={FEISHU_APP_ID:'app',PIPELINE_AGENT_APP_SECRET:'secret',FEISHU_CHAT_ID:'chat',FEISHU_INFRA_CHAT_ID:'infra-chat'};
  fs.mkdirSync(runtime,{recursive:true});
  const store=new Store(path.join(runtime,'queue.db'),{now:()=>Date.UTC(2026,11,4,1)});t.after(()=>store.close?.());
  let served='DeepSeek-V4.1-Flash-1017';const sent=[];
@@ -22,6 +22,7 @@ test('the watcher tells Feishu once when the local model deploy switches, naming
  await w.modelHealth(Date.UTC(2026,11,4,3));
  const text=sent.map(b=>JSON.stringify(b)).join('\n');
  assert.equal(sent.length,1,'one line per switch');
+ assert.equal(sent[0].receive_id,'infra-chat','model switch routes to infra channel, not main chat');
  assert.match(text,/Local model switched: DeepSeek-V4\.1-Flash-1017 → hy4-flash-sq-64/);
 });
 

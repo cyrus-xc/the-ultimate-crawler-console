@@ -11,9 +11,9 @@ const MIN=60000,HOUR=60*MIN,PHONE='android:p';
 const START=Date.UTC(2026,10,27,8);   // 16:00 local
 const caps=[{platform:'xiaohongshu',operation:'profile.posts'},{platform:'xiaohongshu',operation:'search.posts'}];
 
-function setup(t,{advice='VERDICT: ok\nWHY: Normal browsing.\nSUGGEST: none',serviceUp=true}={}){
+function setup(t,{advice='VERDICT: ok\nWHY: Normal browsing.\nSUGGEST: none',serviceUp=true,envExtra={}}={}){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'guard-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
- const runtime=path.join(dir,'runtime'),env={FEISHU_APP_ID:'app',PIPELINE_AGENT_APP_SECRET:'secret',FEISHU_CHAT_ID:'chat'};
+ const runtime=path.join(dir,'runtime'),env={FEISHU_APP_ID:'app',PIPELINE_AGENT_APP_SECRET:'secret',FEISHU_CHAT_ID:'chat',...envExtra};
  fs.mkdirSync(path.join(runtime,'input-log'),{recursive:true});
  let now=START;
  const store=new Store(path.join(runtime,'queue.db'),{now:()=>now});
@@ -78,7 +78,7 @@ test('a rule hit pauses the phone 60-120 min, alerts with numbers, and the model
  assert.equal(f.modeCalls().length,1,'the model asked for more speed; nothing else was called');
  assert.equal(f.llm().length,1);
  const [text]=f.sent();
- assert.match(text,/<at user_id="all">/);assert.match(text,/paused android:p for \d+ min/);
+ assert.ok(!text.includes('<at user_id="all">'),'@All is disabled by default');assert.match(text,/paused android:p for \d+ min/);
  assert.match(text,/OPEN_LINK_BURST: \d+ deep links opened within 10 min \(limit 15, from the service cap 60\/h\)/);
  assert.match(text,/Suggestion: set pace to 3/,'the model text is shown, not acted on');
  assert.ok(!/[가-힣]/.test(text),'English for partners');
@@ -151,7 +151,7 @@ test('when the service cannot pause, the alert says so and asks a person',async 
 });
 
 test('without a rule hit the model may only recommend a pause on near-threshold hours, reported but not applied',async t=>{
- const f=setup(t,{advice:'VERDICT: pause\nWHY: Swipes look evenly spaced.\nSUGGEST: vary the scroll length'});
+ const f=setup(t,{advice:'VERDICT: pause\nWHY: Swipes look evenly spaced.\nSUGGEST: vary the scroll length',envExtra:{FEISHU_INFRA_CHAT_ID:'infra'}});
  f.log(links(START,11));   // 11/15 = 73% of link limit: near-threshold without firing rule
  const w=f.watcher();await w.guard.cycle(START);
  assert.equal(f.modeCalls().length,0,'no mode change');
@@ -199,7 +199,7 @@ function profiles(store,n,{key='job',context={pipeline:'food-round-3'},routing}=
 }
 
 test('pre-flight: a bulk profile job above 60 x speed per hour posts one informational note',async t=>{
- const f=setup(t);
+ const f=setup(t,{envExtra:{FEISHU_INFRA_CHAT_ID:'infra'}});
  const w=f.watcher();
  f.at(START+MIN);profiles(f.store,100);
  await w.guard.cycle(f.now());
@@ -215,7 +215,7 @@ test('pre-flight: a bulk profile job above 60 x speed per hour posts one informa
 });
 
 test('pre-flight counts work already queued, and stays quiet under the cap or for phones that take no queue work',async t=>{
- const f=setup(t);
+ const f=setup(t,{envExtra:{FEISHU_INFRA_CHAT_ID:'infra'}});
  f.at(START-HOUR);profiles(f.store,200,{key:'old'});   // queued before the first start
  const w=f.watcher();
  f.at(START);profiles(f.store,30,{key:'small',context:{pipeline:'small'}});

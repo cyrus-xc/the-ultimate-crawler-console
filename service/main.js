@@ -103,8 +103,9 @@ async function start({env=process.env,listen=true}={}){
    const rawBrowse=env.CRAWLER_WEB_BROWSE_MINUTES;
    const parsedBrowse=rawBrowse!==undefined&&rawBrowse!==''?Number(rawBrowse):undefined;
    const browseMinutesPerDay=Number.isFinite(parsedBrowse)&&parsedBrowse>=0?parsedBrowse:undefined;
+   const autoApproveFollow=env.FOLLOW_AUTO_APPROVE!=='0';
    webActivity=new WebActivity(store,adapters,{pacer,
-    ...(browseMinutesPerDay!==undefined?{browseMinutesPerDay}:{}),
+    ...(browseMinutesPerDay!==undefined?{browseMinutesPerDay}:{}),autoApproveFollow,
     // PHONE_ACTIVITY=1 for every phone, or a comma list of phone ids.
     phoneActivity,onError:error=>process.stderr.write((error.code||'WEB_ACTIVITY_FAILED')+String.fromCharCode(10))}).start();
   }

@@ -8,9 +8,9 @@ const HOUR=3600000,OPPO='android:c7dee0b3';
 const GOOD=[{id:'ultimate-crawler.service',enabled:true,active:'active',result:'success',ended:null}];
 
 // answer(findings) gives the model's findings, or null for a model that says nothing usable.
-function setup(t,{answer=f=>f.map(x=>({id:x.id,tell:false,why:'1 of many'})),units=()=>GOOD}={}){
+function setup(t,{answer=f=>f.map(x=>({id:x.id,tell:false,why:'1 of many'})),units=()=>GOOD,envExtra={}}={}){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'checkup-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
- const runtime=path.join(dir,'runtime'),env={FEISHU_APP_ID:'app',PIPELINE_AGENT_APP_SECRET:'secret',FEISHU_CHAT_ID:'chat'};
+ const runtime=path.join(dir,'runtime'),env={FEISHU_APP_ID:'app',PIPELINE_AGENT_APP_SECRET:'secret',FEISHU_CHAT_ID:'chat',...envExtra};
  fs.mkdirSync(runtime,{recursive:true});
  let now=Date.UTC(2026,11,8,4,5),n=0;                 // 12:05 on hpc
  const store=new Store(path.join(runtime,'queue.db'),{now:()=>now});
@@ -56,9 +56,9 @@ test('the model keeps a small recovered failure for the daily summary and tells 
  f.later(3*HOUR);f.read('QUICK_FILTER_RESET_UNAVAILABLE');await f.check();assert.equal(f.sent.length,1);
 });
 
-test('what must be told is told even when the model says no, and its end is told too',async t=>{
+test('what must be told is told even when the model says no, and its end routes to infra + journal',async t=>{
  let down=true;
- const f=setup(t,{units:()=>[{...GOOD[0],active:down?'failed':'active'}]});
+ const f=setup(t,{units:()=>[{...GOOD[0],active:down?'failed':'active'}],envExtra:{FEISHU_INFRA_CHAT_ID:'infra'}});
  f.act({kind:'post',who:'a title',state:'failed',code:'PUBLISH_UNCONFIRMED'});
  await f.check();
  assert.equal(f.sent.length,1);assert.match(f.sent[0],/the crawler itself is not running/);assert.match(f.sent[0],/a post on OPPO was sent, but the crawler could not see it afterwards: a title\. It may be online/);assert.ok(!/failed with PUBLISH/.test(f.sent[0]));
@@ -84,7 +84,9 @@ test('the same follow failure is told once, later ones go into the daily summary
  f.later(3*HOUR);f.act({kind:'follow',who:'B',state:'failed',code:'USER_AMBIGUOUS'});await f.check();
  assert.equal(f.sent.length,1);assert.match(f.w.checkup.notes(0).join(),/failed with USER_AMBIGUOUS: B/);
  f.later(3*HOUR);f.act({kind:'follow',who:'C',state:'expired'});await f.check();
- assert.equal(f.sent.length,2);assert.match(f.sent[1],/1 approved follow\(s\) on OPPO were not sent in time and expired: C/);
+ assert.equal(f.sent.length,1,'expired follows are demoted to infra tier and never push to main chat when FEISHU_INFRA_CHAT_ID is unset');
+ assert.match(f.w.checkup.notes(0).join('\n'),/1 approved follow\(s\) on OPPO were not sent in time and expired: C/);
+ assert.match(fs.readFileSync(path.join(f.runtime,'watcher','journal.md'),'utf8'),/1 approved follow\(s\) on OPPO were not sent in time and expired: C/);
 });
 
 test('a message Feishu refused is sent again, and a stopped watcher leaves no hole',async t=>{

@@ -566,7 +566,7 @@ test('V2 cutover: checkup detects kol-collector-orchestrator silent crawl-burn (
     else if (url.endsWith('/v1/models')) json = { served_model: 'qwen3.8-flash' };
     return { ok: true, json: async () => json };
   };
-  const w = new Watcher({ runtime, env: { FEISHU_APP_ID: 'app', PIPELINE_AGENT_APP_SECRET: 'sec', FEISHU_CHAT_ID: 'chat' }, until: now + 1, now: () => now, fetchImpl });
+  const w = new Watcher({ runtime, env: { FEISHU_APP_ID: 'app', PIPELINE_AGENT_APP_SECRET: 'sec', FEISHU_CHAT_ID: 'chat', FEISHU_INFRA_CHAT_ID: 'infra' }, until: now + 1, now: () => now, fetchImpl });
   w.state.model = { up: true, served: 'qwen3.8-flash' };
   w.checkup = new Checkup(w, {
     units: async () => [

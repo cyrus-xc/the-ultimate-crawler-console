@@ -27,7 +27,8 @@ const playbook=require('./playbook');
 const {runWebAuthHealthCheck}=require('./auth-health');
 const {runWeeklyReflection}=require('./reflection');
 const {probePhoneProxy,NETWORK_SUSPECT_CODES}=require('./phone_proxy');
-const {planDailyRhythm,collectFleetShare,FLEET_TARGET_SHARE}=require('./behavior_planner');
+const {planDailyRhythm,collectFleetShare,FLEET_TARGET_SHARE,devicePlatform}=require('./behavior_planner');
+const {isQuietHours,resolveChatId,formatFeishuText,readOvernightHeld,recordOvernightHeld,defaultHoldKey}=require('./feishu_policy');
 const {triagePhoneError,dismissPhonePopupWithVision,TRIAGE_CODES}=require('./vision_triage');
 const {AndroidAdb}=require('../../android/android_adb');
 const config=require('../settings');
@@ -70,8 +71,11 @@ class Watcher {
   Object.assign(this,{runtime,settings:env,until,intervalMs,now,fetchImpl,serviceOverride:service});
   this.dir=path.join(runtime,'watcher');fs.mkdirSync(this.dir,{recursive:true,mode:0o700});
   this.stateFile=path.join(this.dir,'state.json');
-  this.state={cursor:0,eventCursor:0,inputOffsets:{},alerts:{},summaries:{},fixes:{},llm:[],startedAt:startedAt||now(),...this.load()};
-  this.state.fixes=this.state.fixes||{};this.state.llm=this.state.llm||[];
+  this.state={cursor:0,eventCursor:0,inputOffsets:{},alerts:{},heldAlerts:{},summaries:{},fixes:{},llm:[],startedAt:startedAt||now(),...this.load()};
+  this.state.fixes=this.state.fixes||{};this.state.llm=this.state.llm||[];this.state.heldAlerts=this.state.heldAlerts||{};
+  this.overnightHeldFile=path.join(this.dir,'overnight-held.json');
+  this.dailySummaryFile=path.join(this.dir,'daily-summary-latest.json');
+  this.lastFeishuResult=null;
   this.db=new Database(path.join(runtime,'queue.db'),{readonly:true,fileMustExist:true});
   this.db.pragma('query_only = ON');
   // The first start watches from now: history is not re-analysed.
@@ -150,19 +154,42 @@ class Watcher {
  }
 
  // ---- Feishu ----
- env(){return this.settings;}
- async feishu(text,{all=false}={}){
-  const env=this.env(),secret=env.FEISHU_APP_SECRET||env.PIPELINE_AGENT_APP_SECRET;
-  if(!env.FEISHU_APP_ID||!secret||!env.FEISHU_CHAT_ID)return false;
+ env(){return this.settings||{};}
+ async feishu(text,{tier='action',all=false,key=null,source='crawler-watcher',alreadyJournaled=false}={}){
+  const normTier=tier==='infra'?'infra':'action';
+  const env=this.env(),now=this.now();
+  const chatId=resolveChatId(normTier,env);
+  if(normTier==='infra'&&!chatId){
+   if(!alreadyJournaled)this.journal('Infra notice',String(text||''));
+   this.lastFeishuResult={sent:false,held:false,dropped:'no_infra_chat',tier:normTier,chatId:null};
+   return true;
+  }
+  if(isQuietHours(now,env)){
+   const holdKey=key||defaultHoldKey(source,text);
+   const rec=recordOvernightHeld(this.overnightHeldFile,{key:holdKey,source,tier:normTier,text:String(text||'')},now);
+   if(rec.added&&!alreadyJournaled)this.journal(`Overnight held (${normTier})`,`[${holdKey}] ${String(text||'')}`);
+   this.lastFeishuResult={sent:false,held:true,dropped:'quiet_hours',tier:normTier,chatId,key:holdKey};
+   return true;
+  }
+  const secret=env.FEISHU_APP_SECRET||env.PIPELINE_AGENT_APP_SECRET;
+  if(!env.FEISHU_APP_ID||!secret||!chatId){
+   this.lastFeishuResult={sent:false,held:false,dropped:'unconfigured',tier:normTier,chatId};
+   return false;
+  }
   try{
    const O='https://open.feishu.cn/open-apis';
    const t=await (await this.fetchImpl(O+'/auth/v3/tenant_access_token/internal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({app_id:env.FEISHU_APP_ID,app_secret:secret}),signal:AbortSignal.timeout(15000)})).json();
-   if(!t.tenant_access_token)return false;
-   const content={text:(all?'<at user_id="all">All</at>\n':'')+text};
+   if(!t.tenant_access_token){this.lastFeishuResult={sent:false,held:false,dropped:'token_failed',tier:normTier,chatId};return false;}
+   const content={text:formatFeishuText(text,{all},env)};
    const r=await (await this.fetchImpl(O+'/im/v1/messages?receive_id_type=chat_id',{method:'POST',headers:{Authorization:'Bearer '+t.tenant_access_token,'Content-Type':'application/json'},
-    body:JSON.stringify({receive_id:env.FEISHU_CHAT_ID,msg_type:'text',content:JSON.stringify(content)}),signal:AbortSignal.timeout(15000)})).json();
-   return r.code===0;
-  }catch{return false;}
+    body:JSON.stringify({receive_id:chatId,msg_type:'text',content:JSON.stringify(content)}),signal:AbortSignal.timeout(15000)})).json();
+   const ok=r.code===0;
+   this.lastFeishuResult={sent:ok,held:false,dropped:ok?null:'api_error',tier:normTier,chatId};
+   return ok;
+  }catch{
+   this.lastFeishuResult={sent:false,held:false,dropped:'fetch_error',tier:normTier,chatId};
+   return false;
+  }
  }
 
  // ---- crawler service (the self-fix uses only its guarded repair route) ----
@@ -284,7 +311,8 @@ class Watcher {
   this.journal(`자가 수정 ${result.ok?'성공':'실패'} · ${d.id}`,`- 원인 ${code}\n- 판단(${decision?this.modelName:'고정 규칙, 모델 답 없음'}): ${decision?`${decision.action}. ${decision.why}`:'reconnect'}${minutes?` (${minutes}분 휴식)`:''}\n${decision?.code_change?`- 코드 수정 요청: ${decision.code_change}\n`:''}- 결과 ${record.result}, 오늘 ${record.fixes_today}/${FIX_PER_DAY}회`);
   await this.feishu(`Crawler auto-fix by ${decision?this.modelName:'the fixed rule (the local model gave no usable answer)'}: ${nameOf(d.id)} after ${code} -> `+
    `${!result.ok?'still down: '+record.result:minutes?`rests ${minutes} min, then back to work`:'back to work'} (${record.fixes_today}/${FIX_PER_DAY} today)`+
-   (decision?`\nWhy: ${decision.why}`:'')+(decision?.code_change?`\nOur code to look at: ${decision.code_change}`:''));
+   (decision?`\nWhy: ${decision.why}`:'')+(decision?.code_change?`\nOur code to look at: ${decision.code_change}`:''),
+   {tier:'infra',key:`autofix:${d.id}:${code}`,source:'crawler-watcher',alreadyJournaled:true});
   return result.ok;
  }
  async selfFixWeb(d,plan,now){
@@ -305,7 +333,8 @@ class Watcher {
   const record={agent:AGENT,at:this.now(),device:d.id,self_fix:code,ok:result.ok,result:result.code||'ready',fixes_today:fixes.n+1,decided_by:'rule',action:'recover_web'};
   this.append('digests.jsonl',JSON.stringify(record)+'\n');
   this.journal(`웹 자가 수정 ${result.ok?'성공':'실패'} · ${d.id}`,`- 원인 ${code} (비-인증 일시 오류)\n- 결과 ${record.result}, 오늘 ${record.fixes_today}/${WEB_FIX_PER_DAY}회`);
-  await this.feishu(`Crawler auto-fix (web transient): ${nameOf(d.id)} after ${code} -> ${result.ok?'back to work':'still down: '+record.result} (${record.fixes_today}/${WEB_FIX_PER_DAY} today)`);
+  await this.feishu(`Crawler auto-fix (web transient): ${nameOf(d.id)} after ${code} -> ${result.ok?'back to work':'still down: '+record.result} (${record.fixes_today}/${WEB_FIX_PER_DAY} today)`,
+   {tier:'infra',key:`autofix-web:${d.id}:${code}`,source:'crawler-watcher',alreadyJournaled:true});
   return result.ok;
  }
 
@@ -314,16 +343,16 @@ class Watcher {
   const told=(this.state.dayRest??={}),day=phoneDay(now);
   if(told[d.id]===day)return;
   this.journal(`하루 쉼 · ${d.id}`,`- 앱이 오늘 ${APP_ENDS_PER_DAY}번 꺼짐 (마지막 ${code}), 05:00까지 쉼`);
-  if(await this.feishu(`Crawler: ${nameOf(d.id)} rests until 05:00. The XHS App ended ${APP_ENDS_PER_DAY} times under it today (last ${code}), and the rule is to leave the phone alone for the day.`))told[d.id]=day;
+  if(await this.feishu(`Crawler: ${nameOf(d.id)} rests until 05:00. The XHS App ended ${APP_ENDS_PER_DAY} times under it today (last ${code}), and the rule is to leave the phone alone for the day.`,{tier:'infra',key:`dayrest:${d.id}:${day}`,source:'crawler-watcher',alreadyJournaled:true}))told[d.id]=day;
  }
 
  // ---- cycle ----
- async alerts(now){
+ async alerts(now,{incidentContext={}}={}){
   const day=localDay(now),wanted={},explain={};
   for(const d of this.db.prepare("SELECT id,serial,health,quarantined,faults FROM devices WHERE kind='android'").all()){
    const codes=[];
+   let faults={};try{faults=JSON.parse(d.faults||'{}');}catch{}
    if(d.health==='unavailable'&&!d.quarantined){
-    let faults={};try{faults=JSON.parse(d.faults||'{}');}catch{}
     const plan=Object.keys(faults).length?{alert:'PHONE_NEEDS_REPAIR:'+Object.values(faults)[0]}:this.fixPlan(d,now);
     if(plan.alert){codes.push(plan.alert);if(plan.ask)explain[d.id]={d,seq:plan.ask};}
     else if(plan.dayRest)await this.dayRest(d,plan.dayRest,now);
@@ -342,6 +371,8 @@ class Watcher {
      }
     }
    }
+   }else if(!d.quarantined&&Object.keys(faults).length){
+    codes.push('DEVICE_FAULT:'+Object.values(faults)[0]);
    }
    // Not seen by adb at all (unplugged, off, or USB switched away from file
    // transfer: the OPPO came back as a MIDI device 12-02 23:28 and sat silent
@@ -382,16 +413,25 @@ class Watcher {
     wanted[acc.device_id||acc.id]='ACCOUNT_AUTH:'+acc.auth_state;
    }
   }
+  const held=(this.state.heldAlerts??={});
+  const quiet=isQuietHours(now,this.env());
   for(const [id,value] of Object.entries(wanted)){
    if(this.state.alerts[id]===value)continue;
+   if(quiet&&held[id]===value)continue;
    const lines=value.split(',').map(c=>`- ${explainAlert(c)} [${c}]`).join('\n');
    const x=explain[id],decision=x?await this.decide(x.d,x.seq,now,['person'],this.state.fixes[id]?.day===day?this.state.fixes[id].n:0):null;
    const reading=decision?`\n${this.modelName}: ${decision.why}`+(decision.code_change?`\nOur code to look at: ${decision.code_change}`:''):'';
-   if(await this.feishu(`Crawler watcher alert (person needed): ${nameOf(id)}\n${lines}${reading}`,{all:true}))this.state.alerts[id]=value;
+   const incNote=incidentContext[id]?.detailBlock?`\n${incidentContext[id].detailBlock}`:'';
+   this.lastFeishuResult=null;
+   if(await this.feishu(`Crawler watcher alert (person needed): ${nameOf(id)}\n${lines}${reading}${incNote}`,{tier:'action',all:true,key:`alert:${id}:${value}`,source:'crawler-watcher'})){
+    if(this.lastFeishuResult?.held)held[id]=value;
+    else{this.state.alerts[id]=value;delete held[id];}
+   }
   }
   for(const id of Object.keys(this.state.alerts))if(!wanted[id])delete this.state.alerts[id];
+  for(const id of Object.keys(held))if(!wanted[id])delete held[id];
  }
- async incidents(now){
+ async incidents(now,{deferAlert=false}={}){
   const attempts=this.attemptsSince(this.state.cursor),found=[];
   for(const a of attempts){
    this.state.cursor=Math.max(this.state.cursor,a.seq);this.save();
@@ -410,6 +450,7 @@ class Watcher {
    else if(e.type==='device.login_required'&&!near)found.push({at:e.at,device:e.device_id,code:e.code||'LOGIN_REQUIRED'});
    else if(e.type==='discovery.failed'&&DETECTION.has(e.code)&&!near)found.push({at:e.at,device:e.device_id,code:e.code,op:e.operation||'discovery',labels:e.ui_labels});
   }
+  const collected=[],byDevice={};
   for(const incident of found){
    const seq=this.sequence(incident.device,incident.at);
    const record={agent:AGENT,...incident,sequence:seq};
@@ -428,11 +469,42 @@ class Watcher {
    this.journal(`탐지 ${incident.code} · ${incident.device} · ${incident.op||''}`,
     `- 의미: ${result.facts.meaning||'-'}\n- 사실(코드): ${factLine(result.facts)}\n`+(incident.overlay?`- 오버레이: ${incident.overlay}\n`:'')+(screen?`- 화면: ${screen}\n`:'')+
     `- 후보: ${result.candidates.map(c=>c.id).join(', ')||'없음'}\n- 원인: ${causeLine}\n- 검토할 값: ${review||'없음'}`);
+   const detailBlock=[
+    result.facts.meaning?`Meaning: ${result.facts.meaning}`:null,
+    analysis.screen?`Screen: ${analysis.screen}`:screen?`Screen: ${screen}`:null,
+    `Facts (code): ${factLine(result.facts)}`,
+    `Likely cause: ${causeLine}`,
+    `Value to review: ${review||'none (nothing in our pacing explains it)'}. Nothing was changed automatically.`
+   ].filter(Boolean).join('\n');
+   const entry={incident,detailBlock};
+   collected.push(entry);
+   byDevice[incident.device]=entry;
+  }
+  if(!deferAlert)await this.dispatchIncidents(collected);
+  return {collected,byDevice};
+ }
+ async dispatchIncidents(collected){
+  const sentInBatch=new Set();
+  for(const {incident,detailBlock} of collected||[]){
+   const dev=incident.device;
+   // Consolidate into 1 P0 alert per device: if alerts() already sent or held a person-needed alert for this device, suppress duplicate Crawler interruption.
+   if(this.state.alerts?.[dev]||this.state.heldAlerts?.[dev])continue;
+   const dedupKey=`${dev}:${incident.code}`;
+   if(sentInBatch.has(dedupKey))continue;
+   sentInBatch.add(dedupKey);
+   const isNotice=incident.code==='XHS_NOTICE';
+   let autoFixedOverlay=false;
+   if(incident.code==='UI_BLOCKED_BY_OVERLAY'){
+    try{
+     const row=this.db.prepare('SELECT health,faults FROM devices WHERE id=?').get(dev);
+     let f={};try{f=JSON.parse(row?.faults||'{}');}catch{}
+     if(row&&row.health==='ready'&&!Object.keys(f).length)autoFixedOverlay=true;
+    }catch{}
+   }
+   const tier=(isNotice||autoFixedOverlay)?'infra':'action';
    // Feishu is read by partners: written in English.
-   await this.feishu(`Crawler interruption: ${nameOf(incident.device)} ${incident.code} at ${stamp(incident.at).slice(11)}`+(incident.op?` during ${incident.op}`:'')+
-    (result.facts.meaning?`\nMeaning: ${result.facts.meaning}`:'')+(analysis.screen?`\nScreen: ${analysis.screen}`:screen?`\nScreen: ${screen}`:'')+
-    `\nFacts (code): ${factLine(result.facts)}\nLikely cause: ${causeLine}`+
-    `\nValue to review: ${review||'none (nothing in our pacing explains it)'}. Nothing was changed automatically.`);
+   await this.feishu(`Crawler interruption: ${nameOf(dev)} ${incident.code} at ${stamp(incident.at).slice(11)}`+(incident.op?` during ${incident.op}`:'')+`\n${detailBlock}`,
+    {tier,key:`incident:${dev}:${incident.code}`,source:'crawler-watcher',alreadyJournaled:true});
   }
  }
  // Spacing rule and day cap of the device, for the facts.
@@ -542,6 +614,122 @@ class Watcher {
   try{if(this.has('web_browse'))webMin=Math.round((this.db.prepare('SELECT coalesce(sum(ms),0) ms FROM web_browse WHERE day=?').get(day)?.ms||0)/MIN);}catch{}
   return {phone_warmup_off:phoneOff,web_browse_off:webBrowseOff,phone_warmup_min:phoneMin,web_browse_min:webMin};
  }
+ buildDailySummarySnapshot(now=this.now(),{facts=null}={}){
+  const from=now-DAY;
+  const byPlatform={
+   xiaohongshu:{total:0,succeeded:0,failed:0},
+   douyin:{total:0,succeeded:0,failed:0},
+   bili:{total:0,succeeded:0,failed:0},
+   youtube:{total:0,succeeded:0,failed:0},
+  };
+  const byDevice={};
+  let totalReads=0,totalSucceeded=0,totalFailed=0;
+  let allDevices=[];
+  try{allDevices=this.db.prepare('SELECT id,kind,health,quarantined,faults FROM devices ORDER BY id').all();}catch{}
+  const devMap=new Map(allDevices.map(d=>[d.id,d]));
+  for(const d of allDevices){
+   const plat=devicePlatform(d.id);
+   byDevice[d.id]={name:NAMES[d.id]||nameOf(d.id),platform:plat,health:d.quarantined?'quarantined':d.health,total:0,succeeded:0,failed:0};
+  }
+  let attRows=[];
+  try{attRows=this.db.prepare('SELECT device_id,state FROM attempts WHERE finished>? AND finished<=?').all(from,now);}catch{}
+  for(const r of attRows){
+   const plat=devicePlatform(r.device_id);
+   const ok=r.state==='succeeded';
+   totalReads++;
+   if(ok)totalSucceeded++;else totalFailed++;
+   if(!byPlatform[plat])byPlatform[plat]={total:0,succeeded:0,failed:0};
+   byPlatform[plat].total++;
+   if(ok)byPlatform[plat].succeeded++;else byPlatform[plat].failed++;
+   if(!byDevice[r.device_id]){
+    const d=devMap.get(r.device_id);
+    byDevice[r.device_id]={name:NAMES[r.device_id]||nameOf(r.device_id),platform:plat,health:d?(d.quarantined?'quarantined':d.health):'unknown',total:0,succeeded:0,failed:0};
+   }
+   byDevice[r.device_id].total++;
+   if(ok)byDevice[r.device_id].succeeded++;else byDevice[r.device_id].failed++;
+  }
+  const fleetShare=facts?.fleet_share||collectFleetShare(this.db,now);
+  const platform_share={
+   target_pct:fleetShare.target_pct||{...FLEET_TARGET_SHARE},
+   effective_target_pct:fleetShare.effective_target_pct||{...FLEET_TARGET_SHARE},
+   excluded_platforms:Array.isArray(fleetShare.excluded_platforms)?fleetShare.excluded_platforms:[],
+   actual_24h_pct:fleetShare.actual_24h?.pct||{xiaohongshu:null,douyin:null,bili:null},
+   actual_7d_pct:fleetShare.actual_7d?.pct||{xiaohongshu:null,douyin:null,bili:null},
+  };
+  const auto_follows_24h={completed:0,failed:0,expired:0,pending_approved:0,by_device:{}};
+  if(this.has('activities')){
+   try{
+    const fRows=this.db.prepare("SELECT device_id,state,count(*) n FROM activities WHERE kind='follow' AND state IN ('done','failed','expired') AND done_at>? AND done_at<=? GROUP BY device_id,state").all(from,now);
+    for(const r of fRows){
+     const n=Number(r.n||0);
+     const dev=auto_follows_24h.by_device[r.device_id]||(auto_follows_24h.by_device[r.device_id]={completed:0,failed:0,expired:0});
+     if(r.state==='done'){auto_follows_24h.completed+=n;dev.completed+=n;}
+     else if(r.state==='failed'){auto_follows_24h.failed+=n;dev.failed+=n;}
+     else if(r.state==='expired'){auto_follows_24h.expired+=n;dev.expired+=n;}
+    }
+    const pend=this.db.prepare("SELECT count(*) n FROM activities WHERE kind='follow' AND state='approved'").get();
+    auto_follows_24h.pending_approved=Number(pend?.n||0);
+   }catch{}
+  }
+  const auto_fixes_24h={total:0,succeeded:0,failed:0,phone:0,web:0,rate_limit_backoffs:0};
+  try{
+   for(const line of fs.readFileSync(path.join(this.dir,'digests.jsonl'),'utf8').split('\n').filter(Boolean)){
+    let r;try{r=JSON.parse(line);}catch{continue;}
+    if(!r.self_fix||!(r.at>from&&r.at<=now))continue;
+    auto_fixes_24h.total++;
+    if(r.ok)auto_fixes_24h.succeeded++;else auto_fixes_24h.failed++;
+    if(r.action==='recover_web')auto_fixes_24h.web++;else auto_fixes_24h.phone++;
+   }
+  }catch{}
+  if(this.has('events')){
+   try{
+    auto_fixes_24h.rate_limit_backoffs=Number(this.db.prepare("SELECT count(*) n FROM events WHERE type='device.rate_limit_backoff' AND created>? AND created<=?").get(from,now)?.n||0);
+   }catch{}
+  }
+  const faultByDev=new Map();
+  for(const d of allDevices){
+   let df={};try{df=JSON.parse(d.faults||'{}');}catch{}
+   for(const [plat,fcode] of Object.entries(df)){
+    if(!fcode||faultByDev.has(d.id))continue;
+    faultByDev.set(d.id,{device_id:d.id,name:NAMES[d.id]||nameOf(d.id),platform:plat,code:String(fcode),source:'device_fault'});
+   }
+  }
+  if(this.has('accounts')){
+   try{
+    for(const acc of this.db.prepare('SELECT id,platform,device_id,auth_state FROM accounts').all()){
+     if(!BAD_ACCOUNT_AUTH.has(acc.auth_state))continue;
+     const devId=acc.device_id||acc.id;
+     if(!faultByDev.has(devId))faultByDev.set(devId,{device_id:devId,name:NAMES[devId]||nameOf(devId),platform:acc.platform||devicePlatform(devId),code:`ACCOUNT_AUTH:${acc.auth_state}`,source:'account_auth'});
+    }
+   }catch{}
+  }
+  for(const [devId,val] of Object.entries({...(this.state.heldAlerts||{}),...(this.state.alerts||{})})){
+   if(!faultByDev.has(devId))faultByDev.set(devId,{device_id:devId,name:NAMES[devId]||nameOf(devId),platform:devicePlatform(devId),code:String(val),source:'watcher_alert'});
+  }
+  const heldData=readOvernightHeld(this.overnightHeldFile);
+  const notes_24h=this.checkup?this.checkup.notes(from).slice(-20):[];
+  return {
+   schema:'crawler_daily_summary_v1',
+   generated_at:new Date(now).toISOString(),
+   window_hours:24,
+   reads_24h:{total:totalReads,succeeded:totalSucceeded,failed:totalFailed,by_platform:byPlatform,by_device:byDevice},
+   platform_share,
+   auto_follows_24h,
+   auto_fixes_24h,
+   active_device_faults:[...faultByDev.values()],
+   overnight_held_count:heldData.unreported.length,
+   overnight_held_file:'overnight-held.json',
+   notes_24h,
+  };
+ }
+ writeDailySummarySnapshot(now=this.now(),opts={}){
+  const snap=this.buildDailySummarySnapshot(now,opts);
+  const tmp=`${this.dailySummaryFile}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp,JSON.stringify(snap,null,2)+'\n',{mode:0o600});
+  fs.renameSync(tmp,this.dailySummaryFile);
+  this.state.lastSummarySnapshotAt=now;
+  return snap;
+ }
  async summaries(now){
   const day=localDay(now),key=String(day);
   const local=now-day;
@@ -574,7 +762,9 @@ class Watcher {
     :'none';
    const faultLine=`- Web auto-recoveries: ${recText}; rate-limit backoffs: ${rlText}`;
    const text=`Crawler watcher daily summary (${stamp(now).slice(0,10)})\n`+Object.entries(stats.devices).map(([d,s])=>`- ${d}: ${s.items} items, ${s.ok} succeeded, errors ${JSON.stringify(s.codes)}`).join('\n')+`\n${shareLine}\n${warmupLine}\n${faultLine}\n- Brakes ${stats.brakes}, detections ${stats.incidents.length}`+noted.map(n=>`\n- Noted: ${n}`).join('')+`\n\n${answer||''}`;
-   this.journal('일일 요약',text);await this.feishu(text);
+   this.writeDailySummarySnapshot(now);
+   this.journal('일일 요약',text);
+   if(this.env().WATCHER_DAILY_FEISHU==='1')await this.feishu(text,{tier:'action',key:`daily-summary:${key}`,source:'crawler-watcher',alreadyJournaled:true});
    this.state.summaries[key]=true;
   }
   for(const checkpoint of [2,7]){
@@ -583,7 +773,8 @@ class Watcher {
     const stats=this.dayStats(this.state.startedAt,now);
     const answer=await this.ask('You review Xiaohongshu crawler pacing. Write a report in English: which sequence/number combinations preceded detections, the ranges that stayed safe, and up to 5 values in config/pacing.json human_v1 to change, with reasons. Make no claim without evidence.',JSON.stringify(stats));
     const text=`Crawler watcher day-${checkpoint} report\n- Items in period: ${Object.entries(stats.devices).map(([d,s])=>`${d} ${s.items}`).join(', ')}\n- Brakes ${stats.brakes}, detections ${stats.incidents.length}\n\n${answer||'(no local model answer)'}`;
-    this.journal(`${checkpoint}일차 보고`,text);await this.feishu(text);
+    this.journal(`${checkpoint}일차 보고`,text);
+    if(this.env().WATCHER_DAILY_FEISHU==='1')await this.feishu(text,{tier:'action',key:`checkpoint:${checkpoint}`,source:'crawler-watcher',alreadyJournaled:true});
     this.state.summaries[flag]=true;
    }
   }
@@ -602,10 +793,10 @@ class Watcher {
   const m=this.state.model=this.state.model||{};
   if(up){
    const name=served||m.served||source.model;
-   if(m.alerted)await this.feishu("Local model "+name+" is back online ("+stamp(now).slice(11)+"). Analysis and drafting resume.");
+   if(m.alerted)await this.feishu("Local model "+name+" is back online ("+stamp(now).slice(11)+"). Analysis and drafting resume.",{tier:'infra',key:'model:online',source:'crawler-watcher'});
    else if(m.served&&served&&m.served!==served){
     this.journal("모델 교체",m.served+" → "+served);
-    await this.feishu("Local model switched: "+m.served+" → "+served+" ("+stamp(now).slice(11)+"). Analysis, DM and post drafting now use "+served+".");
+    await this.feishu("Local model switched: "+m.served+" → "+served+" ("+stamp(now).slice(11)+"). Analysis, DM and post drafting now use "+served+".",{tier:'infra',key:'model:switched:'+served,source:'crawler-watcher',alreadyJournaled:true});
    }
    this.state.model={up:true,checked:now,served:served||m.served||null};return;
   }
@@ -613,7 +804,7 @@ class Watcher {
   if(!m.alerted&&now-m.downSince>=10*MIN){
    m.alerted=true;
    this.journal("모델 꺼짐",(m.served||source.model)+" 응답 없음, "+stamp(m.downSince)+"부터");
-   await this.feishu("Local model "+(m.served||source.model)+" has been offline since "+stamp(m.downSince).slice(11)+". Crawling continues; incident analysis, DM and post drafting are paused until it is back.");
+   await this.feishu("Local model "+(m.served||source.model)+" has been offline since "+stamp(m.downSince).slice(11)+". Crawling continues; incident analysis, DM and post drafting are paused until it is back.",{tier:'action',key:'model:offline',source:'crawler-watcher',alreadyJournaled:true});
   }
  }
  // ---- fix drafts (tools/fixer/draft.js, its own timer) ----
@@ -629,11 +820,11 @@ class Watcher {
    if(seen[id]===stageKey)continue;
    const who=operator.modelName(r.model),where=`${r.request.failure} during ${r.request.op} on ${nameOf(r.request.device)} (${r.times} times in 14 days)`;
    if(r.deploy_status==='auto_deployed'){
-    if(!await this.feishu(`Auto-deployed Tier-1 fix by ${who} (${String(r.deploy_commit||'').slice(0,7)}): ${where}\nCause: ${r.cause}\nChange: ${r.change}\nFiles: ${(r.files||[]).join(', ')}\nCanary is watching the next 3 attempts and will auto-revert on regression (runtime/fix-drafts/${id}).`))continue;
+    if(!await this.feishu(`Auto-deployed Tier-1 fix by ${who} (${String(r.deploy_commit||'').slice(0,7)}): ${where}\nCause: ${r.cause}\nChange: ${r.change}\nFiles: ${(r.files||[]).join(', ')}\nCanary is watching the next 3 attempts and will auto-revert on regression (runtime/fix-drafts/${id}).`,{tier:'infra',key:`fixdraft:deployed:${id}`,source:'crawler-watcher'}))continue;
    }else if(r.deploy_status==='canary_reverted'){
-    if(!await this.feishu(`Canary auto-reverted Tier-1 fix (${String(r.deploy_commit||'').slice(0,7)} -> ${String(r.canary?.revert_commit||'').slice(0,7)}): ${where}\nReason: ${r.canary?.verdict?.reason||'regression detected'} (runtime/fix-drafts/${id}).`,{all:true}))continue;
+    if(!await this.feishu(`Canary auto-reverted Tier-1 fix (${String(r.deploy_commit||'').slice(0,7)} -> ${String(r.canary?.revert_commit||'').slice(0,7)}): ${where}\nReason: ${r.canary?.verdict?.reason||'regression detected'} (runtime/fix-drafts/${id}).`,{tier:'action',all:true,key:`fixdraft:reverted:${id}`,source:'crawler-watcher'}))continue;
    }else if(r.status==='draft'&&!seen[id]){
-    if(!await this.feishu(`Fix draft by ${who}, not live: ${where}\nCause: ${r.cause}\nChange: ${r.change}\nFiles: ${(r.files||[]).join(', ')}\nAll tests pass, and its new test fails without the change. It can still be wrong, so a person or supervisor (Tier ${r.tier||2}) must review it before it is used (runtime/fix-drafts/${id}).`))continue;
+    if(!await this.feishu(`Fix draft by ${who}, not live: ${where}\nCause: ${r.cause}\nChange: ${r.change}\nFiles: ${(r.files||[]).join(', ')}\nAll tests pass, and its new test fails without the change. It can still be wrong, so a person or supervisor (Tier ${r.tier||2}) must review it before it is used (runtime/fix-drafts/${id}).`,{tier:'infra',key:`fixdraft:draft:${id}`,source:'crawler-watcher'}))continue;
    }
    this.journal(`수정 초안 ${stageKey} · ${r.request.failure}`,`- ${where}\n- ${r.reason||r.cause||r.missing||'-'}\n- ${id}, ${r.turns??0}단계, ${r.seconds}초`);
    seen[id]=stageKey;
@@ -678,14 +869,17 @@ class Watcher {
   await this.modelHealth(now);this.save();
   await this.refreshBehaviorPlan(now);this.save();
   // Save after each step so a stop never repeats a delivered alert or report.
-  await this.alerts(now);this.save();
-  await this.incidents(now);this.save();
+  // Collect incident facts first so alerts() can emit 1 consolidated P0 alert per device with full context.
+  const inc=await this.incidents(now,{deferAlert:true});this.save();
+  await this.alerts(now,{incidentContext:inc.byDevice});this.save();
+  await this.dispatchIncidents(inc.collected);this.save();
   await this.fixDrafts();this.save();
   await this.webAuthHealth(now);this.save();
   if(this.checkup){await this.checkup.cycle(now);this.save();}
   await this.weeklyReflection(now);this.save();
   await this.summaries(now);this.save();
   if(this.guard){await this.guard.cycle(now);this.save();}
+  if(!fs.existsSync(this.dailySummaryFile)||now-(this.state.lastSummarySnapshotAt||0)>=15*MIN){this.writeDailySummarySnapshot(now);}
   this.state.lastCycle=now;this.save();
   // One small status file per watcher, the same shape for every agent.
   const day=localDay(now);

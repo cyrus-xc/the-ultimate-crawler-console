@@ -271,10 +271,10 @@ test('checkup.js: stuckExternalLeaseFindings alerts in English when external:* l
  // End-to-end through Checkup.cycle() -> alerts once, then emits Resolved when released
  store.db.prepare("UPDATE requests SET state='waiting_resources',reason='DEVICES_BUSY' WHERE key='xhs-wait-1'").run();
  const sent=[];
- const w=new Watcher({runtime,env:{FEISHU_APP_ID:'a',PIPELINE_AGENT_APP_SECRET:'s',FEISHU_CHAT_ID:'c'},until:now+1,now:()=>now,fetchImpl:async(url,opts)=>{
+ const w=new Watcher({runtime,env:{FEISHU_APP_ID:'a',PIPELINE_AGENT_APP_SECRET:'s',FEISHU_CHAT_ID:'c',FEISHU_INFRA_CHAT_ID:'infra'},until:now+1,now:()=>now,fetchImpl:async(url,opts)=>{
   const b=JSON.parse(opts.body||'{}');
   if(url.includes('tenant_access_token'))return {ok:true,json:async()=>({tenant_access_token:'t'})};
-  if(url.includes('/im/v1/messages')){sent.push(JSON.parse(b.content).text);return {ok:true,json:async()=>({code:0})};}
+  if(url.includes('/im/v1/messages')){sent.push({chat:b.receive_id,text:JSON.parse(b.content).text});return {ok:true,json:async()=>({code:0})};}
   if(url.includes('chat/completions'))return {ok:true,json:async()=>({choices:[{message:{content:JSON.stringify({findings:[{id:1,tell:false,why:'test'}]})}}]})};
   return {ok:true,json:async()=>({code:0})};
  }});
@@ -282,11 +282,13 @@ test('checkup.js: stuckExternalLeaseFindings alerts in English when external:* l
  w.checkup=new Checkup(w,{units:async()=>[{id:'ultimate-crawler.service',enabled:true,active:'active',result:'success',ended:null}]});
  await w.checkup.cycle(now);
  assert.equal(sent.length,1);
- assert.match(sent[0],/OPPO has been held continuously by external lease/);
- // Release lease -> Resolved notice on next 3h cycle
+ assert.equal(sent[0].chat,'c');
+ assert.match(sent[0].text,/OPPO has been held continuously by external lease/);
+ // Release lease -> Resolved notice routed to infra channel on next 3h cycle
  store.releaseExternal(lease);
  now+=3*HOUR;
  await w.checkup.cycle(now);
  assert.equal(sent.length,2);
- assert.match(sent[1],/Resolved \(now ready,.*previous alert cleared — OPPO has been held continuously/);
+ assert.equal(sent[1].chat,'infra');
+ assert.match(sent[1].text,/Resolved \(now ready,.*previous alert cleared — OPPO has been held continuously/);
 });

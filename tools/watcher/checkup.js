@@ -376,7 +376,7 @@ function queueDeadlineFindings(db,now,min=QUEUE_DEADLINE_MIN){
  for(const [plat,e] of byPlat){
   if(e.n<min)continue;
   const ops=Object.entries(e.ops).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`${k}×${v}`).join(', ');
-  out.push({key:'queue_deadline:'+plat,must:true,lasting:true,kind:'queue_deadline_repeated',
+  out.push({key:'queue_deadline:'+plat,must:true,lasting:true,tier:'infra',kind:'queue_deadline_repeated',
    what:`${e.n} ${plat} read unit(s) expired in the queue (QUEUE_DEADLINE) in the last ${QUEUE_DEADLINE_WINDOW/HOUR} h — no capable device had room (${ops})`,
    numbers:{platform:plat,queue_deadline_6h:e.n,threshold:min,by_operation:e.ops}});
  }
@@ -393,15 +393,31 @@ function auditFindings(audit,now){
  if(checkedAt&&now-checkedAt>AUDIT_STALE_MS)out.push({key:'audit:stale',must:true,lasting:true,kind:'audit_stale',
   what:`the unified KOL asset audit has not run for ${Math.floor((now-checkedAt)/HOUR)} h (last ${new Date(checkedAt).toISOString()})`,numbers:{hours_since_audit:Math.floor((now-checkedAt)/HOUR)}});
  const alerts=(Array.isArray(audit.alerts)?audit.alerts:[]).map(String).filter(a=>!/^device_fault:/.test(a));
- if(audit.ok===false&&alerts.length)out.push({key:'audit:not_ok',must:true,lasting:true,kind:'audit_not_ok',
-  what:`the unified KOL asset audit reports ok:false: ${alerts.slice(0,5).join('; ').slice(0,300)}`,numbers:{alerts:alerts.slice(0,8)}});
+ const hasNotOk=audit.ok===false&&alerts.length>0;
  const q=audit.qwen_and_crawler?.qwen||audit.qwen||null;
+ let qwenStalled=false,qInfo=null;
  if(q&&typeof q==='object'){
   const cur=Number(q.pending_v2_upgrade),prev=Number(q.pending_v2_upgrade_prev);
   const notDecreasing=Number.isFinite(cur)&&Number.isFinite(prev)&&q.pending_v2_upgrade!==null&&q.pending_v2_upgrade_prev!==null&&cur>0&&cur>=prev;
-  if(q.stalled===true||notDecreasing)out.push({key:'audit:qwen_stalled',must:true,lasting:true,kind:'qwen_analyzer_stalled',
-   what:`the Qwen KOL analyzer is not working through its backlog: pending_v2_upgrade ${Number.isFinite(cur)?cur:'?'} (previous audit ${Number.isFinite(prev)?prev:'?'})${Number.isFinite(Number(q.pending_detail_ready))?`, pending_detail_ready ${q.pending_detail_ready}`:''}`,
-   numbers:{pending_v2_upgrade:Number.isFinite(cur)?cur:null,pending_v2_upgrade_prev:Number.isFinite(prev)?prev:null,pending_detail_ready:q.pending_detail_ready??null,stalled:q.stalled===true}});
+  if(q.stalled===true||notDecreasing){
+   qwenStalled=true;
+   qInfo={pending_v2_upgrade:Number.isFinite(cur)?cur:null,pending_v2_upgrade_prev:Number.isFinite(prev)?prev:null,pending_detail_ready:q.pending_detail_ready??null,stalled:q.stalled===true};
+  }
+ }
+ if(hasNotOk||qwenStalled){
+  const nonQwenAlerts=qwenStalled?alerts.filter(a=>!/^qwen_analyzer_stalled\b/i.test(a)):alerts;
+  const parts=[];
+  if(hasNotOk&&nonQwenAlerts.length)parts.push(`ok:false (${nonQwenAlerts.slice(0,5).join('; ').slice(0,260)})`);
+  else if(hasNotOk&&!qwenStalled)parts.push(`ok:false (${alerts.slice(0,5).join('; ').slice(0,260)})`);
+  if(qwenStalled)parts.push(`Qwen KOL analyzer is not working through its backlog: pending_v2_upgrade ${qInfo.pending_v2_upgrade??'?'} (previous audit ${qInfo.pending_v2_upgrade_prev??'?'})${Number.isFinite(Number(qInfo.pending_detail_ready))?`, pending_detail_ready ${qInfo.pending_detail_ready}`:''}`);
+  out.push({
+   key:'audit:health',
+   must:true,
+   lasting:true,
+   kind:qwenStalled&&!hasNotOk?'qwen_analyzer_stalled':'audit_issue',
+   what:`the unified KOL asset audit reports an issue — ${parts.join('; ')}`,
+   numbers:{...(hasNotOk?{alerts:alerts.slice(0,8)}:{}),...(qwenStalled?qInfo:{})},
+  });
  }
  return out;
 }
@@ -420,29 +436,37 @@ function gather(db,{now,from,units=null,orchestratorJournal=null,audit=null}){
  if(orchBreak)findings.push(orchBreak);
  findings.push(...queueDeadlineFindings(db,now),...stuckExternalLeaseFindings(db,now),...auditFindings(audit,now));
  const all=db.prepare('SELECT id,kind,health,quarantined,faults FROM devices').all();
+ const faultedDevices=new Set();
  for(const d of all){
   const own=rows.filter(r=>r.device===d.id),win=own.filter(r=>r.at>from),last=own.at(-1);
   devices[nameOf(d.id)]={health:d.quarantined?'quarantined':d.health,reads:win.length,worked:win.filter(r=>r.state==='succeeded').length,reads_24h:own.filter(r=>r.at>now-DAY).length};
-  // The phones have their own real-time alerts; watch web and headless devices too.
-  if(d.kind==='web'&&(d.quarantined||d.health!=='ready')&&!(last?.at>now-HOUR))
-   findings.push({key:'web:'+d.id,must:true,lasting:true,kind:'web_down',what:`the ${nameOf(d.id)} account is ${d.quarantined?'stopped':d.health} and has read nothing for over an hour`+(last?.code?` (last error ${last.code})`:'')});
-  if(d.kind==='headless'&&(d.quarantined||d.health!=='ready'))
-   findings.push({key:'headless:'+d.id,must:true,lasting:true,kind:'headless_down',what:`${nameOf(d.id)} is ${d.quarantined?'stopped':d.health}`+(last?.code?` (last error ${last.code})`:'')});
   const devFaults=parse(d.faults||'{}')||{};
-  for(const [plat,fcode] of Object.entries(devFaults)){
-   if(/(?:VERIFICATION|CAPTCHA|LOGIN|RESTRICT|BANNED)/i.test(String(fcode||''))){
-    findings.push({key:`fault:${d.id}:${plat}`,must:true,lasting:true,kind:'device_auth_fault',device:d.id,what:`${nameOf(d.id)} (${plat}) has active fault ${fcode}; human verification & Resume required (assign to Cyrus for Douyin/Redmi/Web XHS)`});
-   }
+  const authFaults=Object.entries(devFaults).filter(([,fcode])=>/(?:VERIFICATION|CAPTCHA|LOGIN|RELOGIN|RESTRICT|BANNED)/i.test(String(fcode||'')));
+  if(authFaults.length){
+   faultedDevices.add(d.id);
+   const [plat,fcode]=authFaults[0];
+   const extra=authFaults.length>1?` (+${authFaults.length-1} more)`:'';
+   findings.push({key:`fault:${d.id}:${plat}`,must:true,lasting:true,kind:'device_auth_fault',device:d.id,code:String(fcode),what:`${nameOf(d.id)} (${plat}) has active fault ${fcode}${extra}; human verification & Resume required (assign to Cyrus for Douyin/Redmi/Web XHS)`});
   }
+  // The phones have their own real-time alerts; watch web and headless devices too (skip web_down if auth fault already emitted for this device).
+  if(d.kind==='web'&&!faultedDevices.has(d.id)&&(d.quarantined||d.health!=='ready')&&!(last?.at>now-HOUR))
+   findings.push({key:'web:'+d.id,must:true,lasting:true,kind:'web_down',device:d.id,what:`the ${nameOf(d.id)} account is ${d.quarantined?'stopped':d.health} and has read nothing for over an hour`+(last?.code?` (last error ${last.code})`:'')});
+  if(d.kind==='headless'&&!faultedDevices.has(d.id)&&(d.quarantined||d.health!=='ready'))
+   findings.push({key:'headless:'+d.id,must:true,lasting:true,kind:'headless_down',device:d.id,what:`${nameOf(d.id)} is ${d.quarantined?'stopped':d.health}`+(last?.code?` (last error ${last.code})`:'')});
   if(d.health==='ready'&&!d.quarantined&&d.kind!=='headless'&&!['web:douyin:default','web:bili:default','web:youtube:default'].includes(d.id)&&own.length&&!own.some(r=>r.at>now-DAY)&&rows.filter(r=>r.at>now-DAY).length>=20)
    findings.push({key:'idle:'+d.id,kind:'no_reads',what:`${nameOf(d.id)} is ready but has read nothing for 24 hours while the others worked`,numbers:{reads_by_others_24h:rows.filter(r=>r.at>now-DAY).length}});
  }
- // v7 accounts table: flag any account whose auth_state needs human action.
+ // v7 accounts table: flag any account whose auth_state needs human action (deduplicated 1 per device against fault:<device>:<platform>).
  const accounts={};
+ const accountFaultedDevices=new Set();
  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").get()){
   for(const acc of db.prepare('SELECT id,platform,device_id,auth_state,last_verified_at FROM accounts ORDER BY id').all()){
    accounts[acc.id]={platform:acc.platform,device:acc.device_id,auth_state:acc.auth_state};
-   if(BAD_AUTH.has(acc.auth_state))findings.push({key:'account:'+acc.id,must:true,lasting:true,kind:'account_auth',device:acc.device_id,what:`account ${acc.id} (${nameOf(acc.device_id||acc.platform)}) auth_state is ${acc.auth_state}; human check/re-login needed`});
+   if(BAD_AUTH.has(acc.auth_state)){
+    if(acc.device_id&&(faultedDevices.has(acc.device_id)||accountFaultedDevices.has(acc.device_id)))continue;
+    if(acc.device_id)accountFaultedDevices.add(acc.device_id);
+    findings.push({key:'account:'+acc.id,must:true,lasting:true,kind:'account_auth',device:acc.device_id,code:acc.auth_state,what:`account ${acc.id} (${nameOf(acc.device_id||acc.platform)}) auth_state is ${acc.auth_state}; human check/re-login needed`});
+   }
   }
  }
  // Our own failures that keep coming back. A platform signal has its own alert.
@@ -467,7 +491,7 @@ function gather(db,{now,from,units=null,orchestratorJournal=null,audit=null}){
   const who=group.map(b=>b.who).filter(Boolean).slice(0,5).join(', ');
   // Sent, but not seen on our own page afterwards: it may be up, so "failed" would invite a second one.
   const unseen=a.kind==='post'&&a.code==='PUBLISH_UNCONFIRMED';
-  findings.push({key:'activity:'+k,ref:group.at(-1).id,kind:a.state==='expired'?'approved_but_not_sent':unseen?'post_sent_but_not_seen':a.kind+'_failed',must:a.kind==='post',device:a.device,op:a.kind,code:a.code,count:like.filter(b=>b.code===a.code&&b.state===a.state).length,
+  findings.push({key:'activity:'+k,ref:group.at(-1).id,kind:a.state==='expired'?'approved_but_not_sent':unseen?'post_sent_but_not_seen':a.kind+'_failed',must:a.kind==='post',...(a.kind==='follow'&&a.state==='expired'?{tier:'infra'}:{}),device:a.device,op:a.kind,code:a.code,count:like.filter(b=>b.code===a.code&&b.state===a.state).length,
    what:unseen?`a post on ${nameOf(a.device)} was sent, but the crawler could not see it afterwards${who?': '+who:''}. It may be online: look at the account's own notes before anything is posted again`:a.state==='expired'?`${group.length} approved ${a.kind}(s) on ${nameOf(a.device)} were not sent in time and expired${who?': '+who:''}`:`${group.length} ${a.kind}(s) on ${nameOf(a.device)} failed with ${a.code}${who?': '+who:''}`,
    numbers:{category:ACTIVITY_UI_FIX_CODES.has(a.code)?'ui_locator':ACTIVITY_DATA_HINT_CODES.has(a.code)?'data_or_disambiguation':'activity',same_result_30_days:like.filter(b=>b.code===a.code&&b.state===a.state).length,worked_30_days:like.filter(b=>b.state==='done').length}});
  }
@@ -519,6 +543,13 @@ function deviceOfKey(key,told={},facts={}){
  m=k.match(/^account:(.+)$/);if(m){const acc=facts.accounts?.[m[1]];if(acc?.device)return acc.device;}
  if(told.device)return told.device;
  return null;
+}
+
+function isCoveredByWatcherAlert(f,w){
+ if(!f||!f.device||!['device_auth_fault','account_auth','web_down','headless_down'].includes(f.kind))return false;
+ const active=w?.state?.alerts?.[f.device]||w?.state?.heldAlerts?.[f.device];
+ if(!active)return false;
+ return /(?:DEVICE_FAULT|ACCOUNT_AUTH|DEVICE_DOWN|PHONE_NEEDS_REPAIR|PHONE_VISION_CAPTCHA|VERIFICATION|CAPTCHA|LOGIN|RELOGIN|RESTRICT|BANNED)/i.test(String(active));
 }
 
 class Checkup {
@@ -591,8 +622,12 @@ class Checkup {
   const facts=gather(this.w.db,{now,from,units,orchestratorJournal,audit});
   if(!units)facts.findings.push({key:'systemd',lasting:true,kind:'check_incomplete',what:'the state of the services and schedules could not be read'});
   const open=new Set(facts.findings.map(f=>f.key));
-  const rawFresh=facts.findings.filter(f=>!s.told[f.key]&&!f.summaryOnly);
-  for(const f of facts.findings)if(f.summaryOnly&&!s.notes[f.key])s.notes[f.key]={at:now,what:f.what,why:'helper unit (summary only)'};
+  const rawFresh=[];
+  for(const f of facts.findings){
+   if(f.summaryOnly){if(!s.notes[f.key])s.notes[f.key]={at:now,what:f.what,why:'helper unit (summary only)'};continue;}
+   if(isCoveredByWatcherAlert(f,this.w)){s.notes[f.key]={at:now,what:f.what,why:'already alerted by watcher'};continue;}
+   if(!s.told[f.key])rawFresh.push(f);
+  }
   const fresh=await this.inspectSourcingFailures(rawFresh,now);
   // A follow or DM that fails like one already told goes into the daily summary.
   for(const f of facts.findings)if(s.told[f.key]&&f.ref&&s.told[f.key].ref!==f.ref)s.notes[f.key+':'+f.ref]??={at:now,what:f.what};
@@ -601,18 +636,25 @@ class Checkup {
    const {system,user}=prompt({...facts,findings:fresh},this.w.playbookContext?.()||'');
    decision=parseDecision(await this.w.ask(system,user,{maxTokens:300+150*fresh.length,timeoutMs:120000}),fresh);
    // A busy model gets half an hour; a check is never skipped because of it.
-   if(!decision&&this.w.state.model?.up!==false&&now-(s.waiting??=now)<RETRY)return;
+   if(!decision&&this.w.state.model?.up!==false&&now-(s.waiting??=now)<RETRY){if(typeof this.w.writeDailySummarySnapshot==='function')this.w.writeDailySummarySnapshot(now,{facts});return;}
   }
   delete s.waiting;
-  const told=[],lines=[],requests=[];
+  const told=[],actionLines=[],infraLines=[],requests=[];
   fresh.forEach((f,i)=>{
    const d=decision?.[i]||{tell:true,why:null,code_change:null};
    if(!d.tell){s.notes[f.key]={at:now,what:f.what,why:d.why};return;}
    const codeHint=d.code_change||(f.kind==='sourcing_code_error'&&f.numbers?.detail?f.numbers.detail:null);
    const asked=codeHint&&!this.w.codeAsked(now,f.code,f.op);
    if(asked)requests.push({...(f.repo?{repo:f.repo}:{}),...(f.unit?{unit:f.unit}:{}),...(f.log_tail?{log_tail:f.log_tail}:{}),device:f.device,failure:f.code,op:f.op,request:codeHint,times:f.count});
-   told.push(f);delete s.notes[f.key];
-   lines.push(`- ${f.what}`+(d.why?`\n  ${this.w.modelName}: ${d.why}`:'')+(asked?`\n  Our code to look at: ${codeHint}`:''));
+   told.push(f);
+   const line=`- ${f.what}`+(d.why?`\n  ${this.w.modelName}: ${d.why}`:'')+(asked?`\n  Our code to look at: ${codeHint}`:'');
+   if(f.tier==='infra'){
+    infraLines.push(line);
+    s.notes[f.key]={at:now,what:f.what,why:d.why||'infra tier'};
+   }else{
+    delete s.notes[f.key];
+    actionLines.push(line);
+   }
   });
   const over=Object.entries(s.told).filter(([k,v])=>v.lasting&&!open.has(k));
   for(const [k,v] of over){
@@ -620,21 +662,30 @@ class Checkup {
    const devId=deviceOfKey(k,v,facts);
    const dev=devId?facts.devices[nameOf(devId)]:null;
    if(dev)live=` (now ${dev.health}, ${dev.worked}/${dev.reads} reads ok in last ${facts.window_hours} h)`;
-   lines.push(`- Resolved${live}: previous alert cleared — ${v.what}`);
+   infraLines.push(`- Resolved${live}: previous alert cleared — ${v.what}`);
   }
   const by=!fresh.length?null:decision?this.w.state.model?.served||'local':'rule';
-  if(lines.length&&!await this.w.feishu(`Crawler check${by==='rule'?' by the fixed rule (the local model gave no usable answer)':by?' by '+this.w.modelName:''}, last ${facts.window_hours} h\n${lines.join('\n')}`))return;   // sent again next cycle
+  if(actionLines.length){
+   const actionKeys=told.filter(f=>f.tier!=='infra').map(f=>f.key).sort().join(',');
+   if(!await this.w.feishu(`Crawler check${by==='rule'?' by the fixed rule (the local model gave no usable answer)':by?' by '+this.w.modelName:''}, last ${facts.window_hours} h\n${actionLines.join('\n')}`,{tier:'action',key:`checkup:${actionKeys}`,source:'crawler-checkup'}))return;   // sent again next cycle
+  }
+  if(infraLines.length){
+   const infraKeys=[...told.filter(f=>f.tier==='infra').map(f=>f.key),...over.map(([k])=>'resolved:'+k)].sort().join(',');
+   await this.w.feishu(`Crawler check (infra)${by==='rule'?' by the fixed rule (the local model gave no usable answer)':by?' by '+this.w.modelName:''}, last ${facts.window_hours} h\n${infraLines.join('\n')}`,{tier:'infra',key:`checkup-infra:${infraKeys}`,source:'crawler-checkup',alreadyJournaled:true});
+  }
+  const allLines=[...actionLines,...infraLines];
   for(const r of requests)this.w.codeRequest(now,r);
-  for(const f of told)s.told[f.key]={at:now,what:f.what,...(f.ref?{ref:f.ref}:{}),...(f.lasting?{lasting:true}:{})};
+  for(const f of told)s.told[f.key]={at:now,what:f.what,...(f.device?{device:f.device}:{}),...(f.ref?{ref:f.ref}:{}),...(f.lasting?{lasting:true}:{})};
   for(const [k] of over)delete s.told[k];
   for(const [k,v] of Object.entries(s.told))if(!open.has(k)&&!v.lasting&&now-v.at>=DAY)delete s.told[k];
   for(const [k,v] of Object.entries(s.notes))if(now-v.at>=DAY)delete s.notes[k];
   Object.assign(s,{slot,at:now,last:{at:now,findings:facts.findings.length,told:told.length,by}});
   this.w.append('checkup.jsonl',JSON.stringify({agent:'crawler',at:now,from,by,...facts,decision,told:told.map(f=>f.key)})+'\n');
-  if(lines.length)this.w.journal('전체 점검',lines.join('\n'));
+  if(allLines.length)this.w.journal('전체 점검',allLines.join('\n'));
+  if(typeof this.w.writeDailySummarySnapshot==='function')this.w.writeDailySummarySnapshot(now,{facts});
  }
  // What the model kept for the daily summary instead of telling at once.
  notes(since){return Object.values(this.state.notes).filter(n=>n.at>=since).map(n=>n.what);}
 }
-module.exports={Checkup,gather,prompt,parseDecision,parseUnits,unitFindings,queueDeadlineFindings,stuckExternalLeaseFindings,EXTERNAL_LEASE_STUCK_MS,auditFindings,readAuditFile,deviceOfKey,AUX_JOBS,readUnits,classifyJobJournal,readJobJournal,restartSystemdUnit,inspectOrchestratorJournal,orchestratorFinding,V2_SERVICES,TIMERS,JOBS,LEGACY_JOB_TO_TIMER,SOURCING_JOBS,ORCHESTRATOR_UNIT,EVERY};
+module.exports={Checkup,gather,prompt,parseDecision,parseUnits,unitFindings,queueDeadlineFindings,stuckExternalLeaseFindings,EXTERNAL_LEASE_STUCK_MS,auditFindings,readAuditFile,deviceOfKey,isCoveredByWatcherAlert,AUX_JOBS,readUnits,classifyJobJournal,readJobJournal,restartSystemdUnit,inspectOrchestratorJournal,orchestratorFinding,V2_SERVICES,TIMERS,JOBS,LEGACY_JOB_TO_TIMER,SOURCING_JOBS,ORCHESTRATOR_UNIT,EVERY};
 

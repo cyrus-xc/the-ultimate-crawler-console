@@ -6,9 +6,9 @@ const {Watcher}=require('../tools/watcher/watcher');
 const {createInputLog}=require('../service/input_log');
 
 function input(extra={}){return {schema_version:'crawler.request.v1',idempotency_key:'w1',platform:'xiaohongshu',operation:'post.detail',effort:'full',targets:[{post_id:'n1'}],...extra};}
-function setup(t,{local=true,reply='트리거: 연속 상세 열기'}={}){
+function setup(t,{local=true,reply='트리거: 연속 상세 열기',envExtra={}}={}){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'watcher-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
- const runtime=path.join(dir,'runtime'),env={FEISHU_APP_ID:'app',PIPELINE_AGENT_APP_SECRET:'secret',FEISHU_CHAT_ID:'chat',LOCAL_LLM_URL:local?'http://127.0.0.1:18199':'https://api.deepseek.com'};
+ const runtime=path.join(dir,'runtime'),env={FEISHU_APP_ID:'app',PIPELINE_AGENT_APP_SECRET:'secret',FEISHU_CHAT_ID:'chat',LOCAL_LLM_URL:local?'http://127.0.0.1:18199':'https://api.deepseek.com',...envExtra};
  fs.mkdirSync(runtime,{recursive:true});
  let now=Date.UTC(2026,10,27,8);
  const store=new Store(path.join(runtime,'queue.db'),{now:()=>now});
@@ -62,25 +62,36 @@ test('a metered model is never called; evidence is still recorded',async t=>{
  assert.deepEqual([recorded.analysis.by,recorded.analysis.cause],['code','unknown'],'the code\'s own reading stands in');
 });
 
-test('a phone needing repair alerts once with @All and the database stays untouched',async t=>{
+test('a phone needing repair alerts once without @All by default and the database stays untouched',async t=>{
  const f=setup(t);
  f.store.db.prepare("UPDATE devices SET health='unavailable' WHERE id='android:p'").run();
  const before=fs.statSync(path.join(f.runtime,'queue.db')).mtimeMs;
  const w=new Watcher({runtime:f.runtime,env:f.env,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
  await w.cycle();await w.cycle();
  const sent=f.calls.filter(c=>c.url.includes('/im/v1/messages'));
- assert.equal(sent.length,1);assert.match(JSON.parse(sent[0].body.content).text,/<at user_id="all">.*PHONE_NEEDS_REPAIR/s);
+ assert.equal(sent.length,1);const text=JSON.parse(sent[0].body.content).text;
+ assert.ok(!text.includes('<at user_id="all">'),'@All disabled by default');
+ assert.match(text,/PHONE_NEEDS_REPAIR/);
  assert.throws(()=>w.db.prepare("UPDATE devices SET health='ready'").run());
  assert.equal(fs.statSync(path.join(f.runtime,'queue.db')).mtimeMs,before);
 });
 
-test('daily summary goes out once after 23:30 without @',async t=>{
+test('daily summary writes daily-summary-latest.json without standalone Feishu push by default; WATCHER_DAILY_FEISHU=1 opts in',async t=>{
  const f=setup(t);
  const day=Math.floor((f.now()+8*3600000)/86400000)*86400000-8*3600000;
  f.at(day+23.6*3600000);
  const w=new Watcher({runtime:f.runtime,env:f.env,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
  await w.cycle();await w.cycle();
- const sent=f.calls.filter(c=>c.url.includes('/im/v1/messages'));
+ assert.equal(f.calls.filter(c=>c.url.includes('/im/v1/messages')).length,0,'standalone daily summary disabled by default');
+ const snap=JSON.parse(fs.readFileSync(path.join(f.runtime,'watcher','daily-summary-latest.json'),'utf8'));
+ assert.equal(snap.schema,'crawler_daily_summary_v1');
+ assert.match(fs.readFileSync(path.join(f.runtime,'watcher','journal.md'),'utf8'),/daily summary/);
+ // Opt-in standalone send (with quiet hours off) sends once without @All
+ const f2=setup(t,{envExtra:{WATCHER_DAILY_FEISHU:'1',FEISHU_QUIET_HOURS:'off'}});
+ f2.at(day+23.6*3600000);
+ const w2=new Watcher({runtime:f2.runtime,env:f2.env,until:f2.now()+1,now:f2.now,fetchImpl:f2.fetchImpl});
+ await w2.cycle();await w2.cycle();
+ const sent=f2.calls.filter(c=>c.url.includes('/im/v1/messages'));
  assert.equal(sent.length,1);const text=JSON.parse(sent[0].body.content).text;
  assert.match(text,/daily summary/);assert.ok(!/[\uac00-\ud7a3]/.test(text.split('\n\n')[0]),'English for partners');assert.ok(!text.includes('<at'));
 });
@@ -140,7 +151,7 @@ test('a command the gateway refused (an adapter bug) is fixed, not left idle for
 test('a failure outside the whitelist is never fixed and alerts a person',async t=>{
  const f=setup(t);const {w,repairs,messages}=fixWatcher(f);
  failPhone(f,'CAPTURE_TIMEOUT');f.at(f.now()+10*60000);await w.cycle();
- assert.equal(repairs.length,0);assert.match(messages()[0],/<at user_id="all">.*PHONE_NEEDS_REPAIR:CAPTURE_TIMEOUT/s);
+ assert.equal(repairs.length,0);assert.ok(!messages()[0].includes('<at user_id="all">'));assert.match(messages()[0],/PHONE_NEEDS_REPAIR:CAPTURE_TIMEOUT/);
 });
 
 test('keyword (item) failures do not count toward three in a row',async t=>{
@@ -163,7 +174,7 @@ test('a failed repair alerts, and fixes stop at three per phone per day',async t
  const failing=fixWatcher(f,'unavailable');
  failPhone(f,'UI_BLOCKED_BY_OVERLAY');f.at(f.now()+10*60000);await failing.w.cycle();
  assert.equal(failing.repairs.length,1);assert.match(failing.messages().join('\n'),/SELF_FIX_FAILED:UI_BLOCKED_BY_OVERLAY/);
- const f2=setup(t);const {w,repairs,messages}=fixWatcher(f2);
+ const f2=setup(t,{envExtra:{FEISHU_INFRA_CHAT_ID:'infra'}});const {w,repairs,messages}=fixWatcher(f2);
  for(let i=0;i<4;i++){
   f2.store.submit(input({idempotency_key:'ok'+i+key,targets:[{post_id:'ok'+i}]}));f2.store.finish(f2.store.claim(),'succeeded');
   failPhone(f2,'PHONE_PAGE_RESPONSE_UNOBSERVED');f2.at(f2.now()+10*60000);await w.cycle();
@@ -175,8 +186,8 @@ test('a failed repair alerts, and fixes stop at three per phone per day',async t
 });
 
 // ---- the local model runs the recovery (12-08) ----
-function operated(t,reply){
- const f=setup(t,{reply}),modes=[],x=fixWatcher(f),inner=x.w.fetchImpl;
+function operated(t,reply,envExtra={FEISHU_INFRA_CHAT_ID:'infra',FEISHU_QUIET_HOURS:'off'}){
+ const f=setup(t,{reply,envExtra}),modes=[],x=fixWatcher(f),inner=x.w.fetchImpl;
  x.w.fetchImpl=async(url,options)=>{if(url.includes('/v1/devices/mode')){modes.push(JSON.parse(options.body));return {ok:true,json:async()=>({})};}return inner(url,options);};
  x.w.guard=new (require('../tools/watcher/guard').Guard)(x.w);x.w.state.model={up:true,checked:f.now()+DAY_MS,served:'qwen3.8-flash-next'};
  return {f,modes,...x,asked:()=>f.calls.filter(c=>c.url.includes('chat/completions')&&c.body.messages[0].content.startsWith('You operate the phones'))};
@@ -265,8 +276,8 @@ test('the watcher asks without reasoning unless LOCAL_LLM_REASONING sets it (a t
  assert.deepEqual(f.calls.filter(c=>c.url.includes('chat/completions')).map(c=>c.body.reasoning_effort),['none','low']);
 });
 
-test('an unreachable local model is reported once after 10 minutes, and once when it is back',async t=>{
- const f=setup(t);let up=false;
+test('an unreachable local model is reported once after 10 minutes, and once when it is back (back-online routes to infra)',async t=>{
+ const f=setup(t,{envExtra:{FEISHU_INFRA_CHAT_ID:'infra'}});let up=false;
  const fetchImpl=async(url,options={})=>{if(url.endsWith('/v1/models')){if(!up)throw new Error('ECONNREFUSED');return {ok:true,json:async()=>({})};}return f.fetchImpl(url,options);};
  const w=new Watcher({runtime:f.runtime,env:f.env,now:f.now,fetchImpl});
  const texts=()=>f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content||'{}').text||'');
@@ -287,7 +298,7 @@ test('a phone adb cannot see for 30 minutes asks a person once; a short drop doe
  assert.deepEqual(sent().filter(m=>/PHONE_DISCONNECTED/.test(m)),[],'a 10-minute drop is not alerted');
  f.at(f.now()+25*60e3);await w.cycle();f.at(f.now()+5*60e3);await w.cycle();
  const alerts=sent().filter(m=>/PHONE_DISCONNECTED/.test(m));
- assert.equal(alerts.length,1);assert.match(alerts[0],/<at user_id="all">.*File transfer/s);
+ assert.equal(alerts.length,1);assert.ok(!alerts[0].includes('<at user_id="all">'));assert.match(alerts[0],/File transfer/);
 });
 
 test('the watcher self-fixes exactly the phone failures the service can repair',()=>{
@@ -309,14 +320,16 @@ test('a model answer outside the code-checked candidates is replaced by the code
  assert.match(sent,/Value to review: none/);assert.ok(!/rapid_swipes/.test(sent));
 });
 
-test('a fix draft that passed its checks is told once and marked not live; others are only journaled',async t=>{
- const f=setup(t),root=path.join(f.runtime,'fix-drafts');
+test('a fix draft that passed its checks is told once to infra and marked not live; others are only journaled',async t=>{
+ const f=setup(t,{envExtra:{FEISHU_INFRA_CHAT_ID:'infra'}}),root=path.join(f.runtime,'fix-drafts');
  const put=(id,r)=>{fs.mkdirSync(path.join(root,id),{recursive:true});fs.writeFileSync(path.join(root,id,'report.json'),JSON.stringify({schema:'fix_draft_v1',model:'qwen3.8-flash',request:{failure:'FILTER_RESET_UNAVAILABLE',op:'search.posts',device:'android:c7dee0b3'},times:9,turns:30,seconds:400,...r}));};
  put('a',{status:'draft',cause:'the panel was read too early',change:'it is waited for',files:['adapters/xhs-phone/navigation.js','test/navigation.test.js']});
  put('b',{status:'gave_up',missing:'the screen'});fs.mkdirSync(path.join(root,'running'));
  const w=new Watcher({runtime:f.runtime,env:f.env,until:f.now()+1,now:f.now,fetchImpl:f.fetchImpl});
  await w.cycle();await w.cycle();
- const sent=f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content).text);
- assert.equal(sent.length,1);assert.match(sent[0],/^Fix draft by Qwen 3\.8, not live: FILTER_RESET_UNAVAILABLE during search\.posts on OPPO .*9 times[\s\S]*must review it before it is used/);
+ const sentMsgs=f.calls.filter(c=>c.url.includes('/im/v1/messages'));
+ assert.equal(sentMsgs.length,1);assert.equal(sentMsgs[0].body.receive_id,'infra','fix draft routes to infra channel');
+ const sent=sentMsgs.map(c=>JSON.parse(c.body.content).text);
+ assert.match(sent[0],/^Fix draft by Qwen 3\.8, not live: FILTER_RESET_UNAVAILABLE during search\.posts on OPPO .*9 times[\s\S]*must review it before it is used/);
  assert.match(fs.readFileSync(path.join(f.runtime,'watcher','journal.md'),'utf8'),/수정 초안 gave_up/);
 });

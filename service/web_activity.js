@@ -46,10 +46,10 @@ const NO_RESPONSE_MS=3*DAY;
 
 class WebActivity {
  constructor(store,adapters,{pacer=null,random=Math.random,onError=()=>{},browseMinutesPerDay=90,followsPerDay=5,
-  followGapMs=30*MIN,postsPerWeek=2,followNoticeMs=2*HOUR,plan=loadPlan(),phoneActivity=false,stallMs={browse:7*MIN,other:20*MIN}}={}){
+  followGapMs=30*MIN,postsPerWeek=2,followNoticeMs=2*HOUR,autoApproveFollow=process.env.FOLLOW_AUTO_APPROVE!=='0',plan=loadPlan(),phoneActivity=false,stallMs={browse:7*MIN,other:20*MIN}}={}){
   // Phones follow/DM/post only when phoneActivity is on (PHONE_ACTIVITY=1),
   // whatever adapter a phone happens to have.
-  Object.assign(this,{store,adapters,pacer,random,onError,browseMinutesPerDay,followsPerDay,followGapMs,postsPerWeek,followNoticeMs,plan,phoneActivity,stallMs});
+  Object.assign(this,{store,adapters,pacer,random,onError,browseMinutesPerDay,followsPerDay,followGapMs,postsPerWeek,followNoticeMs,autoApproveFollow,plan,phoneActivity,stallMs});
   this.running=new Map();this.closing=false;this.idleAt=new Map();this.freeSince=new Map();this.wantCache=new Map();
   store.db.exec(`CREATE TABLE IF NOT EXISTS activities (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, device_id TEXT NOT NULL, payload TEXT NOT NULL,
@@ -98,6 +98,8 @@ class WebActivity {
   }
   if(kind==='follow'){
    if(!/^[a-f0-9]{24}$/i.test(payload?.user_id||''))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
+   const minFans=Number(this.settingsFor(d.id)?.fan_follow_min);
+   if(Number.isFinite(minFans)&&minFans>0&&Number.isFinite(payload?.followers)&&payload.followers<minFans)throw problem('FOLLOW_MIN_FOLLOWERS_NOT_MET',400);
    // One account per creator. Only an approved DM that waits for this account's
    // own follow lets it follow too (D27, D34, D35: approved 12-01 for the Redmi,
    // followed by the web account, so they could never go out).
@@ -121,9 +123,15 @@ class WebActivity {
    if(payload.dry_run&&!(kind==='post'&&['android','web'].includes(d.kind)))throw problem('ACTIVITY_DRY_RUN_UNSUPPORTED',400);
   }
   const now=this.now();
-  const id=this.store.db.prepare(`INSERT INTO activities(kind,device_id,payload,state,note,created,auto_at) VALUES (?,?,?,?,?,?,?)`)
-   .run(kind,deviceId,JSON.stringify(payload),kind==='topics'?'approved':'proposed',note,now,kind==='follow'?now+this.followNoticeMs:null).lastInsertRowid;
+  const autoFollow=kind==='follow'&&Boolean(this.autoApproveFollow);
+  const state=(kind==='topics'||autoFollow)?'approved':'proposed';
+  const autoAt=(kind==='follow'&&!autoFollow)?now+this.followNoticeMs:null;
+  const decided=autoFollow?now:null;
+  const decidedBy=autoFollow?'auto':null;
+  const id=this.store.db.prepare(`INSERT INTO activities(kind,device_id,payload,state,note,created,auto_at,decided,decided_by) VALUES (?,?,?,?,?,?,?,?,?)`)
+   .run(kind,deviceId,JSON.stringify(payload),state,note,now,autoAt,decided,decidedBy).lastInsertRowid;
   this.store.event(null,'activity.proposed',{activity_id:Number(id),kind,device_id:deviceId});
+  if(autoFollow)this.store.event(null,'activity.decided',{activity_id:Number(id),approved:true,by:'auto'});
   return this.get(id);
  }
  get(id){

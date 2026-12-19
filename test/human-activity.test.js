@@ -45,7 +45,7 @@ test('daily follow targets are averages that change from day to day',t=>{
 
 test('a phone follows inside its usage time, never two in a row without a 20-120 min gap',async t=>{
  const f=fixture(t);
- for(let i=0;i<3;i++){const a=f.activity.propose('follow',phone,{user_id:uid(i),nickname:'k'+i});f.activity.decide(a.id,true);}
+ for(let i=0;i<3;i++){const a=f.activity.propose('follow',phone,{user_id:uid(i),nickname:'k'+i});assert.equal(a.state,'approved');}
  f.activity.tick();await settle(f.activity);
  const follows=()=>f.calls.filter(c=>c[1]==='/follow');
  if(f.activity.target(phone,'follow',localDay(f.now()))===0)return;
@@ -57,7 +57,7 @@ test('a phone follows inside its usage time, never two in a row without a 20-120
 
 test('a web follow sends only what the web session decodes, and a failure still spaces the next',async t=>{
  const f=fixture(t);
- for(let i=0;i<3;i++){const a=f.activity.propose('follow',web,{user_id:uid(i),nickname:'k'+i});f.activity.decide(a.id,true);}
+ for(let i=0;i<3;i++){const a=f.activity.propose('follow',web,{user_id:uid(i),nickname:'k'+i});assert.equal(a.state,'approved');}
  if(f.activity.target(web,'follow',localDay(f.now()))===0)return;
  const job=f.activity.due(web,f.now());assert.equal(job?.kind,'follow');
  f.activity.run(f.store.devices().find(d=>d.id===web),job,5*MIN);await settle(f.activity);
@@ -71,7 +71,7 @@ test('a web follow sends only what the web session decodes, and a failure still 
 
 test('the opening DM waits 1-3 days after the same phone followed, and goes out once per creator',async t=>{
  const f=fixture(t);
- const fo=f.activity.propose('follow',phone,{user_id:uid(7),nickname:'kol'});f.activity.decide(fo.id,true);
+ const fo=f.activity.propose('follow',phone,{user_id:uid(7),nickname:'kol'});assert.equal(fo.state,'approved');
  f.store.db.prepare("UPDATE activities SET state='done',done_at=? WHERE id=?").run(f.now(),fo.id);
  const dm=f.activity.propose('dm',phone,{user_id:uid(7),nickname:'kol',message:'你好呀'});
  assert.equal(f.activity.get(dm.id).auto_at,null,'a DM is never approved by silence');
@@ -88,7 +88,7 @@ test('the opening DM waits 1-3 days after the same phone followed, and goes out 
 test("the web account cannot be given a DM, and a phone DM waits for that same phone's follow first",async t=>{
  const f=fixture(t);
  assert.throws(()=>f.activity.propose('dm',web,{user_id:uid(8),nickname:'kol',message:'你好'}),{code:'ACTIVITY_UNSUPPORTED'});
- const fo=f.activity.propose('follow',web,{user_id:uid(8),nickname:'kol'});f.activity.decide(fo.id,true);
+ const fo=f.activity.propose('follow',web,{user_id:uid(8),nickname:'kol'});assert.equal(fo.state,'approved');
  f.store.db.prepare("UPDATE activities SET state='done',done_at=? WHERE id=?").run(f.now()-5*DAY,fo.id);
  const dm=f.activity.propose('dm',phone,{user_id:uid(8),nickname:'kol',message:'你好'});f.activity.decide(dm.id,true);
  f.set(localDay(f.now())+22*HOUR);
@@ -191,7 +191,7 @@ test('an account limited to follows takes no DM, post or topic read, and runs no
  // One approved before the limit was set.
  f.store.db.prepare("INSERT INTO activities(kind,device_id,payload,state,created) VALUES ('post',?,?,'approved',?)").run(phone,JSON.stringify({title:'t',content:'c',images:['/tmp/a.jpg']}),f.now());
  assert.equal(f.activity.due(phone,f.now(),{phone:true}),null);
- const a=f.activity.propose('follow',phone,{user_id:uid(2),nickname:'k2'});f.activity.decide(a.id,true);
+ const a=f.activity.propose('follow',phone,{user_id:uid(2),nickname:'k2'});assert.equal(a.state,'approved');
  assert.equal(f.activity.due(phone,f.now(),{phone:true}).activity.id,a.id);
  for(let d=0;d<60;d++)assert.ok([1,2].includes(f.activity.target(phone,'follow',localDay(f.now())+d*DAY)));
 });

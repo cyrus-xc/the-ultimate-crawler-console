@@ -189,7 +189,7 @@ class Guard {
   const text=`${head}\nRule: ${hits.map(h=>h.code+': '+h.text).join('; ')}\nLast 60 min: ${describe(summary)}`+
    (advice?`\nLocal model (explains only): ${advice.why}${advice.suggest?`\nSuggestion: ${advice.suggest}`:''}`:'\n(local model unavailable)');
   this.w.journal(`가드 일시정지 · ${id}`,text);
-  await this.w.feishu(text,{all:true});
+  await this.w.feishu(text,{tier:'action',all:true,key:'guard:pause:'+id,source:'crawler-guard',alreadyJournaled:true});
  }
  async adviseOnly(id,summary,now,limits=this.limits(id)){
   if(!isNearThreshold(summary,this.rules,limits)){
@@ -203,7 +203,7 @@ class Guard {
    const text=`Crawler guard: the local model suggests pausing ${id} (not applied; the fixed rules did not fire).\nLast 60 min: ${describe(summary)}\nWhy: ${advice.why}`+
     (advice.suggest?`\nSuggestion: ${advice.suggest}`:'');
    this.w.journal(`모델 일시정지 제안 · ${id}`,text);
-   await this.w.feishu(text);
+   await this.w.feishu(text,{tier:'infra',key:'guard:advise:'+id,source:'crawler-guard',alreadyJournaled:true});
   }
  }
  // The pause ends by the service's own mode expiry (to "mixed"); the guard
@@ -284,7 +284,7 @@ class Guard {
     'The service cap holds the extra back, so the job will take longer; nothing was changed.';
    this.record({preflight:key,requests:job.ids.size,lines});
    this.w.journal(`사전 점검 · ${key}`,text);
-   await this.w.feishu(text);
+   await this.w.feishu(text,{tier:'infra',key:'guard:preflight:'+key,source:'crawler-guard',alreadyJournaled:true});
   }
  }
  async cycle(now){

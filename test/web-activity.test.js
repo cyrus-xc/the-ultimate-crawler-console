@@ -38,23 +38,26 @@ test('web browsing runs only inside a pacing break and stops at the daily budget
  assert.equal(f.calls.length,1,'budget used up');
 });
 
-test('follows wait for approval or the notice window, are capped and never repeated; posts need approval',async t=>{
+test('follows auto-approve immediately by default (kill-switch restores notice window), are capped and never repeated; posts need approval',async t=>{
  const f=fixture(t);
  const a=f.activity.propose('follow',web,{user_id:uid,nickname:'x'});
+ assert.equal(a.state,'approved');assert.equal(a.decided_by,'auto');assert.equal(a.auto_at,null);
  assert.equal(f.activity.propose('follow',web,{user_id:uid}).id,a.id,'no duplicate proposal');
  f.breakNow();f.activity.tick();await settle(f.activity);
- assert.equal(f.calls.at(-1)[0],'/browse','an undecided follow waits');
- f.advance(2*HOUR);f.breakNow();f.activity.tick();await settle(f.activity);
- assert.equal(f.calls.at(-1)[0],'/follow');
+ assert.equal(f.calls.at(-1)[0],'/follow','auto-approved follow runs immediately in break');
  assert.equal(f.activity.get(a.id).state,'done');
  const p=f.activity.propose('publish',web,{title:'t',content:'c',images:['/x/a.jpg']});
+ assert.equal(p.state,'proposed','posts must stay proposed');
  f.advance(HOUR);f.breakNow();f.activity.tick();await settle(f.activity);
  assert.notEqual(f.calls.at(-1)[0],'/publish');
  f.activity.decide(p.id,true);
  assert.throws(()=>f.activity.decide(p.id,false),{code:'ACTIVITY_ALREADY_DECIDED'});
  f.breakNow();f.activity.tick();await settle(f.activity);
  assert.equal(f.calls.at(-1)[0],'/publish');
+ // Kill-switch (autoApproveFollow: false) restores notice-window wait & manual rejection.
+ f.activity.autoApproveFollow=false;
  const r=f.activity.propose('follow',web,{user_id:'5a8abefce8ac2b469601edeb'});
+ assert.equal(r.state,'proposed');assert.ok(r.auto_at>f.now());
  f.activity.decide(r.id,false);f.advance(3*HOUR);f.breakNow();f.activity.tick();await settle(f.activity);
  assert.equal(f.activity.get(r.id).state,'rejected');
  assert.throws(()=>f.activity.propose('follow',web,{user_id:'bad'}),{code:'ACTIVITY_PAYLOAD_INVALID'});
@@ -84,7 +87,7 @@ test('with no collection work the account still browses and follows now and then
  assert.equal(f.calls.length,1,'idle for minutes: one activity');
  f.advance(10*MIN);f.activity.tick();await settle(f.activity);
  assert.equal(f.calls.length,1,'not again within 30 minutes');
- const a=f.activity.propose('follow',web,{user_id:uid});f.activity.decide(a.id,true);
+ const a=f.activity.propose('follow',web,{user_id:uid});assert.equal(a.state,'approved');
  f.advance(60*MIN);f.activity.tick();await settle(f.activity);
  assert.equal(f.calls.at(-1)[0],'/follow');
  // 05:00 local is inside the 03:00-07:30 (+-40 min) sleep window.
@@ -118,7 +121,7 @@ test('after the daily cap the web account browses now and then, not continuously
 
 test('a failed follow keeps the raw cause next to its code',async t=>{
  const f=fixture(t,{fail:'ACTIVITY_FAILED',detail:'navigation failed: net::ERR_ABORTED',scope:'item'});
- const a=f.activity.propose('follow',web,{user_id:uid});f.activity.decide(a.id,true);
+ const a=f.activity.propose('follow',web,{user_id:uid});assert.equal(a.state,'approved');
  f.breakNow();f.activity.tick();await settle(f.activity);
  assert.deepEqual(f.activity.get(a.id).result,{code:'ACTIVITY_FAILED',detail:'navigation failed: net::ERR_ABORTED'});
 });
@@ -138,7 +141,7 @@ test('a phone follow runs under the activity lease instead of finding its own de
   socialFactory:()=>({run:async(r,b)=>({state:'followed',notes_read:b.read_notes})})},route,body,options)};
  const activity=new WebActivity(store,new Map([[phone,adapter]]),{pacer,random:()=>.5,plan:{devices:{}},phoneActivity:true});
  t.after(async()=>{await activity.close();store.close();});
- const a=activity.decide(activity.propose('follow',phone,{user_id:uid,nickname:'x'}).id,true);
+ const a=activity.propose('follow',phone,{user_id:uid,nickname:'x'});assert.equal(a.state,'approved');
  activity.run(store.devices()[0],{kind:'follow',activity:a},15*MIN);
  await settle(activity);
  const done=activity.get(a.id);

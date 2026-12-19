@@ -308,13 +308,18 @@ test('unified audit: stale file, non-device alerts, stalled analyzer; device fau
   const stale = ck.auditFindings({ ...deviceOnly, checked_at: new Date(now - 9 * HOUR).toISOString() }, now);
   assert.deepEqual(stale.map((f) => f.key), ['audit:stale']);
   const notOk = ck.auditFindings({ ...deviceOnly, alerts: [...deviceOnly.alerts, 'cloud_media_health_error'] }, now);
-  assert.deepEqual(notOk.map((f) => f.key), ['audit:not_ok']);
+  assert.deepEqual(notOk.map((f) => f.key), ['audit:health']);
   assert.match(notOk[0].what, /cloud_media_health_error/);
   const stalled = ck.auditFindings({ ...deviceOnly, qwen_and_crawler: { qwen: { pending_analysis: 0, pending_detail_ready: 2, pending_v2_upgrade: 1483, pending_v2_upgrade_prev: 1483, stalled: false } } }, now);
-  assert.deepEqual(stalled.map((f) => f.key), ['audit:qwen_stalled'], 'not decreasing over the audit interval');
+  assert.deepEqual(stalled.map((f) => f.key), ['audit:health'], 'not decreasing over the audit interval');
   assert.equal(stalled[0].must, true);
+  // Merged finding: both ok:false non-device alerts and qwen stalled collapse into 1 single finding.
+  const merged = ck.auditFindings({ ...deviceOnly, alerts: [...deviceOnly.alerts, 'cloud_media_health_error', 'qwen_analyzer_stalled'], qwen_and_crawler: { qwen: { pending_v2_upgrade: 1483, pending_v2_upgrade_prev: 1483, stalled: true } } }, now);
+  assert.deepEqual(merged.map((f) => f.key), ['audit:health']);
+  assert.match(merged[0].what, /cloud_media_health_error/);
+  assert.match(merged[0].what, /pending_v2_upgrade 1483/);
   assert.deepEqual(ck.auditFindings({ ...deviceOnly, qwen_and_crawler: { qwen: { pending_v2_upgrade: 1200, pending_v2_upgrade_prev: 1483 } } }, now), [], 'draining backlog is fine');
-  assert.deepEqual(ck.auditFindings({ ...deviceOnly, qwen_and_crawler: { qwen: { stalled: true } } }, now).map((f) => f.key), ['audit:qwen_stalled']);
+  assert.deepEqual(ck.auditFindings({ ...deviceOnly, qwen_and_crawler: { qwen: { stalled: true } } }, now).map((f) => f.key), ['audit:health']);
   assert.deepEqual(ck.auditFindings({ ...deviceOnly, qwen_and_crawler: { qwen: { pending_v2_upgrade: 0, pending_v2_upgrade_prev: 0 } } }, now), [], 'empty backlog is not stalled');
 
   // Through the Checkup with an injected reader: told once, as must.

@@ -109,7 +109,7 @@ test('Q2: WebActivity browseMinutesPerDay=0 disables /browse while preserving we
 
   // 2) Web approved follow STILL executes cleanly!
   const wf = wa.propose('follow', XHS_WEB, { user_id: '5f08fcf0daf9528f45a9c078' });
-  wa.decide(wf.id, true);
+  assert.equal(wf.state, 'approved');
   now += 65 * MIN;
   wa.tick();
   await settle(wa);
@@ -120,7 +120,7 @@ test('Q2: WebActivity browseMinutesPerDay=0 disables /browse while preserving we
   const use = pacer.usage(REDMI, now);
   now = use.blocks.find(([, end]) => end > now)?.[0] + 5 * MIN || (use.blocks[0][0] + 5 * MIN);
   const pf = wa.propose('follow', REDMI, { user_id: '623471000000000001000001' });
-  wa.decide(pf.id, true);
+  assert.equal(pf.state, 'approved');
   assert.equal(wa.phoneWants(REDMI, now), true, 'phoneWants remains true for approved phone follow');
   wa.tick();
   await settle(wa);
@@ -350,7 +350,8 @@ test('Brain: 5-device Qwen behavior_planner (incl. web:bili:default), 65/25/10 s
   assert.equal(pacer.effectiveDailyCap(DY_WEB, now).source, 'qwen');
   assert.equal(pacer.effectiveDailyCap(DY_WEB, now).cap, 136);
 
-  // Watcher English daily summary includes 65/25/10 share, Warmup OFF, and Bili backoff
+  // Watcher daily summary writes daily-summary-latest.json + journal without standalone Feishu push by default;
+  // WATCHER_DAILY_FEISHU=1 re-enables standalone English summary send.
   const sent = [];
   const w = new Watcher({
     runtime: dir,
@@ -362,6 +363,18 @@ test('Brain: 5-device Qwen behavior_planner (incl. web:bili:default), 65/25/10 s
   w.feishu = async (text) => { sent.push(text); return true; };
   w.append('digests.jsonl', JSON.stringify({ agent: 'crawler', at: now - 1000, device: DY_WEB, self_fix: 'DOUYIN_WORKER_PROTOCOL', ok: true, action: 'recover_web' }) + '\n');
 
+  await w.summaries(now);
+  assert.equal(sent.length, 0, 'standalone daily summary Feishu push is disabled by default');
+  const snap = JSON.parse(fs.readFileSync(path.join(dir, 'watcher', 'daily-summary-latest.json'), 'utf8'));
+  assert.equal(snap.schema, 'crawler_daily_summary_v1');
+  assert.equal(snap.platform_share.actual_24h_pct.xiaohongshu, 65);
+  assert.equal(snap.platform_share.actual_24h_pct.douyin, 25);
+  assert.equal(snap.platform_share.actual_24h_pct.bili, 10);
+  assert.equal(snap.auto_fixes_24h.web, 1);
+  assert.equal(snap.auto_fixes_24h.rate_limit_backoffs, 1);
+  // Opt-in WATCHER_DAILY_FEISHU=1 still formats full English summary
+  w.settings.WATCHER_DAILY_FEISHU = '1';
+  w.state.summaries = {};
   await w.summaries(now);
   assert.equal(sent.length, 1);
   assert.match(sent[0], /Platform share \(24h \/ 7d vs 65\/25\/10 target\): XHS 65% \/ 65%, Douyin 25% \/ 25%, Bilibili 10% \/ 10%/);
