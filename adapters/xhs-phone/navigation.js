@@ -2,7 +2,7 @@
 const {DevicePause}=require('../../android/android_adb');
 const {writeAndroidClipboard}=require('../../android/android_clipboard');
 const {UiLocator,SORT_ANCHORS}=require('../../android/ui_locator');
-const {createPhoneVisionDismisser}=require('../../tools/watcher/vision_triage');
+const {createPhoneVisionDismisser,hasAuthOrRiskNode}=require('../../tools/watcher/vision_triage');
 const RESET_LABELS=['重置','Reset','Clear'];
 const QUICK_ROW=['综合','最新','附近','Top','Latest','Nearby'];
 // The tab bar of a results page: 全部 with 用户 on the same line.
@@ -71,7 +71,7 @@ const NOTIF_PROMPT_RE=/Turn on personalized notifications|when people you follow
 const NOTIF_DISMISS_RE=/^(?:Don't show again|Not now|No thanks|Cancel|Later|暂不开启|暂不|以后再说|稍后再说|不再提示|取消|关闭|不用了)$/i;
 const FEED_CARD=/^(?:笔记|视频|图文|图片|Note|Video|Image|Photo|Post)(?:[,，]|\s{2,})[\s\S]+(?:来自|from )/i;
 const AUTH_WORDS=/验证|验证码|登录|滑块|手机号|密码|Verif|Log ?in|Sign ?in|captcha|password|인증|로그인/i;
-const RISK_WORDS=/异常|风险|频繁|违规|限制|封禁|unusual|frequent|restrict|violat|suspend|비정상|제한/i;
+const RISK_WORDS=/异常|风险|频繁|违规|限制|封禁|unusual|frequent|restrict|violat|suspend|abnormal|security restrictions?|switch account|비정상|제한/i;
 function isFeedScreen(own){return own.filter(n=>FEED_CARD.test(String(n['content-desc']||label(n)))).length>=2;}
 function isFeedAuthorLabel(own,txt){return own.some(n=>{const d=String(n['content-desc']||label(n));return FEED_CARD.test(d)&&(d.includes('来自'+txt)||d.includes('from '+txt));});}
 // A note detail screen (e.g. creator literally named '知道了' on Redmi 12-13/14)
@@ -117,7 +117,12 @@ const KNOWN_DIALOGS=[
 function overlayIn(nodes){
  const foreign=nodes.find(n=>n.package&&!['com.xingin.xhs','com.android.systemui'].includes(n.package));
  if(foreign)return 'package:'+foreign.package;
- const prompt=nodes.find(n=>n.package==='com.xingin.xhs'&&/^(?:立即安装|立即升级|立即更新|去开启|允许|同意|我知道了|知道了|去设置|开启通知|去评分)$/.test(label(n)));
+ const own=nodes.filter(n=>n.package==='com.xingin.xhs');
+ const riskOrAuth=hasAuthOrRiskNode(own)||own.some(n=>AUTH_WORDS.test(label(n))||RISK_WORDS.test(label(n)));
+ if(riskOrAuth)return null;
+ const harmlessEn=own.find(n=>/^(?:Got it|Not now|Don't show again|Maybe later|Skip)$/i.test(label(n)));
+ if(harmlessEn)return 'prompt:'+label(harmlessEn);
+ const prompt=own.find(n=>/^(?:立即安装|立即升级|立即更新|去开启|允许|同意|我知道了|知道了|去设置|开启通知|去评分)$/.test(label(n)));
  return prompt?'prompt:'+label(prompt):null;
 }
 const fingerprint=nodes=>nodes.map(n=>label(n)).filter(Boolean).join('|');
@@ -157,14 +162,18 @@ class XhsNavigation {
       const dialog=KNOWN_DIALOGS.find(d=>d.match(nodes));
       if(!dialog)return nodes;
       const labels=nodes.map(label).filter(Boolean).slice(0,30);
-      const risk=dialog.id==='xhs_notice'&&labels.some(t=>RISK_WORDS.test(t));
+      const risk=dialog.id==='xhs_notice'&&(labels.some(t=>RISK_WORDS.test(t))||hasAuthOrRiskNode(nodes));
+      // Permanent Red-Line #1: NEVER tap a risk/restriction modal before throwing.
+      // Leave the warning visible on screen for human inspection and stop immediately.
+      if(risk){
+       this.adb.logIncident?.({kind:'platform_signal',code:'XHS_ACCESS_RESTRICTED',dialog:dialog.id,labels});
+       throw new DevicePause('XHS_ACCESS_RESTRICTED','XHS_ACCESS_RESTRICTED');
+      }
       let control;
       try{control=choose(nodes,n=>dialog.dismiss(n)&&n.clickable==='true'&&n.enabled!=='false'&&n.center,'APP_WARNING_CANCEL_UNAVAILABLE');}
       catch(error){
        // Record what was on screen so the next look can tell which dialog it was.
        this.adb.logIncident?.({kind:'dialog_unhandled',dialog:dialog.id,labels});
-       // A risk notice we cannot acknowledge is still a restriction, never a repairable UI miss.
-       if(risk)throw new DevicePause('XHS_ACCESS_RESTRICTED','XHS_ACCESS_RESTRICTED');
        if(dialog.id!=='oplus_battery_warning'){
         const after=await this.tryVisionDismiss('APP_WARNING_CANCEL_UNAVAILABLE',nodes);
         if(after&&!dialog.match(after)){nodes=after;continue;}
@@ -174,15 +183,12 @@ class XhsNavigation {
       await this.tap(control);this.adb.logIncident?.({kind:'dialog_dismissed',dialog:dialog.id,labels});
       await this.adb.wait(600);await this.guard();nodes=await this.adb.ui();
       if(dialog.match(nodes)){
-       if(dialog.id!=='oplus_battery_warning'&&!risk){
+       if(dialog.id!=='oplus_battery_warning'){
         const after=await this.tryVisionDismiss('APP_WARNING_DISMISS_FAILED',nodes);
         if(after&&!dialog.match(after)){nodes=after;continue;}
        }
        failed('APP_WARNING_DISMISS_FAILED');
       }
-      // A notice about the account (unusual activity, too frequent, ...) stops
-      // collection like any other restriction signal, after it is recorded.
-      if(risk)throw new DevicePause('XHS_ACCESS_RESTRICTED','XHS_ACCESS_RESTRICTED');
     }
     return nodes;
   }
@@ -611,4 +617,4 @@ class XhsNavigation {
     return {nodes};
   }
 }
-module.exports={XhsNavigation,SORT_LABELS,label,choose,discoveryTitle,searchUserRows,gridNotes,isNoteUi,RED_ID,fansCount};
+module.exports={XhsNavigation,SORT_LABELS,label,choose,discoveryTitle,searchUserRows,gridNotes,isNoteUi,RED_ID,fansCount,overlayIn,RISK_WORDS};

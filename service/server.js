@@ -32,23 +32,34 @@ function restoreModeIn(store,id,before){
  if(left!==null&&left<=0)return store.modes.set(id,{mode:'mixed'});
  return store.modes.set(id,{mode:before.mode,projects:before.projects,topics:before.topics,...(left?{hours:left}:{})});
 }
-function createServer({store,token,scope='pipeline',gateway=null,inventory=null,scheduler=null,barrier=null,displays=null,provisioner=null,connectionRecovery=null,warmup=null,pacer=null,webActivity=null,idleSweepMs=5000,buildInfo=readBuildInfo(),phoneUtility=require('./phone_utilities').phoneUtility,linkUtility=require('./phone_utilities').linkUtility}) {
+function createServer({store,token,scope='pipeline',gateway=null,inventory=null,scheduler=null,barrier=null,displays=null,provisioner=null,connectionRecovery=null,warmup=null,pacer=null,webActivity=null,postControlProbe=null,androidProbe=null,webProbe=null,idleSweepMs=5000,buildInfo=readBuildInfo(),phoneUtility=require('./phone_utilities').phoneUtility,linkUtility=require('./phone_utilities').linkUtility}) {
   if(typeof token!=='string'||token.length<32)throw problem('SERVICE_TOKEN_REQUIRED',500);
+  const {PostControlProbe,PROBE_OWNER}=require('./post_control_probe');
+  const probeRunner=postControlProbe||new PostControlProbe({store,gateway,scheduler,pacer,androidProbe,webProbe});
+  const devicePacing=id=>pacer?pacer.view(id):store.devicePacingSummary(id);
   const discovery=new (require('./discovery_sessions').DiscoverySessions)({store,adapters:scheduler?.worker?.adapters||new Map(),gateway,pacer,yieldWarmup:warmup?id=>warmup.yieldDevice(id):null});
   const restoreMode=(id,before)=>{try{restoreModeIn(store,id,before);}catch{}};
   const desktopActions=new Map(),loginUploads=new Map(),phoneActions=new Map(),loginQrs=new Map(),preempted=new Map(),releasingLeases=new Map();
-  const touchActivity=lease=>{try{store.recordExternalActivity(lease);}catch{}server?.touchDesktopControl?.(lease);};
-  const releaseExternalLease=(lease,{reason=null,idleMs=null}={})=>{
+  const touchActivity=(lease,{userInput=true}={})=>{try{store.recordExternalActivity(lease,{userInput});}catch{}server?.touchDesktopControl?.(lease,{userInput});};
+  const releaseExternalLease=(lease,{reason=null,idleMs=null,hadUserInput=null}={})=>{
     if(releasingLeases.has(lease.token))return releasingLeases.get(lease.token);
     const run=(async()=>{
+      const priorAct=store.leaseActivity(lease.token);
       await drainPhone(lease);await server.retireDesktopControl?.(lease,{reason});await drainDesktop(lease);
       if(loginUploads.has(lease.token)){await require('./login_qr').removeLoginQr(gateway,lease);loginUploads.delete(lease.token);}
       if(gateway?.retire)await gateway.retire(lease);else await gateway?.cancel(lease);await gateway?.drain(lease);
       let released;
-      try{released=store.releaseExternal(lease,{reason,idleMs});}
-      catch(err){if(reason==='IDLE_TIMEOUT'&&err?.code==='LEASE_LOST')released={released:true,reason};else throw err;}
+      try{released=store.releaseExternal(lease,{reason,idleMs,hadUserInput});}
+      catch(err){if(reason==='IDLE_TIMEOUT'&&err?.code==='LEASE_LOST')released={released:true,reason,had_user_input:hadUserInput===true||Boolean(priorAct?.had_user_input),generation:lease.generation};else throw err;}
       gateway?.forgetReleased?.(lease);
       const held=preempted.get(lease.token);if(held){preempted.delete(lease.token);restoreMode(held.device_id,held.before);}
+      const hadInput=hadUserInput===true||Boolean(released?.had_user_input)||Boolean(priorAct?.had_user_input);
+      if(hadInput){
+        const dev=store.devices().find(d=>d.id===lease.device_id);
+        if(dev&&Object.keys(dev.faults||{}).length){
+          probeRunner.schedulePostControl(lease.device_id,{trigger:reason==='IDLE_TIMEOUT'?'idle_timeout':'lease_release',hadUserInput:true,releasedGeneration:released?.generation??dev.generation});
+        }
+      }
       return released;
     })();
     releasingLeases.set(lease.token,run);
@@ -61,7 +72,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
   const webPlatform=id=>({xhs:'xiaohongshu'})[String(id).split(':')[1]]||String(id).split(':')[1];
   const desktopAction=async(lease,action)=>{
     const held=store.assertLease(lease,{externalOnly:true});if(!held.owner.startsWith('external:'+scope+':'))throw problem('LEASE_NOT_OWNED',403);
-    touchActivity(lease);
+    touchActivity(lease,{userInput:false});
     const adapter=scheduler?.worker?.adapters?.get(lease.device_id);if(!adapter?.[action])throw problem('DESKTOP_UNAVAILABLE',503);
     if(desktopActions.has(lease.token))throw problem('DEVICE_BUSY',409);
     const controller=new AbortController();const guard=()=>{if(controller.signal.aborted)throw controller.signal.reason;store.assertLease(lease,{externalOnly:true});};
@@ -121,9 +132,10 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         if(accId&&req.method==='PATCH')return send(200,{account:store.updateAccount(accId,await body(req))});
         throw problem('METHOD_NOT_ALLOWED',405);
       }
-      if(url.pathname==='/v1/devices'&&req.method==='GET')return send(200,{devices:store.devices().map(d=>{const device={...d,...(warmup?{warmup:warmup.view(d)}:{}),...(inventory?inventory.describe(d):{...(d.kind==='android'?{connection_state:d.health==='ready'?'device':'offline'}:{})}),last_error:store.db.prepare("SELECT coalesce(json_extract(payload,'$.code'),json_extract(payload,'$.reason')) code FROM events WHERE type IN ('unit.failed','device.quarantined') AND json_extract(payload,'$.device_id')=? AND seq>coalesce((SELECT max(seq) FROM events WHERE (type='device.recovered' OR (type='device.connection_verified' AND json_extract(payload,'$.healthy')=1)) AND json_extract(payload,'$.device_id')=?),0) ORDER BY seq DESC LIMIT 1").get(d.id,d.id)?.code||null,recovered_at:store.db.prepare("SELECT max(created) at FROM events WHERE type='device.recovered' AND json_extract(payload,'$.device_id')=?").get(d.id).at||null};
+      if(url.pathname==='/v1/devices'&&req.method==='GET')return send(200,{devices:store.devices().map(d=>{const lastError=store.db.prepare("SELECT coalesce(json_extract(payload,'$.code'),json_extract(payload,'$.reason')) code FROM events WHERE type IN ('unit.failed','device.quarantined') AND json_extract(payload,'$.device_id')=? AND seq>coalesce((SELECT max(seq) FROM events WHERE (type='device.recovered' OR (type='device.connection_verified' AND json_extract(payload,'$.healthy')=1)) AND json_extract(payload,'$.device_id')=?),0) ORDER BY seq DESC LIMIT 1").get(d.id,d.id)?.code||null;
+        const hasOpenIssue=Boolean(d.quarantined||d.health!=='ready'||Object.keys(d.faults||{}).length||lastError);
+        const device={...d,...(warmup?{warmup:warmup.view(d)}:{}),...(inventory?inventory.describe(d):{...(d.kind==='android'?{connection_state:d.health==='ready'?'device':'offline'}:{})}),last_error:lastError,recovered_at:store.db.prepare("SELECT max(created) at FROM events WHERE type='device.recovered' AND json_extract(payload,'$.device_id')=?").get(d.id).at||null,pacing:devicePacing(d.id),last_incident:store.lastIncident(d.id,{open:hasOpenIssue}),last_probe:store.lastProbe(d.id,{open:hasOpenIssue})};
         if(device.kind==='android'&&connectionRecovery)device.recovery=connectionRecovery.describe(device);
-        if(pacer)device.pacing=pacer.view(d.id);
         return device;})});
       if(url.pathname==='/v1/queue'&&req.method==='GET')return send(200,{counts:store.db.prepare('SELECT state,count(*) count FROM requests WHERE scope=? GROUP BY state').all(scope)});
       if(url.pathname==='/v1/devices/warmup'&&req.method==='POST'){
@@ -132,6 +144,18 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         if(!input||typeof input.device_id!=='string'||!/^android:[-\w.:]+$/.test(input.device_id)||
           !['start','stop'].includes(input.action)||Object.keys(input).length!==2)throw problem('INVALID_WARMUP_REQUEST',400);
         return send(200,warmup.change(input.device_id,input.action==='start'));
+      }
+      const probeRecoverRoute=url.pathname.match(/^\/v1\/devices\/([^/]+)\/probe-recover$/);
+      if(probeRecoverRoute&&req.method==='POST'){
+        const id=decodeURIComponent(probeRecoverRoute[1]);
+        const hasBody=Number(req.headers['content-length']||0)>0||!!req.headers['transfer-encoding'];
+        const input=hasBody?await body(req):{};
+        if(!input||typeof input!=='object'||Array.isArray(input))throw problem('INVALID_REQUEST',400);
+        const allowed=new Set(['platform','confirmed','lease']);
+        if(Object.keys(input).some(k=>!allowed.has(k)))throw problem('INVALID_REQUEST',400);
+        if(input.confirmed!==undefined&&typeof input.confirmed!=='boolean')throw problem('INVALID_REQUEST',400);
+        const out=await probeRunner.manualProbeRecover(id,{platform:input.platform??null,confirmed:input.confirmed===true,lease:input.lease??null,scope});
+        return send(out.status,out.body);
       }
       const recoverRoute=url.pathname.match(/^\/v1\/devices\/([^/]+)\/recover$/);
       if(recoverRoute&&req.method==='POST'){
@@ -245,8 +269,9 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
           if(error.code==='LOGIN_REQUIRED'){store.assertLease(input.lease,{externalOnly:true});const platform=device.capabilities?.[0]?.platform||webPlatform(device.id);store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(JSON.stringify({...device.faults,[platform]:error.code}),device.id);store.event(null,'device.login_required',{device_id:device.id,platform,code:error.code});}
           throw error;
         }
-        const platform=device.capabilities?.[0]?.platform||webPlatform(device.id),faults={...device.faults};delete faults[platform];
-        store.db.prepare("UPDATE devices SET faults=?,health='ready' WHERE id=?").run(JSON.stringify(faults),device.id);store.event(null,'device.recovered',{device_id:device.id,platform});return send(200,{resumed:true});
+        const platform=device.capabilities?.[0]?.platform||webPlatform(device.id);
+        store.clearPlatformFault(device.id,{platform,setReady:true,reason:'desktop_resume',confirmation:'operator',by:'desktop_resume'});
+        return send(200,{resumed:true,pacing:devicePacing(device.id)});
       }
       if(['/v1/device-provision/chrome','/v1/device-provision/chrome-export'].includes(url.pathname)&&req.method==='POST'){
         if(!provisioner)throw problem('PHONE_PROVISIONING_DISABLED',503);const input=await body(req);const held=store.assertLease(input.lease,{externalOnly:true});if(!held.owner.startsWith('external:'+scope+':'))throw problem('LEASE_NOT_OWNED',403);
@@ -265,8 +290,9 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         const held=store.assertLease(input.lease,{externalOnly:true});if(!held.owner.startsWith('external:'+scope+':'))throw problem('LEASE_NOT_OWNED',403);
         touchActivity(input.lease);
         const device=store.devices().find(d=>d.id===input.lease.device_id);if(device.kind!=='android'||device.quarantined)throw problem('DEVICE_RECOVERY_REQUIRED',409);
-        store.assertNoCommand(device.id);const faults={...device.faults};delete faults[input.platform];
-        store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(JSON.stringify(faults),device.id);store.event(null,'device.recovered',{device_id:device.id,platform:input.platform,confirmation:'operator'});return send(200,{resumed:true});
+        store.assertNoCommand(device.id);
+        store.clearPlatformFault(device.id,{platform:input.platform,reason:'device_resume',confirmation:'operator',by:'device_resume'});
+        return send(200,{resumed:true,pacing:devicePacing(device.id)});
       }
       const displayRoute=url.pathname.match(/^\/v1\/displays(?:\/([0-9a-f-]+)(?:\/(stream|stop|heartbeat))?)?$/);
       if(displayRoute){
@@ -312,6 +338,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
           let device=store.devices().find(d=>input.device_id?d.id===input.device_id:d.kind==='android'&&d.serial===input.serial);
           if(!device&&inventory){await inventory.refresh();device=store.devices().find(d=>d.kind==='android'&&d.serial===input.serial);}
           if(!device)throw problem('DEVICE_NOT_FOUND',404);
+          if(device.owner===PROBE_OWNER)await probeRunner.cancel(device.id);
           // A person taking a busy phone: hold automation off, let the running
           // item finish (bounded), and restore the previous mode on release.
           let before=null;
@@ -319,10 +346,11 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
            before=store.modes.get(device.id);store.modes.set(device.id,{mode:'off',hours:1});
            for(const end=Date.now()+120000;Date.now()<end;){
             const owner=store.devices().find(d=>d.id===device.id)?.owner;
-            if(!owner||owner==='local:phone-warmup')break;
+            if(!owner||owner==='local:phone-warmup'||owner===PROBE_OWNER)break;
             await new Promise(r=>setTimeout(r,500));
            }
           }
+          if(store.devices().find(d=>d.id===device.id)?.owner===PROBE_OWNER)await probeRunner.cancel(device.id);
           if(warmup&&device.kind==='android')await warmup.yieldDevice(device.id);
           let lease;
           try{lease=store.externalLease(device.id,'external:'+scope+':'+input.owner,{control:device.kind==='web'});}
@@ -353,7 +381,8 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
           return send(200,result);
         }
         if(action==='release'){
-          return send(200,await releaseExternalLease(lease));
+          if(input.had_user_input!==undefined&&typeof input.had_user_input!=='boolean')throw problem('INVALID_REQUEST',400);
+          return send(200,await releaseExternalLease(lease,{hadUserInput:input.had_user_input??null}));
         }
         if(phoneActions.has(lease.token))throw problem('DEVICE_BUSY',409);
         touchActivity(lease);
@@ -410,11 +439,12 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
   };
   const idleTimer=idleSweepMs>0?setInterval(sweepIdleExternalLeases,idleSweepMs):null;
   idleTimer?.unref();
-  server.on('close',()=>{if(idleTimer)clearInterval(idleTimer);});
+  server.on('close',()=>{if(idleTimer)clearInterval(idleTimer);probeRunner.close().catch(()=>{});});
   server.releaseExternalLease=releaseExternalLease;
   server.sweepIdleExternalLeases=sweepIdleExternalLeases;
+  server.postControlProbe=probeRunner;
   server.requestTimeout=15000;server.headersTimeout=10000;
-  server.drainDesktop=async()=>{if(idleTimer)clearInterval(idleTimer);await discovery.close();await Promise.all([...desktopActions.values()].map(async active=>{await active.adapter.close();await active.promise.catch(()=>{});}));};
+  server.drainDesktop=async()=>{if(idleTimer)clearInterval(idleTimer);await probeRunner.close();await discovery.close();await Promise.all([...desktopActions.values()].map(async active=>{await active.adapter.close();await active.promise.catch(()=>{});}));};
   return server;
 }
 module.exports={createServer,readBuildInfo};

@@ -487,6 +487,7 @@ class Pacer {
   return {...state,count:row.count,cap:dc.cap,cap_source:dc.source,tier:dc.tier,hourly_cap:hc,
    ...(dc.reason?{rhythm_reason:dc.reason}:{}),
    stopped:row.stopped_day===localDay(now),reason:braked?row.reason:null,
+   brake_until:row.brake_until>0?row.brake_until:null,last_brake_at:row.last_brake_at??null,
    last_brake:row.last_brake_at?{reason:row.reason,at:row.last_brake_at}:null,pace:this.pace(id,now)};
  }
  // Today's rhythm for one device, for the console and the activity scheduler.

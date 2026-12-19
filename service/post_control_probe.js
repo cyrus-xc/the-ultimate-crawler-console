@@ -1,0 +1,539 @@
+'use strict';
+// Bounded, single-flight, read-only post-control passive probe & lease-free probe-recover.
+// Permanent Red-Line #1: NEVER taps, navigates, or dismisses CAPTCHA/login/restriction screens.
+// Permanent Red-Line #2: NEVER clears device_pacing.brake_until or loosens pacing/caps.
+const { nodesFromXml } = require('../android/android_adb');
+const { hasAuthOrRiskNode } = require('../tools/watcher/vision_triage');
+const { problem, PLATFORMS } = require('./contract');
+
+const PROBE_OWNER = 'local:post-control-probe';
+const DEFAULT_ANDROID_TIMEOUT_MS = 5000;
+const DEFAULT_WEB_TIMEOUT_MS = 8000;
+
+// Verifiable web auth/wall faults that may safely auto-clear ONLY after a read-only
+// authenticated probe confirms the live browser session is logged in and unblocked.
+const WEB_AUTO_CLEAR_FAULTS = new Set([
+  'LOGIN_REQUIRED',
+  'CRAWLER_RELOGIN_REQUIRED',
+  'CRAWLER_VERIFICATION_REQUIRED',
+  'VERIFICATION_REQUIRED',
+]);
+
+// Pure UI-detected Android auth faults that may auto-clear after a read-only uiautomator
+// dump confirms XHS is in foreground with zero auth/risk nodes. Server-side risk faults
+// (LOGIN_OR_VERIFICATION_REQUIRED, XHS_ACCESS_RESTRICTED, etc.) NEVER auto-clear here.
+const ANDROID_AUTO_CLEAR_FAULTS = new Set([
+  'LOGIN_REQUIRED',
+  'VERIFICATION_REQUIRED',
+]);
+
+const redactLabel = (v) => {
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  if (!s) return null;
+  return s
+    .replace(/(Bearer\s+|(?:xsec_token|token|password|secret|cookie|authorization)\s*[=:]\s*)[^\s&;,"']+/gi, '$1<redacted>')
+    .slice(0, 80);
+};
+
+function extractUiLabels(nodes) {
+  if (!Array.isArray(nodes)) return [];
+  const out = [];
+  for (const n of nodes) {
+    const lbl = redactLabel(String(n?.text || n?.['content-desc'] || ''));
+    if (lbl) out.push(lbl);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function evaluateAndroidNodes(nodes) {
+  const list = Array.isArray(nodes) ? nodes : [];
+  const packages = [...new Set(list.map((n) => n?.package).filter(Boolean))];
+  const appPackages = packages.filter((p) => p !== 'com.android.systemui');
+  const xhsForeground = appPackages.includes('com.xingin.xhs');
+  const blocked = hasAuthOrRiskNode(list);
+  const uiLabels = extractUiLabels(list);
+  return {
+    xhsForeground,
+    blocked,
+    screenClear: list.length > 0 ? !blocked : null,
+    uiLabels,
+    packages: packages.slice(0, 5),
+  };
+}
+
+function waitAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason || new Error('ABORTED'));
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason || new Error('ABORTED'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function defaultAndroidProbe({ gateway, lease, device, signal, timeoutMs }) {
+  if (!gateway || !device?.serial) {
+    return { ok: false, screenClear: null, authOk: null, xhsForeground: false, note: 'GATEWAY_UNAVAILABLE', uiLabels: [] };
+  }
+  const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+  let xml = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const dumpRes = await gateway.execute(
+      lease,
+      { serial: device.serial, args: ['shell', "'uiautomator'", "'dump'", "'/sdcard/handygadgets-ui.xml'"] },
+      { signal: sig },
+    );
+    const dumpOut = String(dumpRes?.stdout || '');
+    if (!/ERROR|could not get idle|null root node/i.test(dumpOut)) {
+      const catRes = await gateway.execute(
+        lease,
+        { serial: device.serial, args: ['shell', "'cat'", "'/sdcard/handygadgets-ui.xml'"] },
+        { signal: sig },
+      );
+      xml = String(catRes?.stdout || '');
+      break;
+    }
+    if (attempt === 0) await waitAbortable(600, sig);
+  }
+  if (!xml) {
+    return { ok: false, screenClear: null, authOk: null, xhsForeground: false, note: 'UI_DUMP_UNAVAILABLE', uiLabels: [] };
+  }
+  const nodes = nodesFromXml(xml);
+  const ev = evaluateAndroidNodes(nodes);
+  return {
+    ok: true,
+    screenClear: ev.screenClear,
+    authOk: null,
+    xhsForeground: ev.xhsForeground,
+    blocked: ev.blocked,
+    note: ev.blocked ? 'auth_or_risk_visible' : (ev.xhsForeground ? 'xhs_screen_clear' : (ev.screenClear ? 'non_xhs_foreground' : 'empty_ui_tree')),
+    uiLabels: ev.uiLabels,
+  };
+}
+
+async function defaultWebProbe({ adapters, device, guard, signal, timeoutMs }) {
+  const adapter = adapters?.get(device.id);
+  if (!adapter || typeof adapter.resume !== 'function') {
+    return { ok: false, supported: false, screenClear: null, authOk: null, note: 'PROBE_UNSUPPORTED', uiLabels: [] };
+  }
+  const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+  try {
+    await adapter.resume({ guard, signal: sig });
+    return { ok: true, supported: true, screenClear: true, authOk: true, blocked: false, note: 'authenticated', uiLabels: [] };
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    const code = /^[A-Z][A-Z0-9_]{1,80}$/.test(err?.code || '') ? err.code : 'VERIFICATION_STILL_ACTIVE';
+    const isAuthBlock = /LOGIN|VERIFICATION|CAPTCHA|RESTRICT|BLOCK|AUTH/i.test(code);
+    return {
+      ok: true,
+      supported: true,
+      screenClear: isAuthBlock ? false : null,
+      authOk: false,
+      blocked: true,
+      note: code,
+      uiLabels: [],
+    };
+  }
+}
+
+class PostControlProbe {
+  constructor({
+    store,
+    gateway = null,
+    scheduler = null,
+    pacer = null,
+    androidProbe = null,
+    webProbe = null,
+    androidTimeoutMs = DEFAULT_ANDROID_TIMEOUT_MS,
+    webTimeoutMs = DEFAULT_WEB_TIMEOUT_MS,
+  }) {
+    this.store = store;
+    this.gateway = gateway;
+    this.scheduler = scheduler;
+    this.pacer = pacer;
+    this.androidProbe = androidProbe;
+    this.webProbe = webProbe;
+    this.androidTimeoutMs = androidTimeoutMs;
+    this.webTimeoutMs = webTimeoutMs;
+    this.inFlight = new Map();
+    this.closed = false;
+  }
+
+  pacingFor(deviceId) {
+    if (this.pacer) return this.pacer.view(deviceId);
+    return this.store.devicePacingSummary(deviceId);
+  }
+
+  recordProbeEvent(deviceId, fields) {
+    const payload = {
+      device_id: deviceId,
+      trigger: fields.trigger,
+      had_user_input: Boolean(fields.had_user_input),
+      screen_clear: fields.screen_clear === undefined ? null : fields.screen_clear,
+      auth_ok: fields.auth_ok === undefined ? null : fields.auth_ok,
+      action_taken: fields.action_taken,
+      note: fields.note ? String(fields.note).slice(0, 160) : null,
+      ui_labels: Array.isArray(fields.ui_labels) ? fields.ui_labels.slice(0, 20) : [],
+    };
+    this.store.event(null, 'device.post_control_probe', payload);
+    const row = this.store.db.prepare(
+      "SELECT seq,created FROM events WHERE type='device.post_control_probe' AND json_extract(payload,'$.device_id')=? ORDER BY seq DESC LIMIT 1",
+    ).get(deviceId);
+    return {
+      seq: row?.seq ?? null,
+      at: row?.created ?? this.store.now(),
+      trigger: payload.trigger,
+      had_user_input: payload.had_user_input,
+      screen_clear: payload.screen_clear,
+      auth_ok: payload.auth_ok,
+      action_taken: payload.action_taken,
+      note: payload.note,
+      ui_labels: payload.ui_labels,
+    };
+  }
+
+  async runReadOnlyProbe(device, lease, signal) {
+    const guard = () => {
+      if (this.closed || signal?.aborted) throw signal?.reason || problem('PROBE_ABORTED', 409);
+      this.store.assertLease(lease, { externalOnly: true });
+    };
+    if (device.kind === 'android') {
+      if (this.androidProbe) {
+        const res = await this.androidProbe({ device, lease, gateway: this.gateway, signal, guard });
+        if (Array.isArray(res?.nodes)) {
+          const ev = evaluateAndroidNodes(res.nodes);
+          return {
+            ok: res.ok !== false,
+            screenClear: ev.screenClear,
+            authOk: null,
+            xhsForeground: ev.xhsForeground,
+            blocked: ev.blocked,
+            note: res.note ?? (ev.blocked ? 'auth_or_risk_visible' : (ev.xhsForeground ? 'xhs_screen_clear' : (ev.screenClear ? 'non_xhs_foreground' : 'empty_ui_tree'))),
+            uiLabels: ev.uiLabels,
+          };
+        }
+        return {
+          ok: res?.ok !== false,
+          screenClear: res?.screen_clear ?? res?.screenClear ?? null,
+          authOk: null,
+          xhsForeground: Boolean(res?.xhs_foreground ?? res?.xhsForeground),
+          blocked: res?.blocked === true || (res?.screen_clear === false || res?.screenClear === false),
+          note: res?.note ?? null,
+          uiLabels: Array.isArray(res?.ui_labels || res?.uiLabels) ? (res.ui_labels || res.uiLabels).map(redactLabel).filter(Boolean).slice(0, 20) : [],
+        };
+      }
+      return await defaultAndroidProbe({ gateway: this.gateway, lease, device, signal, timeoutMs: this.androidTimeoutMs });
+    }
+    if (device.kind === 'web') {
+      if (this.webProbe) {
+        const res = await this.webProbe({ device, lease, adapters: this.scheduler?.worker?.adapters, signal, guard });
+        const authOk = res?.auth_ok ?? res?.authOk ?? null;
+        const screenClear = res?.screen_clear ?? res?.screenClear ?? authOk;
+        return {
+          ok: res?.ok !== false,
+          supported: res?.supported !== false,
+          screenClear,
+          authOk,
+          blocked: authOk === false || screenClear === false,
+          note: res?.note ?? (authOk === true ? 'authenticated' : null),
+          uiLabels: Array.isArray(res?.ui_labels || res?.uiLabels) ? (res.ui_labels || res.uiLabels).map(redactLabel).filter(Boolean).slice(0, 20) : [],
+        };
+      }
+      return await defaultWebProbe({
+        adapters: this.scheduler?.worker?.adapters,
+        device,
+        guard,
+        signal,
+        timeoutMs: this.webTimeoutMs,
+      });
+    }
+    return { ok: false, supported: false, screenClear: null, authOk: null, blocked: false, note: 'PROBE_UNSUPPORTED', uiLabels: [] };
+  }
+
+  // Non-blocking async post-control probe scheduled after releaseExternalLease().
+  schedulePostControl(deviceId, { trigger = 'lease_release', hadUserInput = false, releasedGeneration = null } = {}) {
+    if (this.closed || !hadUserInput) return null;
+    if (this.inFlight.has(deviceId)) return this.inFlight.get(deviceId).promise;
+    const controller = new AbortController();
+    const promise = (async () => {
+      // Yield one tick so the release HTTP response completes immediately and any immediate
+      // re-acquire by a human wins before the background probe starts.
+      await new Promise((r) => setImmediate(r));
+      if (this.closed || controller.signal.aborted) return null;
+      const dev = this.store.devices().find((d) => d.id === deviceId);
+      if (!dev || !['android', 'web'].includes(dev.kind)) return null;
+      if (dev.owner || dev.quarantined || this.store.hasActiveCommand(deviceId)) return null;
+      if (releasedGeneration !== null && dev.generation !== releasedGeneration) return null;
+      const faultEntries = Object.entries(dev.faults || {});
+      if (!faultEntries.length) return null;
+
+      let lease;
+      try {
+        lease = this.store.externalLease(deviceId, PROBE_OWNER, { control: dev.kind === 'web', probe: true });
+      } catch {
+        return null; // Another lease acquired first — abort cleanly without interfering.
+      }
+      try {
+        const res = await this.runReadOnlyProbe(dev, lease, controller.signal);
+        if (this.closed || controller.signal.aborted) return null;
+        this.store.assertLease(lease, { owner: PROBE_OWNER, externalOnly: true });
+        const latestDev = this.store.devices().find((d) => d.id === deviceId);
+        const latestFaults = Object.entries(latestDev?.faults || {});
+        if (!latestDev || !latestFaults.length) return null;
+
+        let actionTaken = 'probe_failed';
+        if (!res.ok) {
+          actionTaken = 'probe_failed';
+        } else if (dev.kind === 'web') {
+          if (res.authOk === true && res.screenClear === true) {
+            const canAutoClear = latestFaults.every(([, code]) => WEB_AUTO_CLEAR_FAULTS.has(code));
+            if (canAutoClear) {
+              this.store.clearPlatformFault(deviceId, {
+                clearAll: true,
+                setReady: true,
+                reason: 'post_control_verified',
+                confirmation: 'post_control_probe',
+                by: 'post_control_probe',
+              });
+              actionTaken = 'auto_cleared';
+            } else {
+              actionTaken = 'screen_clear_needs_confirm';
+            }
+          } else if (res.blocked || res.authOk === false) {
+            actionTaken = 'still_blocked';
+          } else {
+            actionTaken = 'probe_failed';
+          }
+        } else if (dev.kind === 'android') {
+          if (res.blocked || res.screenClear === false) {
+            actionTaken = 'still_blocked';
+          } else if (res.screenClear === true) {
+            const canAutoClear = res.xhsForeground && latestFaults.every(([, code]) => ANDROID_AUTO_CLEAR_FAULTS.has(code));
+            if (canAutoClear) {
+              this.store.clearPlatformFault(deviceId, {
+                clearAll: true,
+                reason: 'post_control_verified',
+                confirmation: 'post_control_probe',
+                by: 'post_control_probe',
+              });
+              actionTaken = 'auto_cleared';
+            } else {
+              actionTaken = 'screen_clear_needs_confirm';
+            }
+          } else {
+            actionTaken = 'probe_failed';
+          }
+        }
+        return this.recordProbeEvent(deviceId, {
+          trigger,
+          had_user_input: true,
+          screen_clear: res.screenClear,
+          auth_ok: res.authOk,
+          action_taken: actionTaken,
+          note: res.note,
+          ui_labels: res.uiLabels,
+        });
+      } catch {
+        if (!this.closed && !controller.signal.aborted) {
+          try {
+            return this.recordProbeEvent(deviceId, {
+              trigger,
+              had_user_input: true,
+              screen_clear: null,
+              auth_ok: null,
+              action_taken: 'probe_failed',
+              note: 'probe_error',
+              ui_labels: [],
+            });
+          } catch {}
+        }
+        return null;
+      } finally {
+        try { await this.gateway?.drain(lease); } catch {}
+        try { this.store.releaseExternal(lease, { reason: 'PROBE_DONE' }); } catch {}
+        try { this.gateway?.forgetReleased?.(lease); } catch {}
+      }
+    })();
+    const entry = { controller, promise };
+    this.inFlight.set(deviceId, entry);
+    promise.finally(() => {
+      if (this.inFlight.get(deviceId) === entry) this.inFlight.delete(deviceId);
+    }).catch(() => {});
+    return promise;
+  }
+
+  // Synchronous lease-free (or caller-leased) probe-backed recovery for POST /v1/devices/:id/probe-recover.
+  async manualProbeRecover(deviceId, { platform = null, confirmed = false, lease = null, scope = 'pipeline' } = {}) {
+    if (platform !== null && !PLATFORMS.includes(platform)) throw problem('INVALID_PLATFORM', 400);
+    const existing = this.store.devices().find((d) => d.id === deviceId);
+    if (!existing) throw problem('DEVICE_NOT_FOUND', 404);
+
+    // If a background post-control probe is running on this device, cancel & wait briefly before probing.
+    if (existing.owner === PROBE_OWNER) {
+      await this.cancel(deviceId);
+    }
+
+    const device = this.store.devices().find((d) => d.id === deviceId);
+    let activeLease = null;
+    let ownsLease = false;
+    if (lease) {
+      if (typeof lease !== 'object' || Array.isArray(lease) || lease.device_id !== deviceId) throw problem('INVALID_DEVICE_LEASE', 400);
+      const held = this.store.assertLease(lease, { externalOnly: true });
+      if (!held.owner.startsWith('external:' + scope + ':')) throw problem('LEASE_NOT_OWNED', 403);
+      activeLease = lease;
+      try { this.store.recordExternalActivity(lease, { userInput: false }); } catch {}
+    } else {
+      if (device.owner || this.store.hasActiveCommand(deviceId)) {
+        return {
+          status: 409,
+          body: { error: { code: 'DEVICE_BUSY', scope: 'service' }, probe: null, pacing: this.pacingFor(deviceId) },
+        };
+      }
+      activeLease = this.store.externalLease(deviceId, PROBE_OWNER, { control: device.kind === 'web', probe: true });
+      ownsLease = true;
+    }
+
+    const controller = new AbortController();
+    const entry = { controller, promise: null };
+    if (ownsLease) this.inFlight.set(deviceId, entry);
+
+    try {
+      let res;
+      try {
+        res = await this.runReadOnlyProbe(device, activeLease, controller.signal);
+      } catch (err) {
+        const code = /^[A-Z][A-Z0-9_]{1,80}$/.test(err?.code || '') ? err.code : 'PROBE_FAILED';
+        res = { ok: false, supported: true, screenClear: null, authOk: null, blocked: false, note: code, uiLabels: [] };
+      }
+
+      if (!confirmed) {
+        const actionTaken = !res.ok
+          ? 'probe_failed'
+          : (res.blocked || res.screenClear === false || res.authOk === false)
+            ? 'still_blocked'
+            : 'probe_only';
+        const probe = this.recordProbeEvent(deviceId, {
+          trigger: 'manual_probe',
+          had_user_input: false,
+          screen_clear: res.screenClear,
+          auth_ok: res.authOk,
+          action_taken: actionTaken,
+          note: res.note,
+          ui_labels: res.uiLabels,
+        });
+        return {
+          status: 200,
+          body: { ok: true, recovered: false, probe, pacing: this.pacingFor(deviceId) },
+        };
+      }
+
+      // confirmed === true: enforce read-only verification gates before clearing!
+      if (device.kind === 'web' && res.supported !== false && (res.authOk === false || res.blocked)) {
+        const probe = this.recordProbeEvent(deviceId, {
+          trigger: 'manual_probe',
+          had_user_input: false,
+          screen_clear: res.screenClear ?? false,
+          auth_ok: false,
+          action_taken: 'still_blocked',
+          note: res.note || 'VERIFICATION_STILL_ACTIVE',
+          ui_labels: res.uiLabels,
+        });
+        return {
+          status: 409,
+          body: {
+            error: { code: 'VERIFICATION_STILL_ACTIVE', scope: 'device' },
+            probe,
+            pacing: this.pacingFor(deviceId),
+          },
+        };
+      }
+
+      if (device.kind === 'android' && (res.blocked || res.screenClear === false)) {
+        const probe = this.recordProbeEvent(deviceId, {
+          trigger: 'manual_probe',
+          had_user_input: false,
+          screen_clear: false,
+          auth_ok: null,
+          action_taken: 'still_blocked',
+          note: res.note || 'SCREEN_STILL_BLOCKED',
+          ui_labels: res.uiLabels,
+        });
+        return {
+          status: 409,
+          body: {
+            error: { code: 'SCREEN_STILL_BLOCKED', scope: 'device' },
+            probe,
+            pacing: this.pacingFor(deviceId),
+          },
+        };
+      }
+
+      // Clear faults, unquarantine, set health='ready', sync accounts.auth_state='valid',
+      // emit device.recovered FIRST, then record device.post_control_probe AFTER it so
+      // last_probe reflects the fresh recovery verification. NEVER touch brake_until!
+      this.store.clearPlatformFault(deviceId, {
+        platform,
+        clearAll: platform === null,
+        clearQuarantine: true,
+        setReady: true,
+        reason: 'console_probe_recover',
+        confirmation: 'operator',
+        by: 'console_probe_recover',
+      });
+      this.gateway?.recoveryFaults?.delete(deviceId);
+      const probe = this.recordProbeEvent(deviceId, {
+        trigger: 'manual_probe',
+        had_user_input: false,
+        screen_clear: res.screenClear,
+        auth_ok: res.authOk,
+        action_taken: 'manual_recovered',
+        note: res.note,
+        ui_labels: res.uiLabels,
+      });
+      return {
+        status: 200,
+        body: { ok: true, recovered: true, probe, pacing: this.pacingFor(deviceId) },
+      };
+    } finally {
+      if (ownsLease) {
+        try { await this.gateway?.drain(activeLease); } catch {}
+        try { this.store.releaseExternal(activeLease, { reason: 'PROBE_DONE' }); } catch {}
+        try { this.gateway?.forgetReleased?.(activeLease); } catch {}
+        if (this.inFlight.get(deviceId) === entry) this.inFlight.delete(deviceId);
+      }
+    }
+  }
+
+  async cancel(deviceId) {
+    const entry = this.inFlight.get(deviceId);
+    if (!entry) return;
+    entry.controller.abort(problem('PROBE_CANCELLED', 409));
+    if (entry.promise) await entry.promise.catch(() => {});
+  }
+
+  async close() {
+    this.closed = true;
+    const tasks = [];
+    for (const entry of this.inFlight.values()) {
+      entry.controller.abort(problem('SERVICE_CLOSING', 409));
+      if (entry.promise) tasks.push(entry.promise.catch(() => {}));
+    }
+    await Promise.allSettled(tasks);
+  }
+}
+
+module.exports = {
+  PostControlProbe,
+  PROBE_OWNER,
+  WEB_AUTO_CLEAR_FAULTS,
+  ANDROID_AUTO_CLEAR_FAULTS,
+  evaluateAndroidNodes,
+  extractUiLabels,
+};

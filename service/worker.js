@@ -96,7 +96,7 @@ class LocalWorker {
         if(['pausing','cancelling'].includes(r.state))this.store.stopped(claim);
         else if(this.closing && e.code==='STOP_REQUESTED')this.store.yield(claim);
         else {const d=e.diagnostics&&typeof e.diagnostics==='object'?e.diagnostics:null;
-          const cleanStr=(v,n=200)=>typeof v==='string'&&v.trim()?v.trim().replace(/(Bearer\s+|(?:xsec_token|token|password|secret|cookie)\s*[=:]\s*)[^\s&;,"']+/gi,'$1<redacted>').slice(0,n):null;
+          const cleanStr=(v,n=200)=>typeof v==='string'&&v.trim()?v.trim().replace(/(Bearer\s+|(?:xsec_token|token|password|secret|cookie|authorization)\s*[=:]\s*)[^\s&;,"']+/gi,'$1<redacted>').slice(0,n):null;
           const diag={};
           if(d){
             if(['configuration','attachment','capture','foreground','host','activity','navigation','session','read','parse','api','worker','proxy'].includes(d.stage))diag.stage=d.stage;
@@ -106,6 +106,16 @@ class LocalWorker {
             const detail=cleanStr(d.detail||d.message||d.error,240);if(detail)diag.detail=detail;
             for(const k of ['elapsed_ms','browser_launches','browser_restarts','network_retries','deadline_ms','budget_ms','http_status']){
               if(typeof d[k]==='number'&&Number.isFinite(d[k]))diag[k]=Math.round(d[k]);
+            }
+            if(typeof d.biz_code==='number'&&Number.isFinite(d.biz_code))diag.biz_code=Math.round(d.biz_code);
+            else if(typeof d.biz_code==='string'&&/^[A-Za-z0-9_.:-]{1,32}$/.test(d.biz_code.trim()))diag.biz_code=d.biz_code.trim();
+            if(Array.isArray(d.ui_labels)){
+              const labels=d.ui_labels.map(s=>cleanStr(s,80)).filter(Boolean).slice(0,20);
+              if(labels.length)diag.ui_labels=labels;
+            }
+            if(Array.isArray(d.ui_packages)){
+              const pkgs=d.ui_packages.map(s=>typeof s==='string'&&/^[A-Za-z0-9_.-]{1,80}$/.test(s.trim())?s.trim():null).filter(Boolean).slice(0,5);
+              if(pkgs.length)diag.ui_packages=pkgs;
             }
             if(typeof d.page_url==='string'&&d.page_url.trim()){
               try{const u=new URL(d.page_url);diag.page_url_path=(u.origin+u.pathname).slice(0,180);}catch{const s=cleanStr(d.page_url.split('?')[0],180);if(s)diag.page_url_path=s;}

@@ -388,7 +388,11 @@ class PhoneConsumer {
    if(error.scope==='platform')try{
     const nodes=await Promise.race([adb.ui(),new Promise((_,reject)=>setTimeout(()=>reject(new Error('UI_TIMEOUT')),8000))]);
     const screen={ui_labels:nodes.map(n=>String(n.text||n['content-desc']||'').trim()).filter(Boolean).slice(0,30),ui_packages:[...new Set(nodes.map(n=>n.package).filter(Boolean))]};
-    error.diagnostics={...(error.diagnostics||{}),...screen};adb.logIncident({kind:'platform_signal',code:error.code,...(error.altered||{}),...screen});
+    error.diagnostics={...(error.diagnostics||{}),...screen};
+    const extraDiag={};
+    if(Number.isInteger(error.diagnostics?.http_status))extraDiag.http_status=error.diagnostics.http_status;
+    if(error.diagnostics?.biz_code!==undefined&&error.diagnostics?.biz_code!==null)extraDiag.biz_code=error.diagnostics.biz_code;
+    adb.logIncident({kind:'platform_signal',code:error.code,...(error.altered||{}),...extraDiag,...screen});
    }catch{}
    throw error;}
   finally{

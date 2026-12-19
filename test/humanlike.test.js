@@ -299,10 +299,10 @@ test('an XHS notice with one "Got it" is acknowledged and its text recorded',asy
  assert.deepEqual(f.incidents[0].labels,['New feature','You can now pin notes','Got it']);
 });
 
-test('a risk notice is acknowledged, recorded and stops collection as a restriction',async()=>{
+test('a risk notice is recorded and stops collection BEFORE tapping (Red-Line #1)',async()=>{
  const f=fakeAdb([screen(['账号异常提醒','检测到你的账号操作频繁','知道了']),screen(['笔记','粉丝'])]);
  await assert.rejects(new XhsNavigation(f.adb,{guard:()=>{}}).ui(),{code:'XHS_ACCESS_RESTRICTED'});
- assert.deepEqual(f.commands,[['tap','知道了']]);
+ assert.deepEqual(f.commands,[]);
  assert.ok(f.incidents[0].labels.includes('检测到你的账号操作频繁'));
 });
 

@@ -62,8 +62,18 @@ def is_nps_questionnaire(row):
 def verify_payload(operation, values, wire, contract, *, verified_identity=None):
     """Retain native HTTP/business success and entity validation."""
     body = wire.get('body')
-    if wire.get('status') in {401, 403, 461, 471} or (isinstance(body, dict) and body.get('code') == 300011):
-        raise CaptureError('LOGIN_OR_VERIFICATION_REQUIRED')
+    http_status = wire.get('status')
+    biz_code = body.get('code') if isinstance(body, dict) else None
+    if http_status in {401, 403, 461, 471} or biz_code == 300011:
+        diag = {}
+        if isinstance(http_status, int) and not isinstance(http_status, bool):
+            diag['http_status'] = http_status
+        if isinstance(biz_code, (int, str)) and not isinstance(biz_code, bool):
+            diag['biz_code'] = biz_code
+        err = CaptureError('LOGIN_OR_VERIFICATION_REQUIRED', diag or None)
+        err.http_status = diag.get('http_status')
+        err.biz_code = diag.get('biz_code')
+        raise err
     if not isinstance(body, dict) or wire.get('status') != 200 or body.get(contract.get('success_code_key','code')) != 0 or body.get('success') is not True:
         raise CaptureError('NATIVE_API_BUSINESS_FAILURE')
     if wire.get('at_peek_limit'):

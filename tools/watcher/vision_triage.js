@@ -28,7 +28,8 @@ const CLASSES = new Set([
 
 // Permanent Red Line #1 code guards: NEVER tap when security/auth/risk text is on screen
 // or when the suggested button would grant permissions, install updates, log in, or pay.
-const FORBIDDEN_SCREEN_RE = /安全验证|安全限制|拖动滑块|拼图验证|图形验证|短信验证|输入验证码|验证码|手机号登录|扫码登录|账号异常|账号违规|账号封禁|操作频繁|访问频繁|请完成验证|slide to verify|security check|captcha|verification code|log ?in to|sign ?in to|account (?:restricted|suspended|banned)|unusual activity/i;
+const FORBIDDEN_SCREEN_RE = /安全验证|安全限制|拖动滑块|拼图验证|图形验证|短信验证|输入验证码|验证码|手机号登录|扫码登录|请先登录|账号(?:异常|违规|封禁|已退出登录|下线提示)|操作频繁|访问频繁|请完成验证|slide to verify|security check|security restrictions?|captcha|verification code|log ?in to|sign ?in to|please (?:log ?in|sign ?in)|logged out|account (?:restricted|suspended|banned|abnormal)|switch account|unusual activity|보안 인증|인증 코드/i;
+const BARE_AUTH_BTN_RE = /^(?:log ?in|sign ?in|登录|立即登录|登录\/注册|注册\/登录|로그인)$/i;
 const FORBIDDEN_BUTTON_RE = /立即安装|立即升级|立即更新|去更新|去升级|下载更新|开启通知|去开启|去设置|允许|始终允许|仅使用期间允许|同意并继续|同意|去评分|立即登录|登录|注册|验证|去验证|支付|付款|购买|充值|确认付款|install|update now|upgrade|turn on|allow|enable|agree|accept|settings|rate now|log ?in|sign ?in|verify|pay now|buy|purchase/i;
 const SAFE_DISMISS_RE = /^(?:知道了|我知道了|好的|取消|关闭|跳过|暂不|以后再说|稍后再说|暂不更新|暂不升级|暂不开启|不再提示|不用了|下次再说|残忍拒绝|先不|不了|Got it|OK|Ok|Cancel|Close|Skip|Not now|No thanks|No, thanks|Dismiss|Later|Maybe later|Don't show again|확인|알겠어요|취소|닫기|나중에|다시 보지 않기|건너뛰기)$/i;
 const FEED_CARD_RE = /^(?:笔记|视频|图文|图片|Note|Video|Image|Photo|Post)(?:[,，]|\s{2,})[\s\S]+(?:来自|from )/i;
@@ -64,7 +65,7 @@ function hasAuthOrRiskNode(nodes) {
     if (!lbl) continue;
     // Ignore ordinary feed cards whose titles might mention words like "login" or "异常"
     if (FEED_CARD_RE.test(lbl)) continue;
-    if (lbl.length <= 120 && FORBIDDEN_SCREEN_RE.test(lbl)) return true;
+    if (lbl.length <= 120 && (FORBIDDEN_SCREEN_RE.test(lbl) || BARE_AUTH_BTN_RE.test(lbl))) return true;
   }
   return false;
 }

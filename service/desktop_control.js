@@ -46,12 +46,12 @@ class DesktopControl {
   if(!web.length||web.some(d=>!leases.some(l=>l.device_id===d.id)))throw Error('ALL_WEB_LEASES_REQUIRED');
   for(const lease of leases){const row=this.store.assertLease(lease,{externalOnly:true});if(!row.owner.startsWith('external:'+this.scope+':'))throw Error('LEASE_NOT_OWNED');const d=web.find(d=>d.id===lease.device_id);if(!d||d.quarantined)throw Error('DEVICE_UNAVAILABLE');}
  }
- touchByLease(lease){
+ touchByLease(lease,{userInput=false}={}){
   const active=this.active;
   if(!active||active.stopping||!lease)return false;
   if(!active.leases.some(l=>l.token===lease.token&&l.generation===lease.generation))return false;
   active.lastActivityAt=this.store.now();
-  for(const l of active.leases){try{this.store.recordExternalActivity(l);}catch{}}
+  for(const l of active.leases){try{this.store.recordExternalActivity(l,{userInput});}catch{}}
   return true;
  }
  async releaseIdleLeases(leases,idleMs){
@@ -65,7 +65,7 @@ class DesktopControl {
  attach(server){
   this.server=server;
   server.retireDesktopControl=(lease,opts)=>this.retire(lease,opts);
-  server.touchDesktopControl=lease=>this.touchByLease(lease);
+  server.touchDesktopControl=(lease,opts)=>this.touchByLease(lease,opts);
   this.wss=new WebSocketServer({noServer:true,maxPayload:1024*1024,handleProtocols:p=>p.has('binary')?'binary':false});
   server.on('upgrade',(req,socket,head)=>{
    if(req.url!=='/v1/desktop/socket')return socket.destroy();
@@ -108,7 +108,7 @@ class DesktopControl {
      try{this.assert(leases);}catch{for(const l of leases)this.store.quarantine(l.device_id,'CONTROL_LEASE_LOST');close();}
     },100);timer.unref();
     tcp.on('data',data=>{if(!active.stopping&&ws.readyState===1&&ws.bufferedAmount<8*1024*1024)ws.send(data);else close();});tcp.on('error',()=>close());tcp.on('close',()=>close());
-    ws.on('message',(data,binary)=>{try{if(active.stopping)return;this.assert(leases);if(!binary||tcp.writableLength>1024*1024)throw Error();if(isRfbUserActivity(data)){active.lastActivityAt=this.store.now();for(const l of leases){try{this.store.recordExternalActivity(l);}catch{}}}tcp.write(data);}catch{close();}});ws.on('close',()=>close());ws.on('error',()=>close());
+    ws.on('message',(data,binary)=>{try{if(active.stopping)return;this.assert(leases);if(!binary||tcp.writableLength>1024*1024)throw Error();if(isRfbUserActivity(data)){active.lastActivityAt=this.store.now();for(const l of leases){try{this.store.recordExternalActivity(l,{userInput:true});}catch{}}}tcp.write(data);}catch{close();}});ws.on('close',()=>close());ws.on('error',()=>close());
    });
   });
  }

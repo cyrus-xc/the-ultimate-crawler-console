@@ -56,9 +56,16 @@ class PhoneRecoveryLog {
       AND (type!='lease.expired' OR request_id IS NULL) ORDER BY seq DESC LIMIT 50`).all(device.id,device.id);
     const history = rows.map(row => {
       const p = JSON.parse(row.payload);
+      const diag = p.diagnostics && typeof p.diagnostics === 'object' ? p.diagnostics : null;
+      const ui_labels = Array.isArray(p.ui_labels) ? p.ui_labels : (Array.isArray(diag?.ui_labels) ? diag.ui_labels : undefined);
+      const http_status = p.http_status ?? diag?.http_status;
+      const biz_code = p.biz_code ?? diag?.biz_code;
       return {seq:row.seq, at:row.created, type:row.type, code:p.code || p.reason ||
         (row.type==='lease.expired'?'LEASE_EXPIRED':row.type==='device.presence'?p.health:null),
-        manual:p.manual, attempt:p.attempt, next_retry_at:p.next_retry_at};
+        manual:p.manual, attempt:p.attempt, next_retry_at:p.next_retry_at,
+        ...(ui_labels?.length ? {ui_labels} : {}),
+        ...(http_status !== undefined && http_status !== null ? {http_status} : {}),
+        ...(biz_code !== undefined && biz_code !== null ? {biz_code} : {})};
     });
     return {reason:schedule?.reason || device.last_error || Object.values(device.faults)[0] ||
       (device.connection_state==='unauthorized'?'ADB_AUTHORIZATION_REQUIRED':device.connection_state==='offline'?'PHONE_OFFLINE':device.health==='disconnected'?'PHONE_NOT_DETECTED':device.health),

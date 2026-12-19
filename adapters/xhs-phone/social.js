@@ -39,7 +39,7 @@ const sameName=(a,b)=>String(a||'').replace(/\s+/g,' ').trim()===String(b||'').r
 
 // ---- platform signals -------------------------------------------------------
 // Shown by XHS itself; the transport already stops on login/verification.
-const DENIED=/访问已被限制|检测到异常访问|安全验证|验证码|请先登录|账号已退出登录|Access (?:is )?restricted|unusual (?:access|activity)|Security verification|Verification code|Please log ?in|logged out/i;
+const DENIED=/访问已被限制|检测到异常访问|安全验证|验证码|请先登录|账号已退出登录|Access (?:is )?restricted|unusual (?:access|activity)|Security (?:verification|restrictions?)|Account abnormal|Switch account|Verification code|Please log ?in|logged out/i;
 // Feedback right after our own follow/send/publish tap. Checked only on short
 // labels at that moment, so a note's body text cannot brake the account.
 const ACTION_RISK=/操作(?:过于|太)?频繁|频繁操作|账号(?:存在)?异常|功能(?:暂时)?(?:已)?(?:被)?限制|已被限制|禁言|违反社区|社区规范|暂时无法(?:关注|私信|发送|发布)|关注(?:已)?达(?:到)?上限|今日关注|发送过于频繁/;

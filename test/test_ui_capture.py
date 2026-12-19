@@ -345,3 +345,19 @@ class CommentResponseSequenceTests(unittest.TestCase):
         session=Session();capture=UiResponseCapture(session,clock_ms=lambda:2)
         with self.assertRaisesRegex(CaptureError,'NATIVE_COMMENT_IDENTITY_MISMATCH'):
             capture.read('comments',{**CONTRACT,'path':'/comments'},{'note_id':N},lambda:session.scripts[-1].emit(self.packet('b'*24)),timeout=.005)
+
+    def test_login_or_verification_preserves_http_status_and_biz_code(self):
+        from ui_capture import verify_payload
+        with self.assertRaises(CaptureError) as ctx_461:
+            verify_payload('image_detail', {'note_id': 'n1'}, {'status': 461, 'body': {'code': 300011, 'success': False}}, {'success_code_key': 'code'})
+        self.assertEqual(str(ctx_461.exception), 'LOGIN_OR_VERIFICATION_REQUIRED')
+        self.assertEqual(ctx_461.exception.diagnostics, {'http_status': 461, 'biz_code': 300011})
+        self.assertEqual(ctx_461.exception.http_status, 461)
+        self.assertEqual(ctx_461.exception.biz_code, 300011)
+
+        with self.assertRaises(CaptureError) as ctx_401:
+            verify_payload('user_info', {'query': {'user_id': 'u1'}}, {'status': 401, 'body': {}}, {'success_code_key': 'code'})
+        self.assertEqual(str(ctx_401.exception), 'LOGIN_OR_VERIFICATION_REQUIRED')
+        self.assertEqual(ctx_401.exception.diagnostics, {'http_status': 401})
+        self.assertEqual(ctx_401.exception.http_status, 401)
+        self.assertIsNone(ctx_401.exception.biz_code)
