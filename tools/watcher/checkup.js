@@ -25,6 +25,7 @@ const RETRY=30*MIN;          // how long a check waits for the model before it g
 const QUEUE_DEADLINE_WINDOW=6*HOUR;
 const QUEUE_DEADLINE_MIN=Number(process.env.CHECKUP_QUEUE_DEADLINE_MIN)>0?Number(process.env.CHECKUP_QUEUE_DEADLINE_MIN):6;
 const AUDIT_STALE_MS=8*HOUR;
+const EXTERNAL_LEASE_STUCK_MS=Number(process.env.CHECKUP_EXTERNAL_LEASE_STUCK_MS)>0?Number(process.env.CHECKUP_EXTERNAL_LEASE_STUCK_MS):30*MIN;
 // The crawler knows no other repository (test/repository-boundary): the audit file path
 // is operator configuration (UNIFIED_AUDIT_FILE in ~/.config/crawler-watcher.env); unset = off.
 const SERVICES={'ultimate-crawler.service':'the crawler itself','local-llm-proxy.service':'the local Qwen LLM proxy'};
@@ -286,6 +287,80 @@ function unitFindings(units,from,now){
  return out;
 }
 
+// External console leases held continuously past warning threshold while queue
+// work is blocked with waiting_resources / DEVICES_BUSY.
+function stuckExternalLeaseFindings(db,now,thresholdMs=EXTERNAL_LEASE_STUCK_MS){
+ if(!(thresholdMs>0))return [];
+ let leases=[];
+ try{
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leases'").get())return [];
+  leases=db.prepare("SELECT device_id,token,owner,generation,expires FROM leases WHERE owner LIKE 'external:%' AND attempt_id IS NULL AND expires>?").all(now);
+ }catch{return [];}
+ if(!leases.length)return [];
+ let waiting=[];
+ try{
+  waiting=db.prepare("SELECT json_extract(payload,'$.platform') platform,count(*) n FROM requests WHERE state='waiting_resources' AND reason='DEVICES_BUSY' GROUP BY 1").all();
+ }catch{return [];}
+ const totalBusy=waiting.reduce((s,r)=>s+Number(r.n||0),0);
+ if(!totalBusy)return [];
+ const hasActivityTable=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lease_activity'").get());
+ const hasEventsTable=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").get());
+ const devRows=new Map();
+ try{
+  for(const d of db.prepare('SELECT id,capabilities FROM devices').all()){
+   const caps=parse(d.capabilities)||[];
+   devRows.set(d.id,new Set(caps.map(c=>c?.platform).filter(Boolean)));
+  }
+ }catch{}
+ const out=[];
+ for(const l of leases){
+  let acquiredAt=null,lastActivityAt=null;
+  if(hasActivityTable){
+   try{
+    const act=db.prepare('SELECT acquired_at,last_activity_at FROM lease_activity WHERE token=?').get(l.token);
+    if(act&&Number.isFinite(act.acquired_at))acquiredAt=act.acquired_at;
+    if(act&&Number.isFinite(act.last_activity_at))lastActivityAt=act.last_activity_at;
+   }catch{}
+  }
+  if(!acquiredAt&&hasEventsTable){
+   try{
+    const ev=db.prepare("SELECT max(created) at FROM events WHERE type='lease.acquired' AND json_extract(payload,'$.device_id')=? AND json_extract(payload,'$.generation')=?").get(l.device_id,l.generation)
+     ||db.prepare("SELECT max(created) at FROM events WHERE type='lease.acquired' AND json_extract(payload,'$.device_id')=? AND json_extract(payload,'$.owner')=?").get(l.device_id,l.owner);
+    if(ev&&Number.isFinite(ev.at))acquiredAt=ev.at;
+   }catch{}
+  }
+  if(!acquiredAt)continue;
+  const heldMs=Math.max(0,now-acquiredAt);
+  if(heldMs<=thresholdMs)continue;
+  const plats=devRows.get(l.device_id);
+  const matched=plats&&plats.size?waiting.filter(w=>plats.has(w.platform)):waiting;
+  const waitingCount=matched.reduce((s,r)=>s+Number(r.n||0),0);
+  if(!waitingCount)continue;
+  const heldMin=Math.floor(heldMs/MIN);
+  const idleMin=lastActivityAt?Math.floor(Math.max(0,now-lastActivityAt)/MIN):null;
+  const idlePart=idleMin!==null?` (idle ${idleMin} min)`:'';
+  const matchedPlatforms=matched.map(r=>r.platform).filter(Boolean);
+  out.push({
+   key:'external_lease:'+l.device_id,
+   must:true,
+   lasting:true,
+   kind:'external_lease_stuck',
+   device:l.device_id,
+   what:`${nameOf(l.device_id)} has been held continuously by external lease ${l.owner} for ${heldMin} min${idlePart} while ${waitingCount} request(s) are waiting_resources (DEVICES_BUSY) — release the console session if idle`,
+   numbers:{
+    device_id:l.device_id,
+    owner:l.owner,
+    held_minutes:heldMin,
+    idle_minutes:idleMin,
+    threshold_minutes:Math.round(thresholdMs/MIN),
+    waiting_busy_requests:waitingCount,
+    platforms:matchedPlatforms,
+   },
+  });
+ }
+ return out;
+}
+
 // Units that waited in the queue past their deadline (no device could take them),
 // grouped by platform: a capacity problem no attempt row ever shows.
 function queueDeadlineFindings(db,now,min=QUEUE_DEADLINE_MIN){
@@ -343,7 +418,7 @@ function gather(db,{now,from,units=null,orchestratorJournal=null,audit=null}){
  const findings=[...unitFindings(units,from,now)],devices={};
  const orchBreak=orchestratorFinding(orchestratorJournal,windowHours);
  if(orchBreak)findings.push(orchBreak);
- findings.push(...queueDeadlineFindings(db,now),...auditFindings(audit,now));
+ findings.push(...queueDeadlineFindings(db,now),...stuckExternalLeaseFindings(db,now),...auditFindings(audit,now));
  const all=db.prepare('SELECT id,kind,health,quarantined,faults FROM devices').all();
  for(const d of all){
   const own=rows.filter(r=>r.device===d.id),win=own.filter(r=>r.at>from),last=own.at(-1);
@@ -440,6 +515,7 @@ function deviceOfKey(key,told={},facts={}){
  const k=String(key||'');
  let m=k.match(/^(?:web|headless):(.+)$/);if(m)return m[1];
  m=k.match(/^fault:(.+):[^:]+$/);if(m)return m[1];
+ m=k.match(/^external_lease:(.+)$/);if(m)return m[1];
  m=k.match(/^account:(.+)$/);if(m){const acc=facts.accounts?.[m[1]];if(acc?.device)return acc.device;}
  if(told.device)return told.device;
  return null;
@@ -560,5 +636,5 @@ class Checkup {
  // What the model kept for the daily summary instead of telling at once.
  notes(since){return Object.values(this.state.notes).filter(n=>n.at>=since).map(n=>n.what);}
 }
-module.exports={Checkup,gather,prompt,parseDecision,parseUnits,unitFindings,queueDeadlineFindings,auditFindings,readAuditFile,deviceOfKey,AUX_JOBS,readUnits,classifyJobJournal,readJobJournal,restartSystemdUnit,inspectOrchestratorJournal,orchestratorFinding,V2_SERVICES,TIMERS,JOBS,LEGACY_JOB_TO_TIMER,SOURCING_JOBS,ORCHESTRATOR_UNIT,EVERY};
+module.exports={Checkup,gather,prompt,parseDecision,parseUnits,unitFindings,queueDeadlineFindings,stuckExternalLeaseFindings,EXTERNAL_LEASE_STUCK_MS,auditFindings,readAuditFile,deviceOfKey,AUX_JOBS,readUnits,classifyJobJournal,readJobJournal,restartSystemdUnit,inspectOrchestratorJournal,orchestratorFinding,V2_SERVICES,TIMERS,JOBS,LEGACY_JOB_TO_TIMER,SOURCING_JOBS,ORCHESTRATOR_UNIT,EVERY};
 

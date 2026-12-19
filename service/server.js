@@ -32,17 +32,36 @@ function restoreModeIn(store,id,before){
  if(left!==null&&left<=0)return store.modes.set(id,{mode:'mixed'});
  return store.modes.set(id,{mode:before.mode,projects:before.projects,topics:before.topics,...(left?{hours:left}:{})});
 }
-function createServer({store,token,scope='pipeline',gateway=null,inventory=null,scheduler=null,barrier=null,displays=null,provisioner=null,connectionRecovery=null,warmup=null,pacer=null,webActivity=null,buildInfo=readBuildInfo(),phoneUtility=require('./phone_utilities').phoneUtility,linkUtility=require('./phone_utilities').linkUtility}) {
+function createServer({store,token,scope='pipeline',gateway=null,inventory=null,scheduler=null,barrier=null,displays=null,provisioner=null,connectionRecovery=null,warmup=null,pacer=null,webActivity=null,idleSweepMs=5000,buildInfo=readBuildInfo(),phoneUtility=require('./phone_utilities').phoneUtility,linkUtility=require('./phone_utilities').linkUtility}) {
   if(typeof token!=='string'||token.length<32)throw problem('SERVICE_TOKEN_REQUIRED',500);
   const discovery=new (require('./discovery_sessions').DiscoverySessions)({store,adapters:scheduler?.worker?.adapters||new Map(),gateway,pacer,yieldWarmup:warmup?id=>warmup.yieldDevice(id):null});
   const restoreMode=(id,before)=>{try{restoreModeIn(store,id,before);}catch{}};
-  const desktopActions=new Map(),loginUploads=new Map(),phoneActions=new Map(),loginQrs=new Map(),preempted=new Map();
+  const desktopActions=new Map(),loginUploads=new Map(),phoneActions=new Map(),loginQrs=new Map(),preempted=new Map(),releasingLeases=new Map();
+  const touchActivity=lease=>{try{store.recordExternalActivity(lease);}catch{}server?.touchDesktopControl?.(lease);};
+  const releaseExternalLease=(lease,{reason=null,idleMs=null}={})=>{
+    if(releasingLeases.has(lease.token))return releasingLeases.get(lease.token);
+    const run=(async()=>{
+      await drainPhone(lease);await server.retireDesktopControl?.(lease,{reason});await drainDesktop(lease);
+      if(loginUploads.has(lease.token)){await require('./login_qr').removeLoginQr(gateway,lease);loginUploads.delete(lease.token);}
+      if(gateway?.retire)await gateway.retire(lease);else await gateway?.cancel(lease);await gateway?.drain(lease);
+      let released;
+      try{released=store.releaseExternal(lease,{reason,idleMs});}
+      catch(err){if(reason==='IDLE_TIMEOUT'&&err?.code==='LEASE_LOST')released={released:true,reason};else throw err;}
+      gateway?.forgetReleased?.(lease);
+      const held=preempted.get(lease.token);if(held){preempted.delete(lease.token);restoreMode(held.device_id,held.before);}
+      return released;
+    })();
+    releasingLeases.set(lease.token,run);
+    run.finally(()=>{if(releasingLeases.get(lease.token)===run)releasingLeases.delete(lease.token);}).catch(()=>{});
+    return run;
+  };
   const drainPhone=async lease=>{const action=phoneActions.get(lease.token);if(action){action.controller.abort(problem('STOP_REQUESTED',409));await action.promise.catch(()=>{});}};
   const drainDesktop=async lease=>{const active=desktopActions.get(lease.token);if(active){await active.adapter.close();await active.promise.catch(()=>{});}};
   const webDevice=id=>typeof id==='string'&&store.devices().some(d=>d.id===id&&d.kind==='web');
   const webPlatform=id=>({xhs:'xiaohongshu'})[String(id).split(':')[1]]||String(id).split(':')[1];
   const desktopAction=async(lease,action)=>{
     const held=store.assertLease(lease,{externalOnly:true});if(!held.owner.startsWith('external:'+scope+':'))throw problem('LEASE_NOT_OWNED',403);
+    touchActivity(lease);
     const adapter=scheduler?.worker?.adapters?.get(lease.device_id);if(!adapter?.[action])throw problem('DESKTOP_UNAVAILABLE',503);
     if(desktopActions.has(lease.token))throw problem('DEVICE_BUSY',409);
     const controller=new AbortController();const guard=()=>{if(controller.signal.aborted)throw controller.signal.reason;store.assertLease(lease,{externalOnly:true});};
@@ -231,10 +250,12 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
       }
       if(['/v1/device-provision/chrome','/v1/device-provision/chrome-export'].includes(url.pathname)&&req.method==='POST'){
         if(!provisioner)throw problem('PHONE_PROVISIONING_DISABLED',503);const input=await body(req);const held=store.assertLease(input.lease,{externalOnly:true});if(!held.owner.startsWith('external:'+scope+':'))throw problem('LEASE_NOT_OWNED',403);
+        touchActivity(input.lease);
         return send(200,await provisioner[url.pathname.endsWith('chrome-export')?'exportChrome':'installChrome'](input.lease));
       }
       if(url.pathname==='/v1/device-login-qr'&&req.method==='POST'){
         if(!gateway)throw problem('DEVICE_GATEWAY_DISABLED',503);const input=await body(req);const held=store.assertLease(input.lease,{externalOnly:true});if(!held.owner.startsWith('external:'+scope+':'))throw problem('LEASE_NOT_OWNED',403);
+        touchActivity(input.lease);
         gateway.assert(input.lease);const {importLoginQr,removeLoginQr}=require('./login_qr');
         if(input.action==='remove'){await removeLoginQr(gateway,input.lease);loginUploads.delete(input.lease.token);return send(200,{removed:true});}
         loginUploads.set(input.lease.token,input.lease);return send(200,await importLoginQr(gateway,input.lease,input.png_base64));
@@ -242,6 +263,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
       if(url.pathname==='/v1/device-resume'&&req.method==='POST'){
         const input=await body(req);if(input.confirmed!==true||!PLATFORMS.includes(input.platform))throw problem('HUMAN_CONFIRMATION_REQUIRED',409);
         const held=store.assertLease(input.lease,{externalOnly:true});if(!held.owner.startsWith('external:'+scope+':'))throw problem('LEASE_NOT_OWNED',403);
+        touchActivity(input.lease);
         const device=store.devices().find(d=>d.id===input.lease.device_id);if(device.kind!=='android'||device.quarantined)throw problem('DEVICE_RECOVERY_REQUIRED',409);
         store.assertNoCommand(device.id);const faults={...device.faults};delete faults[input.platform];
         store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(JSON.stringify(faults),device.id);store.event(null,'device.recovered',{device_id:device.id,platform:input.platform,confirmation:'operator'});return send(200,{resumed:true});
@@ -267,13 +289,14 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         if(!gateway)throw problem('DEVICE_GATEWAY_DISABLED',503);barrier?.assert();const input=await body(req),lease=input.lease;
         const current=store.assertLease(lease,{externalOnly:true});if(!current.owner.startsWith('external:'+scope+':'))throw problem('LEASE_NOT_OWNED',403);
         if(phoneActions.has(lease.token))throw problem('DEVICE_BUSY',409);
+        touchActivity(lease);
         const controller=new AbortController();const guard=()=>{if(controller.signal.aborted)throw controller.signal.reason;store.assertLease(lease,{externalOnly:true});barrier?.assert();};
         const disconnect=()=>{if(!res.writableEnded)controller.abort(problem('CLIENT_DISCONNECTED',409));};res.once('close',disconnect);
         const timer=setTimeout(()=>controller.abort(problem('UTILITY_TIMEOUT',408)),240000);
         const monitor=setInterval(()=>{try{guard();}catch(e){controller.abort(e);}},250);
         const promise=Promise.resolve().then(()=>phoneUtility({store,gateway,lease,serial:input.serial,operation:input.operation,params:input.params,signal:controller.signal,guard}));
         phoneActions.set(lease.token,{controller,promise});
-        try{const result=await promise;guard();if(!res.destroyed)return send(200,result);return;}
+        try{const result=await promise;guard();touchActivity(lease);if(!res.destroyed)return send(200,result);return;}
         finally{clearTimeout(timer);clearInterval(monitor);res.removeListener('close',disconnect);await gateway.drain(lease);phoneActions.delete(lease.token);}
       }
       const leaseRoute=url.pathname.match(/^\/v1\/device-leases(?:\/(heartbeat|assert|release|command|touch))?$/);
@@ -311,26 +334,35 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         if(!lease||typeof lease!=='object'||Array.isArray(lease)||typeof lease.device_id!=='string'||typeof lease.token!=='string'||!Number.isSafeInteger(lease.generation)||lease.generation<1)throw problem('INVALID_DEVICE_LEASE');
         const current=store.assertLease(lease,{externalOnly:true});
         if(!current.owner.startsWith('external:'+scope+':'))throw problem('LEASE_NOT_OWNED',403);
-        if(action==='heartbeat')return send(200,{lease:store.heartbeat(lease)});
+        if(action==='heartbeat'){
+          const explicitActivity=input.activity===true;
+          if(!explicitActivity&&store.isExternalIdleExpired(current)&&!phoneActions.has(lease.token)&&!desktopActions.has(lease.token)&&!store.hasActiveCommand(lease.device_id)){
+            const act=store.leaseActivity(lease.token);
+            const idleMs=act?Math.max(0,store.now()-act.last_activity_at):store.externalIdleTimeoutMs;
+            await releaseExternalLease(lease,{reason:'IDLE_TIMEOUT',idleMs}).catch(()=>{});
+            throw problem('IDLE_TIMEOUT',409);
+          }
+          return send(200,{lease:store.heartbeat(lease,{activity:explicitActivity})});
+        }
         if(action==='assert')return send(200,{valid:true,expires:current.expires});
         if(action==='touch'){
           if(!displays)throw problem('DISPLAY_DISABLED',503);
+          touchActivity(lease);
           const result=displays.touch(lease.device_id,input.events);
           if(input.events.some(v=>v.a==='up'))gateway?.inputLog?.(lease.device_id,{kind:'touch',values:[input.events.length]});
           return send(200,result);
         }
         if(action==='release'){
-          await drainPhone(lease);await server.retireDesktopControl?.(lease);await drainDesktop(lease);if(loginUploads.has(lease.token)){await require('./login_qr').removeLoginQr(gateway,lease);loginUploads.delete(lease.token);}if(gateway?.retire)await gateway.retire(lease);else await gateway?.cancel(lease);await gateway?.drain(lease);
-          const released=store.releaseExternal(lease);gateway?.forgetReleased?.(lease);
-          const held=preempted.get(lease.token);if(held){preempted.delete(lease.token);restoreMode(held.device_id,held.before);}
-          return send(200,released);
+          return send(200,await releaseExternalLease(lease));
         }
         if(phoneActions.has(lease.token))throw problem('DEVICE_BUSY',409);
+        touchActivity(lease);
         const controller=new AbortController();
         const disconnect=()=>{if(!res.writableEnded)controller.abort(Object.assign(Error('CLIENT_DISCONNECTED'),{code:'CLIENT_DISCONNECTED'}));};
         res.once('close',disconnect);
         try{
           const result=await gateway.execute(lease,{args:input.args,serial:input.serial},{signal:controller.signal});
+          touchActivity(lease);
           if(!res.destroyed)return send(200,result);
           return;
         }finally{res.removeListener('close',disconnect);}
@@ -369,8 +401,20 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
       if(!res.destroyed&&!res.headersSent)send(error.status||500,{error:{code:error.status?error.code:'INTERNAL_ERROR',scope:'service',...(error.discovery_diagnostics?{diagnostics:error.discovery_diagnostics}:{})}});
     }
   });
+  const sweepIdleExternalLeases=()=>{
+    let idle=[];try{idle=store.idleExternalLeases();}catch{return;}
+    for(const row of idle){
+      if(phoneActions.has(row.token)||desktopActions.has(row.token)||releasingLeases.has(row.token)||store.hasActiveCommand(row.device_id))continue;
+      releaseExternalLease({device_id:row.device_id,token:row.token,generation:row.generation},{reason:'IDLE_TIMEOUT',idleMs:row.idle_ms}).catch(()=>{});
+    }
+  };
+  const idleTimer=idleSweepMs>0?setInterval(sweepIdleExternalLeases,idleSweepMs):null;
+  idleTimer?.unref();
+  server.on('close',()=>{if(idleTimer)clearInterval(idleTimer);});
+  server.releaseExternalLease=releaseExternalLease;
+  server.sweepIdleExternalLeases=sweepIdleExternalLeases;
   server.requestTimeout=15000;server.headersTimeout=10000;
-  server.drainDesktop=async()=>{await discovery.close();await Promise.all([...desktopActions.values()].map(async active=>{await active.adapter.close();await active.promise.catch(()=>{});}));};
+  server.drainDesktop=async()=>{if(idleTimer)clearInterval(idleTimer);await discovery.close();await Promise.all([...desktopActions.values()].map(async active=>{await active.adapter.close();await active.promise.catch(()=>{});}));};
   return server;
 }
 module.exports={createServer,readBuildInfo};

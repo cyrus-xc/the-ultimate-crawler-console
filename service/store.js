@@ -7,6 +7,12 @@ const {RawEvidenceStore}=require('./raw_evidence');
 const {persistResult}=require('./result_evidence');
 const parse = value => value == null ? null : JSON.parse(value);
 const SCHEMA_VERSION=7;
+const DEFAULT_EXTERNAL_LEASE_IDLE_MS=15*60*1000;
+function parseExternalIdleTimeoutMs(raw,fallback=DEFAULT_EXTERNAL_LEASE_IDLE_MS){
+  if(raw===undefined||raw===null||raw==='')return fallback;
+  const n=Number(raw);
+  return Number.isFinite(n)&&n>0?Math.floor(n):fallback;
+}
 const ACCOUNT_AUTH_STATES = new Set(['valid','expiring','verification_required','login_required','banned','anonymous','unknown']);
 const WEB_DEVICE_PLATFORM = {
   'web:xhs:default': 'xiaohongshu',
@@ -63,9 +69,11 @@ function profilePageMiss(error,platform,operation,kind){
     platform==='xiaohongshu' && operation==='profile.posts' && kind==='android';
 }
 class Store {
-  constructor(filename=':memory:', {now=Date.now,leaseMs=30000,rawEvidence=new RawEvidenceStore()}={}) {
+  constructor(filename=':memory:', {now=Date.now,leaseMs=30000,externalIdleTimeoutMs,env=process.env,rawEvidence=new RawEvidenceStore()}={}) {
     require('./raw_migration').assertReadable(filename,rawEvidence);
-    this.now=now; this.leaseMs=leaseMs; this.rawEvidence=rawEvidence; this.db=new Database(filename);
+    this.now=now; this.leaseMs=leaseMs;
+    this.externalIdleTimeoutMs=externalIdleTimeoutMs!==undefined?externalIdleTimeoutMs:parseExternalIdleTimeoutMs(env?.EXTERNAL_LEASE_IDLE_TIMEOUT_MS??env?.DESKTOP_CONTROL_IDLE_MS,DEFAULT_EXTERNAL_LEASE_IDLE_MS);
+    this.rawEvidence=rawEvidence; this.db=new Database(filename);
     if(this.db.pragma('user_version',{simple:true})>SCHEMA_VERSION){this.db.close();throw problem('DATABASE_VERSION_UNSUPPORTED',500);}
     this.db.pragma('journal_mode = WAL'); this.db.pragma('foreign_keys = ON'); this.db.pragma('busy_timeout = 5000');
     this.db.exec(`
@@ -79,6 +87,8 @@ class Store {
       CREATE UNIQUE INDEX IF NOT EXISTS device_serial ON devices(serial) WHERE serial IS NOT NULL;
       CREATE TABLE IF NOT EXISTS leases(device_id TEXT PRIMARY KEY REFERENCES devices(id),token TEXT UNIQUE NOT NULL,owner TEXT NOT NULL,
         generation INTEGER NOT NULL,expires INTEGER NOT NULL,attempt_id TEXT);
+      CREATE TABLE IF NOT EXISTS lease_activity(token TEXT PRIMARY KEY,device_id TEXT NOT NULL,owner TEXT NOT NULL,
+        acquired_at INTEGER NOT NULL,last_activity_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY,unit_id TEXT NOT NULL REFERENCES units(id),device_id TEXT NOT NULL REFERENCES devices(id),
         state TEXT NOT NULL,started INTEGER NOT NULL,finished INTEGER,error TEXT);
       CREATE TABLE IF NOT EXISTS unit_device_exclusions(unit_id TEXT NOT NULL REFERENCES units(id),device_id TEXT NOT NULL REFERENCES devices(id),
@@ -138,6 +148,7 @@ class Store {
       const affected=this.db.prepare("SELECT DISTINCT request_id FROM units WHERE state IN ('running','waiting_decision')").all();
       this.db.prepare("UPDATE attempts SET state='stopped',finished=? WHERE finished IS NULL").run(this.now());
       this.db.exec(`DELETE FROM leases;
+        DELETE FROM lease_activity;
         UPDATE units SET state='queued',started=NULL WHERE state IN ('running','waiting_decision')`);
       for(const {request_id} of affected)this.settle(request_id);
     });
@@ -232,9 +243,10 @@ class Store {
     if(!d || (d.quarantined&&!repair) || (d.health!=='ready'&&!(control&&d.kind==='web')&&!repair))throw problem('DEVICE_UNAVAILABLE',409);
     if(this.db.prepare('SELECT 1 FROM leases WHERE device_id=?').get(deviceId))throw problem('DEVICE_BUSY',409);
     this.assertNoCommand(deviceId);
-    const generation=d.generation+1,token=randomUUID(),expires=this.now()+this.leaseMs;
+    const at=this.now(),generation=d.generation+1,token=randomUUID(),expires=at+this.leaseMs;
     this.db.prepare('UPDATE devices SET generation=? WHERE id=?').run(generation,deviceId);
     this.db.prepare('INSERT INTO leases VALUES (?,?,?,?,?,?)').run(deviceId,token,owner,generation,expires,attemptId);
+    if(!attemptId)this.db.prepare('INSERT OR REPLACE INTO lease_activity(token,device_id,owner,acquired_at,last_activity_at) VALUES (?,?,?,?,?)').run(token,deviceId,owner,at,at);
     return {device_id:deviceId,token,generation,expires,attempt_id:attemptId};
   }
   externalLease(deviceId,owner,options={}) {
@@ -247,8 +259,36 @@ class Store {
     if(externalOnly && current.attempt_id)throw problem('WORKER_STOP_REQUIRED',409);
     return {...current};
   }
+  hasActiveCommand(deviceId) {
+    return Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_commands'").get() && this.db.prepare('SELECT 1 FROM device_commands WHERE device_id=?').get(deviceId));
+  }
   assertNoCommand(deviceId) {
-    if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_commands'").get() && this.db.prepare('SELECT 1 FROM device_commands WHERE device_id=?').get(deviceId))throw problem('DEVICE_COMMAND_ACTIVE',409);
+    if(this.hasActiveCommand(deviceId))throw problem('DEVICE_COMMAND_ACTIVE',409);
+  }
+  isExternalOwner(owner){return typeof owner==='string'&&owner.startsWith('external:');}
+  leaseActivity(token){if(!token)return null;return this.db.prepare('SELECT token,device_id,owner,acquired_at,last_activity_at FROM lease_activity WHERE token=?').get(token)||null;}
+  isExternalIdleExpired(row,now=this.now()) {
+    if(!row||row.attempt_id||!this.isExternalOwner(row.owner)||!(this.externalIdleTimeoutMs>0))return false;
+    const act=this.leaseActivity(row.token);
+    if(!act||!Number.isFinite(act.last_activity_at))return false;
+    return (now-act.last_activity_at)>=this.externalIdleTimeoutMs;
+  }
+  recordExternalActivity(lease) {
+    return this.tx(()=>{
+      const row=this.fence(lease);
+      if(row.attempt_id)return null;
+      const now=this.now();
+      this.db.prepare('INSERT INTO lease_activity(token,device_id,owner,acquired_at,last_activity_at) VALUES (?,?,?,?,?) ON CONFLICT(token) DO UPDATE SET last_activity_at=excluded.last_activity_at').run(row.token,row.device_id,row.owner,now,now);
+      return {device_id:row.device_id,token:row.token,last_activity_at:now};
+    });
+  }
+  idleExternalLeases(now=this.now()) {
+    if(!(this.externalIdleTimeoutMs>0))return [];
+    const cutoff=now-this.externalIdleTimeoutMs;
+    return this.db.prepare(`SELECT l.device_id,l.token,l.owner,l.generation,l.expires,a.acquired_at,a.last_activity_at
+      FROM leases l JOIN lease_activity a ON a.token=l.token
+      WHERE l.attempt_id IS NULL AND l.owner LIKE 'external:%' AND l.expires>? AND a.last_activity_at<=? ORDER BY a.last_activity_at ASC`).all(now,cutoff)
+      .map(r=>({...r,idle_ms:Math.max(0,now-r.last_activity_at)}));
   }
   fence(lease) {
     if(!lease || !identifier(lease.device_id)||!identifier(lease.token)||!Number.isSafeInteger(lease.generation))throw problem('LEASE_LOST',409);
@@ -256,8 +296,36 @@ class Store {
     if(!row || row.expires<=this.now())throw problem('LEASE_LOST',409);
     return row;
   }
-  heartbeat(lease){return this.tx(()=>{this.fence(lease);const expires=this.now()+this.leaseMs;this.db.prepare('UPDATE leases SET expires=? WHERE token=?').run(expires,lease.token);return {...lease,expires};});}
-  releaseExternal(lease){return this.tx(()=>{const l=this.fence(lease);if(l.attempt_id)throw problem('WORKER_STOP_REQUIRED',409);this.assertNoCommand(lease.device_id);this.db.prepare('DELETE FROM leases WHERE token=?').run(lease.token);this.event(null,'lease.released',{device_id:lease.device_id,owner:l.owner,generation:l.generation});return {released:true};});}
+  heartbeat(lease,{activity=false}={}){
+    const result=this.tx(()=>{
+      const row=this.fence(lease);
+      const now=this.now();
+      if(!activity&&this.isExternalIdleExpired(row,now)&&!this.hasActiveCommand(row.device_id)){
+        const act=this.leaseActivity(row.token);
+        const idleMs=act?Math.max(0,now-act.last_activity_at):this.externalIdleTimeoutMs;
+        this.db.prepare('DELETE FROM leases WHERE token=?').run(row.token);
+        this.db.prepare('DELETE FROM lease_activity WHERE token=?').run(row.token);
+        this.event(null,'lease.released',{device_id:row.device_id,owner:row.owner,generation:row.generation,reason:'IDLE_TIMEOUT',idle_ms:idleMs});
+        return {idleExpired:true};
+      }
+      const expires=now+this.leaseMs;
+      this.db.prepare('UPDATE leases SET expires=? WHERE token=?').run(expires,lease.token);
+      if(activity&&!row.attempt_id)this.db.prepare('INSERT INTO lease_activity(token,device_id,owner,acquired_at,last_activity_at) VALUES (?,?,?,?,?) ON CONFLICT(token) DO UPDATE SET last_activity_at=excluded.last_activity_at').run(row.token,row.device_id,row.owner,now,now);
+      return {idleExpired:false,lease:{...lease,expires}};
+    });
+    if(result.idleExpired)throw problem('IDLE_TIMEOUT',409);
+    return result.lease;
+  }
+  releaseExternal(lease,{reason=null,idleMs=null}={}){
+    return this.tx(()=>{
+      const l=this.fence(lease);if(l.attempt_id)throw problem('WORKER_STOP_REQUIRED',409);
+      this.assertNoCommand(lease.device_id);
+      this.db.prepare('DELETE FROM leases WHERE token=?').run(lease.token);
+      this.db.prepare('DELETE FROM lease_activity WHERE token=?').run(lease.token);
+      this.event(null,'lease.released',{device_id:lease.device_id,owner:l.owner,generation:l.generation,...(reason?{reason}:{}),...(Number.isFinite(idleMs)?{idle_ms:idleMs}:{})});
+      return {released:true,...(reason?{reason}:{})};
+    });
+  }
   state(id,state,reason=null) {
     const old=this.db.prepare('SELECT state,reason FROM requests WHERE id=?').get(id);
     if(old.state===state&&old.reason===reason)return;
@@ -388,6 +456,7 @@ class Store {
     const finishedAt=this.now();
     this.db.prepare('UPDATE attempts SET state=?,finished=?,error=? WHERE id=?').run(state,finishedAt,error?canonical(error):null,claim.attempt_id);
     this.db.prepare('DELETE FROM leases WHERE token=?').run(claim.lease.token);
+    this.db.prepare('DELETE FROM lease_activity WHERE token=?').run(claim.lease.token);
     if(state==='succeeded'&&claim.payload?.platform){
       this.db.prepare("UPDATE accounts SET auth_state='valid',last_verified_at=?,updated_at=? WHERE device_id=? AND platform=?").run(finishedAt,finishedAt,claim.device_id,claim.payload.platform);
     }
@@ -552,6 +621,7 @@ class Store {
     for(const l of this.db.prepare('SELECT * FROM leases WHERE expires<=?').all(this.now())) {
       this.db.prepare('UPDATE devices SET quarantined=1 WHERE id=?').run(l.device_id);
       this.db.prepare('DELETE FROM leases WHERE device_id=?').run(l.device_id);
+      this.db.prepare('DELETE FROM lease_activity WHERE token=?').run(l.token);
       this.event(null,'lease.expired',{device_id:l.device_id,owner:l.owner,generation:l.generation});
       if(l.attempt_id){
         const a=this.db.prepare('SELECT * FROM attempts WHERE id=?').get(l.attempt_id);
@@ -829,4 +899,4 @@ function appEnds(db,id,since){
     .filter(a=>APP_ENDED_CODES.has(uiCode(parse(a.error)))).length;
 }
 
-module.exports={Store,TERMINAL,REPAIRABLE_UI_CODES,APP_ENDED_CODES,uiCode,appEnds,webDevicePlatform};
+module.exports={Store,TERMINAL,REPAIRABLE_UI_CODES,APP_ENDED_CODES,uiCode,appEnds,webDevicePlatform,DEFAULT_EXTERNAL_LEASE_IDLE_MS,parseExternalIdleTimeoutMs};
