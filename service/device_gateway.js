@@ -126,12 +126,13 @@ class DeviceGateway {
     this.store.recoverDevice(id,proof);
     this.recoveryFaults.delete(id);
   }
-  assert(lease, {cleanup=false}={}) {
+  assert(lease, {cleanup=false,readOnlyProbe=false}={}) {
     this.beforeCommand();
     const row=this.store.assertLease ? this.store.assertLease(lease) : this.store.fence(lease);
     const device=this.store.db.prepare('SELECT * FROM devices WHERE id=?').get(lease.device_id);
     if (!device || device.kind !== 'android' || !/^[\w.:-]+$/.test(device.serial || '')) throw problem('ANDROID_DEVICE_REQUIRED',409);
-    if (device.quarantined && !cleanup) throw problem('DEVICE_QUARANTINED',409);
+    if (device.quarantined && !cleanup && !readOnlyProbe) throw problem('DEVICE_QUARANTINED',409);
+    if (readOnlyProbe && row.attempt_id) throw problem('WORKER_STOP_REQUIRED',409);
     if (row.attempt_id && !cleanup) {
       const work=this.store.db.prepare('SELECT u.state,r.state request_state FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.id=?').get(row.attempt_id);
       if (!work || work.state !== 'running' || work.request_state !== 'running') throw problem('WORKER_INPUT_NOT_ALLOWED',409);
@@ -158,11 +159,24 @@ class DeviceGateway {
     }
     return this.enqueue(lease,{args,serial},{signal,cleanup,trusted:true,timeoutMs});
   }
+  // Strictly bounded read-only UI inspection for PostControlProbe: only allows
+  // uiautomator dump/cat on /sdcard/handygadgets-ui.xml, works on quarantined
+  // phones without allowing any mutating/input commands, and kills child cleanly
+  // on abort/timeout WITHOUT quarantining the device.
+  executeReadOnlyProbe(lease, {args,serial}={}, {signal,timeoutMs=5000}={}) {
+    if(timeoutMs!==undefined&&(!Number.isInteger(timeoutMs)||timeoutMs<1||timeoutMs>30000))return Promise.reject(problem('INVALID_GATEWAY_TIMEOUT',400));
+    if (!Array.isArray(args) || args.some(a=>typeof a!=='string'||/[\x00\r\n]/.test(a))) return Promise.reject(problem('READ_ONLY_PROBE_UNSUPPORTED',400));
+    const words=args.map(a=>a.startsWith("'")&&a.endsWith("'")?a.slice(1,-1):a);
+    const allowed=(words.length===4&&words[0]==='shell'&&words[1]==='uiautomator'&&words[2]==='dump'&&words[3]==='/sdcard/handygadgets-ui.xml')
+      ||(words.length===3&&words[0]==='shell'&&words[1]==='cat'&&words[2]==='/sdcard/handygadgets-ui.xml');
+    if (!allowed) return Promise.reject(problem('READ_ONLY_PROBE_UNSUPPORTED',400));
+    return this.enqueue(lease,{args,serial},{signal,cleanup:false,trusted:false,readOnlyProbe:true,timeoutMs});
+  }
   execute(lease, command={}, options={}) { return this.enqueue(lease,command,options); }
-  enqueue(lease, {args,serial}={}, {signal,cleanup=false,trusted=false,timeoutMs}={}) {
+  enqueue(lease, {args,serial}={}, {signal,cleanup=false,trusted=false,readOnlyProbe=false,timeoutMs}={}) {
     if (this.closing) return Promise.reject(problem('GATEWAY_CLOSED',503));
     let device, command;
-    try { device=this.assert(lease,{cleanup});if(serial!==undefined && serial!==device.serial)throw problem('DEVICE_IDENTITY_MISMATCH',409);command=trusted?{args:[...args],binary:false,timeoutMs}:validateCommand(args,device);
+    try { device=this.assert(lease,{cleanup,readOnlyProbe});if(serial!==undefined && serial!==device.serial)throw problem('DEVICE_IDENTITY_MISMATCH',409);command=trusted?{args:[...args],binary:false,timeoutMs}:{...validateCommand(args,device),...(readOnlyProbe&&timeoutMs?{timeoutMs}:{})};
       if(!trusted&&args[0]==='shell')command.input=describeInput(args.slice(1).map(shellToken));
       if(!trusted&&this.rootInputSerials.has(device.serial)&&args[0]==='shell'){
         const words=args.slice(1).map(shellToken),[input,action,...values]=words;
@@ -173,8 +187,8 @@ class DeviceGateway {
     const operation=previous.catch(()=>{}).then(async()=>{
       const started=Date.now();
       const logged=result=>{if(command.input)this.inputLog?.(device.id,{...command.input,ms:Date.now()-started});return result;};
-      if(command.rootArgs&&this.rootFirst.has(device.id))return logged(await this.run(lease,{args:command.rootArgs,binary:false},signal,{cleanup}));
-      try{return logged(await this.run(lease,command,signal,{cleanup}));}
+      if(command.rootArgs&&this.rootFirst.has(device.id))return logged(await this.run(lease,{args:command.rootArgs,binary:false},signal,{cleanup,readOnlyProbe}));
+      try{return logged(await this.run(lease,command,signal,{cleanup,readOnlyProbe}));}
       catch(error){
         // Opt-in rooted devices may deny ordinary shell INJECT_EVENTS. Retry
         // only validated numeric input, under the unchanged lease and command
@@ -194,12 +208,12 @@ class DeviceGateway {
     }).catch(()=>{});
     return operation;
   }
-  async run(lease, command, signal, {cleanup=false}={}) {
+  async run(lease, command, signal, {cleanup=false,readOnlyProbe=false}={}) {
     const key=keyOf(lease);
     if(this.closing || (!cleanup && this.cancelled.has(key)) || signal?.aborted)throw problem('DEVICE_COMMAND_CANCELLED',409);
     const commandId=randomUUID();
     const device=this.store.tx(()=>{
-      const device=this.assert(lease,{cleanup});
+      const device=this.assert(lease,{cleanup,readOnlyProbe});
       if(this.status(device.id))throw problem('DEVICE_COMMAND_BUSY',409);
       this.store.db.prepare("INSERT INTO device_commands(device_id,command_id,token,generation,gateway_id,gateway_pid,state,started) VALUES (?,?,?,?,?,?,'running',?)").run(device.id,commandId,lease.token,lease.generation,this.id,process.pid,this.store.now());
       return device;
@@ -210,17 +224,24 @@ class DeviceGateway {
     const abort=reason=>{
       if(!failure)failure=reason;
       if(child && !stopping && !closed){
-        stopping=true;this.recoveryFaults.add(device.id);
-        if(!(device.quarantined && cleanup && command.args.length===1 && command.args[0]==='reconnect'))quarantine();
-        this.store.db.prepare("UPDATE device_commands SET state='stopping' WHERE command_id=?").run(commandId);
-        this.recoveryFaults.delete(device.id); // Both durable barriers landed.
-        child.kill('SIGTERM');killTimer=setTimeout(()=>child.kill('SIGKILL'),this.killGraceMs);
+        stopping=true;
+        if(readOnlyProbe){
+          // Read-only UI probe never mutates device state; kill cleanly without quarantining.
+          this.store.db.prepare("UPDATE device_commands SET state='stopping' WHERE command_id=?").run(commandId);
+          child.kill('SIGTERM');killTimer=setTimeout(()=>child.kill('SIGKILL'),this.killGraceMs);
+        }else{
+          this.recoveryFaults.add(device.id);
+          if(!(device.quarantined && cleanup && command.args.length===1 && command.args[0]==='reconnect'))quarantine();
+          this.store.db.prepare("UPDATE device_commands SET state='stopping' WHERE command_id=?").run(commandId);
+          this.recoveryFaults.delete(device.id); // Both durable barriers landed.
+          child.kill('SIGTERM');killTimer=setTimeout(()=>child.kill('SIGKILL'),this.killGraceMs);
+        }
       }
     };
     const onAbort=()=>abort(problem('DEVICE_COMMAND_CANCELLED',409));
     this.active.set(commandId,{key,abort,deviceId:device.id});
     try {
-      this.assert(lease,{cleanup});
+      this.assert(lease,{cleanup,readOnlyProbe});
       // Only the configured executable and the database serial reach spawn.
       child=this.spawnProcess(this.adbPath,['-s',device.serial,...command.args],{stdio:['ignore','pipe','pipe'],windowsHide:true,env:{...process.env,ENABLE_TIKHUB_NETWORK:'0',ENABLE_LLM_NETWORK:'0'}});
       closePromise=new Promise(resolve=>{
@@ -232,17 +253,17 @@ class DeviceGateway {
       child.stdout.on('data',data=>collect(stdout,data));child.stderr.on('data',data=>collect(stderr,data));
       signal?.addEventListener('abort',onAbort,{once:true});if(signal?.aborted)onAbort();
       timer=setTimeout(()=>abort(problem('ADB_COMMAND_TIMEOUT',504)),(command.timeoutMs||this.timeoutMs));
-      monitor=setInterval(()=>{try{this.assert(lease,{cleanup});}catch(error){abort(error);}},this.pollMs);
+      monitor=setInterval(()=>{try{this.assert(lease,{cleanup,readOnlyProbe});}catch(error){abort(error);}},this.pollMs);
       const code=await closePromise;
       if(failure)throw failure;
-      this.assert(lease,{cleanup});
+      this.assert(lease,{cleanup,readOnlyProbe});
       if(code!==0){
         if(/SecurityException:[^\r\n]*requires INJECT_EVENTS permission/.test(Buffer.concat(stderr).toString('utf8')))throw problem('INPUT_PERMISSION_REQUIRED',409);
         if(command.args[0]==='install-multiple'){const installerCode=Buffer.concat([...stderr,...stdout]).toString('utf8').match(/\bINSTALL_FAILED_[A-Z_]+\b/);if(installerCode)throw problem(installerCode[0],502);}
         throw problem('ADB_COMMAND_FAILED',502);
       }
       const bytes=Buffer.concat(stdout);
-      return command.binary ? {stdout:'',stdout_base64:bytes.toString('base64'),stderr:''} : {stdout:bytes.toString('utf8'),stderr:''};
+      return command.binary ? {stdout:'',stdout_base64:bytes.toString('base64'),stderr:''} : {stdout:bytes.toString('utf8'),stderr:readOnlyProbe?Buffer.concat(stderr).toString('utf8').slice(0,512):''};
     } catch(error) {
       if(child && !closed && closePromise){abort(error);await closePromise;}
       throw error;

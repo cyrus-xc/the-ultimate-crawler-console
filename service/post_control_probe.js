@@ -80,22 +80,23 @@ function waitAbortable(ms, signal) {
 
 async function defaultAndroidProbe({ gateway, lease, device, signal, timeoutMs }) {
   if (!gateway || !device?.serial) {
-    return { ok: false, screenClear: null, authOk: null, xhsForeground: false, note: 'GATEWAY_UNAVAILABLE', uiLabels: [] };
+    return { ok: false, screenClear: null, authOk: null, xhsForeground: false, blocked: false, note: 'GATEWAY_UNAVAILABLE', uiLabels: [] };
   }
+  const execProbe = typeof gateway.executeReadOnlyProbe === 'function'
+    ? (cmd, opts) => gateway.executeReadOnlyProbe(lease, cmd, opts)
+    : (cmd, opts) => gateway.execute(lease, cmd, opts);
   const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
   let xml = '';
   for (let attempt = 0; attempt < 2; attempt++) {
-    const dumpRes = await gateway.execute(
-      lease,
+    const dumpRes = await execProbe(
       { serial: device.serial, args: ['shell', "'uiautomator'", "'dump'", "'/sdcard/handygadgets-ui.xml'"] },
-      { signal: sig },
+      { signal: sig, timeoutMs },
     );
-    const dumpOut = String(dumpRes?.stdout || '');
-    if (!/ERROR|could not get idle|null root node/i.test(dumpOut)) {
-      const catRes = await gateway.execute(
-        lease,
+    const dumpOut = String(dumpRes?.stdout || '') + '\n' + String(dumpRes?.stderr || '');
+    if (!/ERROR|could not get idle|null root node/i.test(dumpOut) && /dumped to:/i.test(dumpOut)) {
+      const catRes = await execProbe(
         { serial: device.serial, args: ['shell', "'cat'", "'/sdcard/handygadgets-ui.xml'"] },
-        { signal: sig },
+        { signal: sig, timeoutMs },
       );
       xml = String(catRes?.stdout || '');
       break;
@@ -103,9 +104,12 @@ async function defaultAndroidProbe({ gateway, lease, device, signal, timeoutMs }
     if (attempt === 0) await waitAbortable(600, sig);
   }
   if (!xml) {
-    return { ok: false, screenClear: null, authOk: null, xhsForeground: false, note: 'UI_DUMP_UNAVAILABLE', uiLabels: [] };
+    return { ok: false, screenClear: null, authOk: null, xhsForeground: false, blocked: false, note: 'UI_DUMP_UNAVAILABLE', uiLabels: [] };
   }
   const nodes = nodesFromXml(xml);
+  if (!nodes.length) {
+    return { ok: false, screenClear: null, authOk: null, xhsForeground: false, blocked: false, note: 'EMPTY_UI_TREE', uiLabels: [] };
+  }
   const ev = evaluateAndroidNodes(nodes);
   return {
     ok: true,
@@ -113,7 +117,7 @@ async function defaultAndroidProbe({ gateway, lease, device, signal, timeoutMs }
     authOk: null,
     xhsForeground: ev.xhsForeground,
     blocked: ev.blocked,
-    note: ev.blocked ? 'auth_or_risk_visible' : (ev.xhsForeground ? 'xhs_screen_clear' : (ev.screenClear ? 'non_xhs_foreground' : 'empty_ui_tree')),
+    note: ev.blocked ? 'auth_or_risk_visible' : (ev.xhsForeground ? 'xhs_screen_clear' : 'non_xhs_foreground'),
     uiLabels: ev.uiLabels,
   };
 }
@@ -402,113 +406,165 @@ class PostControlProbe {
 
     const controller = new AbortController();
     const entry = { controller, promise: null };
-    if (ownsLease) this.inFlight.set(deviceId, entry);
-
-    try {
-      let res;
+    const exec = (async () => {
       try {
-        res = await this.runReadOnlyProbe(device, activeLease, controller.signal);
-      } catch (err) {
-        const code = /^[A-Z][A-Z0-9_]{1,80}$/.test(err?.code || '') ? err.code : 'PROBE_FAILED';
-        res = { ok: false, supported: true, screenClear: null, authOk: null, blocked: false, note: code, uiLabels: [] };
-      }
+        let res;
+        try {
+          res = await this.runReadOnlyProbe(device, activeLease, controller.signal);
+        } catch (err) {
+          const code = /^[A-Z][A-Z0-9_]{1,80}$/.test(err?.code || '') ? err.code : 'PROBE_FAILED';
+          res = { ok: false, supported: true, screenClear: null, authOk: null, blocked: false, note: code, uiLabels: [] };
+        }
 
-      if (!confirmed) {
-        const actionTaken = !res.ok
-          ? 'probe_failed'
-          : (res.blocked || res.screenClear === false || res.authOk === false)
-            ? 'still_blocked'
-            : 'probe_only';
+        if (controller.signal.aborted) {
+          return {
+            status: 409,
+            body: { error: { code: 'PROBE_CANCELLED', scope: 'service' }, probe: null, pacing: this.pacingFor(deviceId) },
+          };
+        }
+
+        if (!confirmed) {
+          const actionTaken = !res.ok
+            ? 'probe_failed'
+            : (res.blocked || res.screenClear === false || res.authOk === false)
+              ? 'still_blocked'
+              : 'probe_only';
+          const probe = this.recordProbeEvent(deviceId, {
+            trigger: 'manual_probe',
+            had_user_input: false,
+            screen_clear: res.screenClear,
+            auth_ok: res.authOk,
+            action_taken: actionTaken,
+            note: res.note,
+            ui_labels: res.uiLabels,
+          });
+          return {
+            status: 200,
+            body: { ok: true, recovered: false, probe, pacing: this.pacingFor(deviceId) },
+          };
+        }
+
+        // confirmed === true: enforce strict fail-closed read-only verification gates!
+        if (device.kind === 'web' && res.supported !== false) {
+          if (res.authOk === false || res.blocked) {
+            const probe = this.recordProbeEvent(deviceId, {
+              trigger: 'manual_probe',
+              had_user_input: false,
+              screen_clear: res.screenClear ?? false,
+              auth_ok: false,
+              action_taken: 'still_blocked',
+              note: res.note || 'VERIFICATION_STILL_ACTIVE',
+              ui_labels: res.uiLabels,
+            });
+            return {
+              status: 409,
+              body: {
+                error: { code: 'VERIFICATION_STILL_ACTIVE', scope: 'device' },
+                probe,
+                pacing: this.pacingFor(deviceId),
+              },
+            };
+          }
+          if (!res.ok || res.authOk !== true) {
+            const probe = this.recordProbeEvent(deviceId, {
+              trigger: 'manual_probe',
+              had_user_input: false,
+              screen_clear: res.screenClear ?? null,
+              auth_ok: res.authOk ?? null,
+              action_taken: 'probe_failed',
+              note: res.note || 'PROBE_FAILED',
+              ui_labels: res.uiLabels,
+            });
+            return {
+              status: 409,
+              body: {
+                error: { code: 'PROBE_FAILED', scope: 'device' },
+                probe,
+                pacing: this.pacingFor(deviceId),
+              },
+            };
+          }
+        }
+
+        if (device.kind === 'android') {
+          if (res.blocked || res.screenClear === false) {
+            const probe = this.recordProbeEvent(deviceId, {
+              trigger: 'manual_probe',
+              had_user_input: false,
+              screen_clear: false,
+              auth_ok: null,
+              action_taken: 'still_blocked',
+              note: res.note || 'SCREEN_STILL_BLOCKED',
+              ui_labels: res.uiLabels,
+            });
+            return {
+              status: 409,
+              body: {
+                error: { code: 'SCREEN_STILL_BLOCKED', scope: 'device' },
+                probe,
+                pacing: this.pacingFor(deviceId),
+              },
+            };
+          }
+          if (!res.ok || res.screenClear !== true) {
+            const probe = this.recordProbeEvent(deviceId, {
+              trigger: 'manual_probe',
+              had_user_input: false,
+              screen_clear: null,
+              auth_ok: null,
+              action_taken: 'probe_failed',
+              note: res.note || 'PROBE_FAILED',
+              ui_labels: res.uiLabels,
+            });
+            return {
+              status: 409,
+              body: {
+                error: { code: 'PROBE_FAILED', scope: 'device' },
+                probe,
+                pacing: this.pacingFor(deviceId),
+              },
+            };
+          }
+        }
+
+        // Probe positively verified clear: clear faults, unquarantine, set health='ready',
+        // sync accounts.auth_state='valid', emit device.recovered FIRST, then record
+        // device.post_control_probe AFTER it. NEVER touch brake_until!
+        this.store.clearPlatformFault(deviceId, {
+          platform,
+          clearAll: platform === null,
+          clearQuarantine: true,
+          setReady: true,
+          reason: 'console_probe_recover',
+          confirmation: 'operator',
+          by: 'console_probe_recover',
+        });
+        this.gateway?.recoveryFaults?.delete(deviceId);
         const probe = this.recordProbeEvent(deviceId, {
           trigger: 'manual_probe',
           had_user_input: false,
           screen_clear: res.screenClear,
           auth_ok: res.authOk,
-          action_taken: actionTaken,
+          action_taken: 'manual_recovered',
           note: res.note,
           ui_labels: res.uiLabels,
         });
         return {
           status: 200,
-          body: { ok: true, recovered: false, probe, pacing: this.pacingFor(deviceId) },
+          body: { ok: true, recovered: true, probe, pacing: this.pacingFor(deviceId) },
         };
+      } finally {
+        if (ownsLease) {
+          try { await this.gateway?.drain(activeLease); } catch {}
+          try { this.store.releaseExternal(activeLease, { reason: 'PROBE_DONE' }); } catch {}
+          try { this.gateway?.forgetReleased?.(activeLease); } catch {}
+          if (this.inFlight.get(deviceId) === entry) this.inFlight.delete(deviceId);
+        }
       }
-
-      // confirmed === true: enforce read-only verification gates before clearing!
-      if (device.kind === 'web' && res.supported !== false && (res.authOk === false || res.blocked)) {
-        const probe = this.recordProbeEvent(deviceId, {
-          trigger: 'manual_probe',
-          had_user_input: false,
-          screen_clear: res.screenClear ?? false,
-          auth_ok: false,
-          action_taken: 'still_blocked',
-          note: res.note || 'VERIFICATION_STILL_ACTIVE',
-          ui_labels: res.uiLabels,
-        });
-        return {
-          status: 409,
-          body: {
-            error: { code: 'VERIFICATION_STILL_ACTIVE', scope: 'device' },
-            probe,
-            pacing: this.pacingFor(deviceId),
-          },
-        };
-      }
-
-      if (device.kind === 'android' && (res.blocked || res.screenClear === false)) {
-        const probe = this.recordProbeEvent(deviceId, {
-          trigger: 'manual_probe',
-          had_user_input: false,
-          screen_clear: false,
-          auth_ok: null,
-          action_taken: 'still_blocked',
-          note: res.note || 'SCREEN_STILL_BLOCKED',
-          ui_labels: res.uiLabels,
-        });
-        return {
-          status: 409,
-          body: {
-            error: { code: 'SCREEN_STILL_BLOCKED', scope: 'device' },
-            probe,
-            pacing: this.pacingFor(deviceId),
-          },
-        };
-      }
-
-      // Clear faults, unquarantine, set health='ready', sync accounts.auth_state='valid',
-      // emit device.recovered FIRST, then record device.post_control_probe AFTER it so
-      // last_probe reflects the fresh recovery verification. NEVER touch brake_until!
-      this.store.clearPlatformFault(deviceId, {
-        platform,
-        clearAll: platform === null,
-        clearQuarantine: true,
-        setReady: true,
-        reason: 'console_probe_recover',
-        confirmation: 'operator',
-        by: 'console_probe_recover',
-      });
-      this.gateway?.recoveryFaults?.delete(deviceId);
-      const probe = this.recordProbeEvent(deviceId, {
-        trigger: 'manual_probe',
-        had_user_input: false,
-        screen_clear: res.screenClear,
-        auth_ok: res.authOk,
-        action_taken: 'manual_recovered',
-        note: res.note,
-        ui_labels: res.uiLabels,
-      });
-      return {
-        status: 200,
-        body: { ok: true, recovered: true, probe, pacing: this.pacingFor(deviceId) },
-      };
-    } finally {
-      if (ownsLease) {
-        try { await this.gateway?.drain(activeLease); } catch {}
-        try { this.store.releaseExternal(activeLease, { reason: 'PROBE_DONE' }); } catch {}
-        try { this.gateway?.forgetReleased?.(activeLease); } catch {}
-        if (this.inFlight.get(deviceId) === entry) this.inFlight.delete(deviceId);
-      }
-    }
+    })();
+    entry.promise = exec;
+    if (ownsLease) this.inFlight.set(deviceId, entry);
+    return await exec;
   }
 
   async cancel(deviceId) {
