@@ -133,3 +133,39 @@ test('a Bilibili profile list row carries plays and danmaku, not detail-page cou
   assert.deepEqual(v.metrics, {plays: 1000, danmaku: 30});
   assert.equal(v.comments, undefined);
 });
+
+test('Bilibili normalizeSearchItem splits v.tag and post.metrics/post.detail attach best-effort /x/tag/archive/tags', async () => {
+  const s = normalizeSearchItem({
+    bvid: 'BV1tagtest01', aid: 42, title: '上海探店', tag: '上海美食,<em class="keyword">探店</em>,上海美食，日料',
+    pic: '//i0.hdslb.com/a.jpg', play: 100, danmaku: 5, duration: '2:10', mid: 7, author: 'up',
+  });
+  assert.deepEqual(s.tags, ['上海美食', '探店', '日料']);
+  assert.deepEqual(normalizeSearchItem({bvid: 'BV1empty0001', aid: 43, title: '无标签'}).tags, []);
+
+  // post.metrics fetches /x/tag/archive/tags and deduplicates tag_name
+  const okFetch = async url => {
+    if (url.includes('/x/web-interface/view?')) return jsonRes({code: 0, data: {bvid: 'BV1xx411c7mD', aid: 9, cid: 11, stat: {view: 200, like: 10, coin: 4, favorite: 5, reply: 2, share: 1, danmaku: 3}}});
+    if (url.includes('/x/tag/archive/tags?bvid=BV1xx411c7mD')) {
+      return jsonRes({code: 0, data: [{tag_id: 1, tag_name: '上海探店'}, {tag_id: 2, tag_name: ' 美食 '}, {tag_id: 3, tag_name: '上海探店'}, {tag_id: 4, tag_name: ''}]});
+    }
+    throw new Error('unexpected ' + url);
+  };
+  const biliOk = new BiliAdapter({fetchImpl: okFetch});
+  const okCommits = [];
+  await biliOk.execute({guard() {}, input: fn => fn(), commit: c => okCommits.push(c), waitForDecision: async () => 'continue', signal: new AbortController().signal,
+    claim: {device_id: 'web:bili:default', target: {post_id: 'BV1xx411c7mD'}, payload: {operation: 'post.metrics', params: {}, limits: {}, cache: {mode: 'refresh'}}}, resume: {binding: 'b', seen_ids: []}});
+  assert.deepEqual(okCommits[0].items[0].value.data.tags, ['上海探店', '美食']);
+
+  // Best-effort: failure on /x/tag/archive/tags never fails post.metrics
+  const failTagFetch = async url => {
+    if (url.includes('/x/web-interface/view?')) return jsonRes({code: 0, data: {bvid: 'BV1xx411c7mD', aid: 9, cid: 11, stat: {view: 200, like: 10, coin: 4, favorite: 5, reply: 2, share: 1, danmaku: 3}}});
+    if (url.includes('/x/tag/archive/tags?')) return {ok: false, status: 412, json: async () => ({code: -412}), headers: {get: () => null}};
+    throw new Error('unexpected ' + url);
+  };
+  const biliFailTag = new BiliAdapter({fetchImpl: failTagFetch});
+  const failTagCommits = [];
+  await biliFailTag.execute({guard() {}, input: fn => fn(), commit: c => failTagCommits.push(c), waitForDecision: async () => 'continue', signal: new AbortController().signal,
+    claim: {device_id: 'web:bili:default', target: {post_id: 'BV1xx411c7mD'}, payload: {operation: 'post.metrics', params: {}, limits: {}, cache: {mode: 'refresh'}}}, resume: {binding: 'b', seen_ids: []}});
+  assert.equal(failTagCommits[0].items[0].value.data.likes, 10);
+  assert.deepEqual(failTagCommits[0].items[0].value.data.tags, []);
+});

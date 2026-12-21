@@ -151,6 +151,9 @@ function normalizeSpaceItem(v) {
 function normalizeSearchItem(v) {
   const bvid = typeof v?.bvid === 'string' ? v.bvid : null;
   const [m, sec] = String(v?.duration || '').split(':').map(Number);
+  const tags = typeof v?.tag === 'string'
+    ? [...new Set(v.tag.split(/[,，]/).map(s => stripTags(s)?.trim()).filter(Boolean))]
+    : [];
   return {
     platform: 'bili',
     platform_post_id: bvid || (v?.aid != null ? `av${v.aid}` : null),
@@ -158,6 +161,7 @@ function normalizeSearchItem(v) {
     aid: v?.aid != null ? String(v.aid) : null,
     title: stripTags(v?.title),
     description: typeof v?.description === 'string' ? v.description : null,
+    tags,
     cover_url: https(v?.pic),
     published_at: isoFromSec(v?.pubdate),
     duration_seconds: Number.isFinite(m) && Number.isFinite(sec) ? m * 60 + sec : null,
@@ -246,6 +250,20 @@ class BiliAdapter {
     return out;
   }
 
+  // Best-effort video tags from /x/tag/archive/tags (never fails post.detail/post.metrics).
+  async archiveTags(vid, ctx) {
+    const query = vid?.bvid ? `bvid=${encodeURIComponent(vid.bvid)}` : (vid?.aid ? `aid=${encodeURIComponent(vid.aid)}` : null);
+    if (!query) return [];
+    try {
+      const json = await ctx.input(() => this.fetchJson(`https://api.bilibili.com/x/tag/archive/tags?${query}`, ctx.signal));
+      if (!Array.isArray(json?.data)) return [];
+      return [...new Set(json.data.map(t => (typeof t?.tag_name === 'string' ? t.tag_name.trim() : '')).filter(Boolean))];
+    } catch (err) {
+      if (ctx.signal?.aborted || err?.code === 'STOP_REQUESTED') throw fail('STOP_REQUESTED', 'device');
+      return [];
+    }
+  }
+
   async fetchJson(url, signal) {
     let res;
     try {
@@ -329,6 +347,7 @@ class BiliAdapter {
       const json = await ctx.input(() => this.fetchJson(`https://api.bilibili.com/x/web-interface/view?${query}`, ctx.signal));
       if (!json.data) throw fail('VIDEO_PRIVATE_OR_DELETED', 'item');
       const data = normalizeVideo(json.data, json);
+      data.tags = await this.archiveTags({bvid: json.data.bvid || vid.bvid, aid: json.data.aid || vid.aid}, ctx);
       if (operation === 'post.detail' && this.cookieHeader && json.data.cid) data.subtitles = await this.subtitles(json.data, ctx);
       ctx.commit({
         items: [{key: `post:${data.platform_post_id || target.post_id}`, value: {phase: 'result', data, observed_at: new Date().toISOString()}}],
