@@ -156,6 +156,33 @@ test('attachment transport loss renews the runtime once before dispatching any U
  assert.equal(f.store.request(f.request.id).state,'succeeded');
  assert.equal(attempts,2);assert.deepEqual(f.events.filter(e=>['close','restart','submit'].includes(e)),['close','restart','submit','close']);
 });
+test('attachment NotSupportedError renews runtime and observer once before dispatching any UI action',async t=>{
+ const f=fixture(t);let attempts=0;
+ f.consumer.observer={close:async()=>f.events.push('observer-close'),alive:()=>false};
+ f.runtime.restartApp=async()=>{f.events.push('restart');return {pid:2,endpoint:'127.0.0.1:4001'};};
+ f.consumer.capture=async options=>{
+  if(++attempts===1)throw Object.assign(Error('CAPTURE_FAILED'),{code:'CAPTURE_FAILED',scope:'device',diagnostics:{stage:'attachment',exception_type:'NotSupportedError'}});
+  assert.equal(options.endpoint,'127.0.0.1:4001');assert.equal(options.pid,2);
+  await options.trigger();
+  return {captured_at_ms:1000,status:200,operation:options.operation,request:{query:[]},effective_sort:'general',
+   response:{data:{items:[{id:id(1),desc:'body'}],has_more:false}}};
+ };
+ f.worker.dispatch();await Promise.all(f.worker.active.values());
+ assert.equal(f.store.request(f.request.id).state,'succeeded');
+ assert.equal(attempts,2);
+ assert.deepEqual(f.events.filter(e=>['observer-close','close','restart','submit'].includes(e)),['observer-close','close','restart','submit','observer-close','close']);
+});
+test('attachment NotSupportedError retries only once and capture-stage NotSupportedError is not restarted',async t=>{
+ for(const [stage,expectedRestarts] of [['attachment',1],['capture',0]]){
+  const f=fixture(t);let restarts=0;
+  f.runtime.restartApp=async()=>{restarts++;return {pid:2,endpoint:'127.0.0.1:4001'};};
+  f.consumer.capture=async()=>{throw Object.assign(Error('CAPTURE_FAILED'),{code:'CAPTURE_FAILED',scope:'device',diagnostics:{stage,exception_type:'NotSupportedError'}});};
+  f.worker.dispatch();await Promise.all(f.worker.active.values());
+  assert.equal(restarts,expectedRestarts,stage);
+  assert.equal(f.store.devices()[0].health,'unavailable',stage);
+  assert.equal(f.store.devices()[0].owner,null,stage);
+ }
+});
 test('first-page retry is bounded and never restarts on login or verification',async t=>{
  for(const code of ['PHONE_FIRST_PAGE_UNOBSERVED','LOGIN_REQUIRED','VERIFICATION_REQUIRED']){
   const f=fixture(t,{...base,operation:'profile.posts',targets:[{user_id:id(2)}]});let restarts=0;

@@ -59,7 +59,7 @@ function explainAlert(code){
   PHONE_PROXY_UNREACHABLE:`isolated phone proxy is down/unreachable (${detail||'unknown'}); XHS is blocked by Fail-Closed Kill-Switch. Check QiyunIP node/renewal or /data/adb/xhs-proxy/start.sh — skipped app restart.`}[kind])||code;
 }
 const SELF_FIX=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBSERVED','UI_BLOCKED_BY_OVERLAY',
- 'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','OBSERVER_START_TIMEOUT','QUICK_FILTER_RESET_UNAVAILABLE',
+ 'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','OBSERVER_START_TIMEOUT','OBSERVER_ATTACH_FAILED','QUICK_FILTER_RESET_UNAVAILABLE',
  'FILTER_RESET_UNAVAILABLE','SORT_CONTROL_UNAVAILABLE','SORT_OPTION_UNAVAILABLE',
  'APP_WARNING_CANCEL_UNAVAILABLE','APP_WARNING_DISMISS_FAILED','ADB_COMMAND_UNSUPPORTED',
  'UI_CONTROL_AMBIGUOUS','UI_CONTROL_NOT_FOUND','SEARCH_CONTROL_UNAVAILABLE','SEARCH_INPUT_UNAVAILABLE','CLIPBOARD_PORT_BUSY','PROFILE_RESTORE_UNCONFIRMED']);
@@ -237,7 +237,7 @@ class Watcher {
   // phone, so it neither counts toward three in a row nor hides a phone fault.
   const rows=this.db.prepare("SELECT rowid seq,state,error,finished FROM attempts WHERE device_id=? AND finished IS NOT NULL AND NOT (state='failed' AND coalesce(json_extract(error,'$.scope'),'')='item') ORDER BY rowid DESC LIMIT 3").all(d.id);
   const last=rows[0];if(!last||last.state!=='failed')return {alert:'PHONE_NEEDS_REPAIR'};
-  let code=null,ended=false;try{const e=JSON.parse(last.error);code=e.code;ended=APP_ENDED_CODES.has(uiCode(e));}catch{}
+  let code=null,ended=false;try{const e=JSON.parse(last.error);code=uiCode(e);ended=APP_ENDED_CODES.has(code);}catch{}
   // User's rule, 12-07: an App that ended three times rests the phone until
   // 05:00. The service kept it, but this faster path returned the phone anyway.
   if(ended&&appEnds(this.db,d.id,phoneDay(now))>=APP_ENDS_PER_DAY)return {dayRest:code};

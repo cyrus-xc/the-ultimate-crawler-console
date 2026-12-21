@@ -28,6 +28,7 @@ const GLOSSARY={
  FILTER_RESET_UNAVAILABLE:'Our adapter did not find a filter control: our UI miss.',
  APP_MAIN_PROCESS_MISMATCH:'The XHS App had restarted under us at attachment: our side, not a platform signal.',
  OBSERVER_START_TIMEOUT:'The local Frida observer host timed out during attachment: our side, not a platform signal.',
+ OBSERVER_ATTACH_FAILED:'The local Frida observer failed to attach to the XHS App process: our side, not a platform signal.',
  OBSERVER_DETACHED:'Our screen observer stopped: our side.',
  CLIPBOARD_PORT_BUSY:'The host clipboard helper port was temporarily busy: our side, not a platform signal.',
  RATE_LIMITED:'The platform rate-limited requests on this device; back off instead of retrying immediately.',

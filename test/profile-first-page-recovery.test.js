@@ -289,6 +289,23 @@ test('a capture whose Frida script ended is repaired like a detached observer; o
  }
 });
 
+test('an attachment NotSupportedError is mapped to OBSERVER_ATTACH_FAILED and repaired; capture-stage NotSupportedError is not',async t=>{
+ const {uiCode}=require('../service/store');
+ for(const [stage,expectedCode,expectedHealth] of [['attachment','OBSERVER_ATTACH_FAILED','ready'],['capture','CAPTURE_FAILED','unavailable']]){
+  const f=setup(t),error={code:'CAPTURE_FAILED',scope:'device',diagnostics:{stage,exception_type:'NotSupportedError'}};
+  assert.equal(uiCode(error),expectedCode,stage);
+  f.store.tx(()=>{
+   f.store.finish(f.claim,'failed',error);
+   f.store.db.prepare("UPDATE units SET state='queued',error=? WHERE id=?").run(JSON.stringify(error),f.claim.unit_id);
+   f.store.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(phone);
+   f.store.event(f.claim.request_id,'unit.failed',{device_id:phone,unit_id:f.claim.unit_id,code:'CAPTURE_FAILED'});
+   f.store.settle(f.claim.request_id);
+  });
+  const repair=repairService(t,f,async()=>true);
+  assert.equal((await repair.repair(phone)).health,expectedHealth,stage);
+ }
+});
+
 // 12-05 14:00: Redmi lost a search to APP_MAIN_PROCESS_MISMATCH, was repaired at
 // 14:07 and stayed barred from it; the search failed unrun at 14:57.
 test('a phone repaired after its App ended may retry that item once; a second loss bars it',async t=>{

@@ -193,7 +193,7 @@ class PhoneConsumer {
      // Attachment failed before perform_action: no UI input or response could
      // have occurred. A single ordinary App restart gives Frida a fresh PID.
      const exception=error.diagnostics?.exception_type;
-     const attachmentFailure=['ProcessNotRespondingError','ProcessNotFoundError','ProcessNotFound','TransportError'].includes(exception);
+     const attachmentFailure=['ProcessNotRespondingError','ProcessNotFoundError','ProcessNotFound','TransportError','NotSupportedError'].includes(exception);
      // The observer host's own attach names its failure (capture_cli): a pid the
      // restarted App no longer has comes back as APP_MAIN_PROCESS_MISMATCH /
      // ProcessNotFound, not CAPTURE_FAILED (OPPO 12-08 11:19 and 12-14 09:38,
@@ -201,7 +201,7 @@ class PhoneConsumer {
      const namedCode=error.code==='CAPTURE_FAILED'||error.code==='APP_MAIN_PROCESS_MISMATCH';
      if(heldNote||attachmentRestarted||!namedCode||error.diagnostics?.stage!=='attachment'||!attachmentFailure)throw error;
      attachmentRestarted=true;context.guard();
-     if(exception==='TransportError'){await this.observer?.close();await runtime.close();}
+     if(['TransportError','NotSupportedError'].includes(exception)){await this.observer?.close();await runtime.close();}
      session=await runtime.restartApp();context.guard();return read();
     }
    };

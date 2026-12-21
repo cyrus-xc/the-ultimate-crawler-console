@@ -148,6 +148,23 @@ test('a command the gateway refused (an adapter bug) is fixed, not left idle for
  assert.equal(repairs.length,1);assert.deepEqual(messages().filter(m=>m.includes("person needed")),[]);
 });
 
+test('watcher self-fixes CAPTURE_FAILED attachment diagnostics mapped by uiCode while leaving capture-stage failures for a person',async t=>{
+ for(const exceptionType of ['NotSupportedError','ObserverStartTimeout']){
+  const f=setup(t);const {w,repairs,messages}=fixWatcher(f);
+  f.store.submit(input({idempotency_key:'att'+(++key),targets:[{post_id:'n'+key}]}));const claim=f.store.claim();
+  f.at(f.now()+5000);f.store.fail(claim,{code:'CAPTURE_FAILED',scope:'device',diagnostics:{stage:'attachment',exception_type:exceptionType}});
+  f.at(f.now()+10*60000);await w.cycle();
+  assert.equal(repairs.length,1,exceptionType);
+  assert.deepEqual(messages().filter(m=>m.includes('person needed')),[],exceptionType);
+ }
+ const f2=setup(t);const {w:w2,repairs:repairs2,messages:messages2}=fixWatcher(f2);
+ f2.store.submit(input({idempotency_key:'cap'+(++key),targets:[{post_id:'n'+key}]}));const claim2=f2.store.claim();
+ f2.at(f2.now()+5000);f2.store.fail(claim2,{code:'CAPTURE_FAILED',scope:'device',diagnostics:{stage:'capture',exception_type:'NotSupportedError'}});
+ f2.at(f2.now()+10*60000);await w2.cycle();
+ assert.equal(repairs2.length,0);
+ assert.match(messages2().join('\n'),/PHONE_NEEDS_REPAIR:CAPTURE_FAILED/);
+});
+
 test('a failure outside the whitelist is never fixed and alerts a person',async t=>{
  const f=setup(t);const {w,repairs,messages}=fixWatcher(f);
  failPhone(f,'CAPTURE_TIMEOUT');f.at(f.now()+10*60000);await w.cycle();

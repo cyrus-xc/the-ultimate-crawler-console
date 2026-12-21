@@ -33,7 +33,7 @@ function webDevicePlatform(id) {
 // UI observation misses and an App or observer that ended (the next unit
 // relaunches the App). Login, verification and version faults are never here.
 const REPAIRABLE_UI_CODES=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBSERVED','UI_BLOCKED_BY_OVERLAY',
-  'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','OBSERVER_START_TIMEOUT','QUICK_FILTER_RESET_UNAVAILABLE',
+  'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','OBSERVER_START_TIMEOUT','OBSERVER_ATTACH_FAILED','QUICK_FILTER_RESET_UNAVAILABLE',
   'FILTER_RESET_UNAVAILABLE','SORT_CONTROL_UNAVAILABLE','SORT_OPTION_UNAVAILABLE',
   'APP_WARNING_CANCEL_UNAVAILABLE','APP_WARNING_DISMISS_FAILED',
   // The search entry or box not found (OPPO 12-06 06:21 sat out on UI_CONTROL_AMBIGUOUS).
@@ -59,6 +59,7 @@ const WEB_LONE_EXCLUDE_CODES=new Set(['CRAWLER_ACCESS_UNAVAILABLE','PROFILE_STAT
 function uiCode(error){
   if(error?.code==='CAPTURE_FAILED'&&error.diagnostics?.exception_type==='InvalidOperationError')return 'OBSERVER_DETACHED';
   if(error?.code==='CAPTURE_FAILED'&&error.diagnostics?.exception_type==='ObserverStartTimeout'&&error.diagnostics?.stage==='attachment')return 'OBSERVER_START_TIMEOUT';
+  if(error?.code==='CAPTURE_FAILED'&&error.diagnostics?.exception_type==='NotSupportedError'&&error.diagnostics?.stage==='attachment')return 'OBSERVER_ATTACH_FAILED';
   return error?.code;
 }
 function repairableUiMiss(error,platform,kind){
