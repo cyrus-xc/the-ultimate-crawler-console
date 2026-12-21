@@ -222,6 +222,9 @@
         },
         "android:c7dee0b3": {
           "daily_cap": 120,
+          "exclude_ops": [
+            "search.posts"
+          ],
           "reserve": {
             "why": "2026-12-17: keep 10/day for campaign reads and 20/day for normal reads on OPPO; background backfill stops at daily_cap - 30",
             "campaign": {
@@ -346,7 +349,7 @@
               ]
             }
           },
-          "why": "2026-12-14: exclude search.posts for 7d after 12-16 brake release (29-swipe search triggered XHS_NOTE_IDS_ALTERED even on new Shanghai Unicom IP); rebuild account trust via profile.posts + post.detail + organic activity through 2026-12-23 CST",
+          "why": "2026-12-14: 7d recovery probation after 12-16 brake release (29-swipe search triggered XHS_NOTE_IDS_ALTERED even on new Shanghai Unicom IP); search.posts permanently excluded via devices.android:c7dee0b3.exclude_ops past 2026-12-23 CST",
           "exclude_ops": [
             "search.posts"
           ],
@@ -419,7 +422,7 @@
               1.6
             ]
           },
-          "why": "2026-12-16 24/7 conditional mode (zero /browse warmup, strict [142,176]/day & [16,24]/h & 14/d search; reserve 10 campaign + 30 normal unchanged)",
+          "why": "2026-12-21 overnight sleep 02:00-06:30 CST (zero /browse warmup, strict [142,176]/day & [16,24]/h & 14/d search; reserve 10 campaign + 30 normal unchanged)",
           "daily_cap_range": [
             142,
             176
@@ -430,7 +433,7 @@
           ]
         },
         "web:douyin:default": {
-          "why": "2026-12-16 25% fleet scale (24/7 with overnight 02:00-07:00 CST search.posts guard via night_exclude_ops; 130/day [115,145], 13/h [10,15], search 9/d 2/h 12-20m gap).",
+          "why": "2026-12-21 25% fleet scale with full overnight sleep 02:00-07:00 CST (including profile.posts, aligned with night_exclude_ops & Loop 1 rest; 130/day [115,145], 13/h [10,15], search 9/d 2/h 12-20m gap).",
           "daily_cap": 130,
           "daily_cap_range": [
             115,
@@ -539,7 +542,16 @@
         5,
         30
       ],
-      "sleep": {},
+      "sleep": {
+        "web:douyin:default": [
+          "02:00",
+          "07:00"
+        ],
+        "web:xhs:default": [
+          "02:00",
+          "06:30"
+        ]
+      },
       "sleep_jitter_min": 15,
       "sleep_shift_min": 20,
       "rate": {

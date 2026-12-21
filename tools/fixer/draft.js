@@ -300,11 +300,13 @@ function judge(tree,run,{mayChange=MAY_CHANGE,runSuite=suite}={}){
  return {status:'draft',files};
 }
 
-function localAsk(source,effort='medium'){
+const FIXER_MAX_TOKENS=4096;
+function localAsk(source,effort='medium',{maxTokens=FIXER_MAX_TOKENS,fetchImpl=fetch}={}){
+ const budget=Math.min(FIXER_MAX_TOKENS,Math.max(1,Math.floor(Number(maxTokens)||FIXER_MAX_TOKENS)));
  return async(messages,tools)=>{
   for(let attempt=0;attempt<2;attempt++)try{
-   const res=await fetch(source.base_url.replace(/\/$/,'')+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(10*MIN),
-    body:JSON.stringify({model:source.model,temperature:.2,max_tokens:12000,reasoning_effort:effort,tools,messages})});
+   const res=await fetchImpl(source.base_url.replace(/\/$/,'')+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json','X-LLM-Lane':'batch'},signal:AbortSignal.timeout(10*MIN),
+    body:JSON.stringify({model:source.model,temperature:.2,max_tokens:budget,reasoning_effort:effort,tools,messages})});
    if(res.ok){const m=(await res.json()).choices?.[0]?.message;if(m)return m;}
   }catch{}
   return null;
@@ -378,4 +380,4 @@ async function main(){
  }finally{db.close();}
 }
 if(require.main===module)main().catch(error=>{process.stderr.write(String(error.stack||error)+'\n');process.exit(1);});
-module.exports={Desk,evidence,sourcingEvidence,sanitizeRequestMeta,redactLog,readServiceLogTail,write,judge,draft,nextRequest,localAsk,copyRepo,sandbox,suite,pythonSuite,MAY_CHANGE,XHS_ANALYSIS_MAY_CHANGE,PER_DAY,ACTIVITY_UI_FIX_CODES};
+module.exports={Desk,evidence,sourcingEvidence,sanitizeRequestMeta,redactLog,readServiceLogTail,write,judge,draft,nextRequest,localAsk,FIXER_MAX_TOKENS,copyRepo,sandbox,suite,pythonSuite,MAY_CHANGE,XHS_ANALYSIS_MAY_CHANGE,PER_DAY,ACTIVITY_UI_FIX_CODES};

@@ -127,25 +127,31 @@ test('Q2: WebActivity browseMinutesPerDay=0 disables /browse while preserving we
   assert.ok(calls.some(([d, r]) => d === REDMI && (r === '/follow' || r === '/inbox')), 'phone social activity preserved');
 });
 
-test('Q3: Tiered 24/7 web policy + Douyin 02:00-07:00 CST search.posts guard + phone staggered sleeps intact', (t) => {
+test('Q3: Per-device web sleep windows (Douyin 02-07, XHS 02-06:30; Bili/YT 24/7) + Douyin search guard + phone staggered sleeps intact', (t) => {
   const profile = loadProfile('human_v1');
   const store = new Store(':memory:', { now: () => Date.parse('2026-12-20T03:30:00+08:00') });
   t.after(() => store.close());
   store.register({ id: XHS_WEB, kind: 'web', capabilities: [{ platform: 'xiaohongshu', operation: 'search.posts' }, { platform: 'xiaohongshu', operation: 'profile.posts' }] });
   store.register({ id: DY_WEB, kind: 'web', capabilities: [{ platform: 'douyin', operation: 'search.posts' }, { platform: 'douyin', operation: 'profile.posts' }] });
   store.register({ id: BILI_WEB, kind: 'web', capabilities: [{ platform: 'bili', operation: 'search.posts' }, { platform: 'bili', operation: 'profile.posts' }] });
+  store.register({ id: 'web:youtube:default', kind: 'web', capabilities: [{ platform: 'youtube', operation: 'profile.posts' }] });
   store.register({ id: REDMI, kind: 'android', serial: '7e9c701e', capabilities: [{ platform: 'xiaohongshu', operation: 'profile.posts' }] });
   store.register({ id: OPPO, kind: 'android', serial: 'c7dee0b3', capabilities: [{ platform: 'xiaohongshu', operation: 'profile.posts' }] });
 
   const pacer = new Pacer(store, profile, { random: () => 0.5 });
 
-  // All 3 web devices are 24/7 (no sleep at 03:30 CST)
+  // Single-cookie XHS (02:00-06:30) and Douyin (02:00-07:00) sleep at 03:30 CST; Bili & YouTube remain 24/7
   const at0330 = Date.parse('2026-12-20T03:30:00+08:00');
-  assert.equal(pacer.sleepWindow(XHS_WEB, at0330), null);
-  assert.equal(pacer.sleepWindow(DY_WEB, at0330), null);
-  assert.equal(pacer.sleepWindow(BILI_WEB, at0330), null);
+  assert.deepEqual(profile.web.sleep[DY_WEB], ['02:00', '07:00']);
+  assert.deepEqual(profile.web.sleep[XHS_WEB], ['02:00', '06:30']);
+  assert.ok(pacer.sleepWindow(XHS_WEB, at0330), 'web:xhs:default sleeps at 03:30 CST');
+  assert.equal(pacer.state(XHS_WEB, at0330).state, 'sleep');
+  assert.ok(pacer.sleepWindow(DY_WEB, at0330), 'web:douyin:default sleeps at 03:30 CST');
+  assert.equal(pacer.state(DY_WEB, at0330).state, 'sleep');
+  assert.equal(pacer.sleepWindow(BILI_WEB, at0330), null, 'web:bili:default stays 24/7');
+  assert.equal(pacer.sleepWindow('web:youtube:default', at0330), null, 'web:youtube:default stays 24/7');
 
-  // Douyin nighttime search guard: 02:00-06:59 CST blocks search.posts (even pinned), allows profile.posts
+  // Douyin nighttime search guard remains defense-in-depth for 02:00-06:59 CST even across jittered sleep edges
   const at0159 = Date.parse('2026-12-20T01:59:00+08:00');
   const at0200 = Date.parse('2026-12-20T02:00:00+08:00');
   const at0659 = Date.parse('2026-12-20T06:59:00+08:00');
@@ -155,7 +161,6 @@ test('Q3: Tiered 24/7 web policy + Douyin 02:00-07:00 CST search.posts guard + p
   assert.equal(pacer.excludes(DY_WEB, 'search.posts', at0330, { pinned: true }), true, 'night search guard applies even when pinned');
   assert.equal(pacer.excludes(DY_WEB, 'search.posts', at0659), true);
   assert.equal(pacer.excludes(DY_WEB, 'search.posts', at0700), false);
-  assert.equal(pacer.excludes(DY_WEB, 'profile.posts', at0330), false, 'Douyin profile.posts allowed 24/7');
   assert.equal(pacer.excludes(BILI_WEB, 'search.posts', at0330), false, 'Bilibili has no night search exclusion');
 
   // Phones KEEP staggered 5h sleep windows intact (OPPO ~23:30-04:30, Redmi ~05:00-10:00)

@@ -98,6 +98,7 @@ test('Safety controls remain intact alongside permanent Redmi search.posts exclu
   assert.equal(profile.android.sleep_after[REDMI], OPPO);
   assert.deepEqual(profile.android.usage, { hours: 8, jitter_h: 1, block_min: [30, 120] });
   assert.equal(profile.android.phone_cross_stagger_s, 30);
+  assert.deepEqual(profile.android.devices[OPPO].exclude_ops, ['search.posts']);
   assert.equal(profile.android.probation[OPPO].until, '2026-12-23T05:00:00+08:00');
   assert.deepEqual(profile.android.probation[OPPO].exclude_ops, ['search.posts']);
   assert.equal(profile.web.devices[XHS_WEB].reserve.campaign.daily, 10);
@@ -106,4 +107,52 @@ test('Safety controls remain intact alongside permanent Redmi search.posts exclu
   assert.equal(profile.web.devices['web:douyin:default'].reserve.normal.daily, 20);
   assert.equal(profile.web.devices['web:bili:default'].reserve.campaign.daily, 6);
   assert.equal(profile.web.devices['web:bili:default'].reserve.normal.daily, 15);
+});
+
+test('OPPO (android:c7dee0b3) permanently excludes search.posts during and past 2026-12-23 probation while routing search exclusively to web:xhs:default', t => {
+  const profile = loadProfile('human_v1');
+  assert.deepEqual(profile.android.devices[OPPO].exclude_ops, ['search.posts']);
+
+  let now = Date.parse('2026-12-21T15:00:00+08:00');
+  const store = new Store(':memory:', { now: () => now, leaseMs: 30000 });
+  t.after(() => store.close());
+  store.register({ id: REDMI, kind: 'android', serial: '7e9c701e', capabilities: XHS_CAPS });
+  store.register({ id: OPPO, kind: 'android', serial: 'c7dee0b3', capabilities: XHS_CAPS });
+  store.register({ id: XHS_WEB, kind: 'web', capabilities: XHS_CAPS });
+
+  const pacer = new Pacer(store, profile, { now: () => now, random: () => 0.5 });
+
+  // Before 2026-12-23 05:00 CST: probation blocks both unpinned and pinned search.posts
+  assert.ok(pacer.probation(OPPO, now));
+  assert.equal(pacer.deviceExcludes(OPPO, 'search.posts'), true);
+  assert.equal(pacer.excludes(OPPO, 'search.posts', now), true);
+  assert.equal(pacer.excludes(OPPO, 'search.posts', now, { pinned: true }), true);
+  assert.equal(pacer.excludes(OPPO, 'profile.posts', now), false);
+
+  // Past 2026-12-23 05:00 CST and far future: OPPO STILL excludes unpinned search.posts permanently
+  for (const ts of ['2026-12-23T12:00:00+08:00', '2027-02-01T14:00:00+08:00']) {
+    now = Date.parse(ts);
+    assert.equal(pacer.probation(OPPO, now), null, `probation expired at ${ts}`);
+    assert.equal(pacer.excludes(OPPO, 'search.posts', now), true, `OPPO permanently excludes search.posts at ${ts}`);
+    assert.equal(pacer.excludes(OPPO, 'profile.posts', now), false, `OPPO allows profile.posts at ${ts}`);
+    assert.equal(pacer.excludes(OPPO, 'profile.get', now), false, `OPPO allows profile.get at ${ts}`);
+    assert.equal(pacer.excludes(OPPO, 'post.detail', now), false, `OPPO allows post.detail at ${ts}`);
+    assert.equal(pacer.excludes(OPPO, 'search.posts', now, { pinned: true }), false, 'operator-pinned test remains allowed after probation');
+  }
+
+  // Store + pacedAccepts routes XHS search.posts exclusively to web:xhs:default past 2026-12-23
+  now = Date.parse('2026-12-24T14:00:00+08:00');
+  const accepts = pacedAccepts(pacer);
+  store.submit({
+    schema_version: 'crawler.request.v1',
+    idempotency_key: 'oppo-exclude-search-after-probation',
+    platform: 'xiaohongshu',
+    operation: 'search.posts',
+    effort: 'full',
+    targets: [{ keyword: '上海咖啡' }],
+  });
+  assert.equal(store.claim({ deviceIds: [REDMI, OPPO], accepts }), null, 'neither phone claims unpinned XHS search.posts past 2026-12-23');
+  const webClaim = store.claim({ deviceIds: [REDMI, OPPO, XHS_WEB], accepts });
+  assert.ok(webClaim);
+  assert.equal(webClaim.device_id, XHS_WEB);
 });

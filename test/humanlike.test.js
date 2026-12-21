@@ -121,9 +121,10 @@ test('sleep windows move a little every day, around the same hours',t=>{
  }
  assert.ok(starts.size>=10,'not the same minute every day');
  assert.ok(Math.max(...starts)-Math.min(...starts)>=HOUR,'bed time moves by an hour or more across days');
- assert.equal(f.pacer.sleepWindow('web:xhs:default',localDay(afternoon)+DAY+5*HOUR),null,'live web:xhs:default is 24/7 conditional');
- f.pacer.profile.web.sleep={...f.pacer.profile.web.sleep,'web:xhs:default':['02:00','07:00']};
- assert.ok(f.pacer.sleepWindow('web:xhs:default',localDay(afternoon)+DAY+5*HOUR),'a web account with a configured sleep window still sleeps');
+ assert.ok(f.pacer.sleepWindow('web:xhs:default',localDay(afternoon)+DAY+4*HOUR),'live web:xhs:default sleeps 02:00-06:30 CST');
+ assert.equal(f.pacer.sleepWindow('web:xhs:default',localDay(afternoon)+DAY+8*HOUR),null,'live web:xhs:default is awake by 08:00 CST');
+ f.store.register({id:'web:bili:default',kind:'web'});
+ assert.equal(f.pacer.sleepWindow('web:bili:default',localDay(afternoon)+DAY+4*HOUR),null,'web:bili:default stays 24/7 with no sleep window');
 });
 
 test('a phone is used 7-9 hours a day in 30-120 minute blocks, never while asleep',t=>{
@@ -518,12 +519,13 @@ test('each phone has its own day/hour caps and excluded operations; probation lo
  const live=profile.android.devices;
  assert.equal(live[REDMI].daily_cap,120,'the live config caps the Redmi steady-state at 120 (randomized [102,138])');
  assert.equal(live[ONEPLUS].daily_cap,120,'and OPPO at 120');
- assert.equal(live[ONEPLUS].exclude_ops,undefined,'OPPO searches again');
+ assert.deepEqual(live[ONEPLUS].exclude_ops,['search.posts'],'OPPO permanently excludes phone search.posts');
  assert.deepEqual(live[REDMI].exclude_ops,['search.posts'],'Redmi permanently excludes phone search.posts');
  const f=pacing(t,afternoon,{devices:live});
  assert.equal(f.pacer.settings(REDMI).daily_cap,120);assert.equal(f.pacer.settings(ONEPLUS).daily_cap,120);
  assert.equal(f.pacer.settings(ONEPLUS).hourly_cap,18);assert.equal(f.pacer.settings('web:xhs:default').daily_cap,100,'web keeps its own');
- assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),false);assert.equal(f.pacer.excludes(REDMI,'search.posts'),true);assert.equal(f.pacer.excludes(REDMI,'profile.posts'),false);
+ assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true);assert.equal(f.pacer.excludes(ONEPLUS,'profile.posts'),false);
+ assert.equal(f.pacer.excludes(REDMI,'search.posts'),true);assert.equal(f.pacer.excludes(REDMI,'profile.posts'),false);
  // A device's excluded operation (how OPPO was held back) still works.
  const held=pacing(t,afternoon,{devices:{...live,[ONEPLUS]:{...live[ONEPLUS],exclude_ops:['search.posts']}}});
  assert.equal(held.pacer.excludes(ONEPLUS,'search.posts'),true);assert.equal(held.pacer.excludes(ONEPLUS,'profile.posts'),false);
@@ -545,8 +547,9 @@ test('a device can search less than the others and keeps the shared spacing',t=>
  assert.deepEqual(f.pacer.opCap(ONEPLUS,'search.posts'),{...shared,daily:4,hourly:2});
  assert.deepEqual(f.pacer.opCap(REDMI,'search.posts'),shared,'the Redmi keeps the phones’ caps');
  let at=afternoon;
- for(let i=0;i<4;i++){f.at(at);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),false,'search '+(i+1));f.pacer.started(ONEPLUS,'search.posts');f.pacer.finished(ONEPLUS,null,f.now(),'search.posts');at+=31*MIN;}
- f.at(at);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true,'a fifth search waits for tomorrow');
+ assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true,'OPPO permanently excludes unpinned search.posts');
+ for(let i=0;i<4;i++){f.at(at);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts',undefined,{pinned:true}),false,'pinned search '+(i+1));f.pacer.started(ONEPLUS,'search.posts');f.pacer.finished(ONEPLUS,null,f.now(),'search.posts');at+=31*MIN;}
+ f.at(at);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts',undefined,{pinned:true}),true,'a fifth pinned search waits for tomorrow');
  assert.equal(f.pacer.excludes(REDMI,'search.posts'),true,'Redmi permanently excludes unpinned search.posts');
  assert.equal(f.pacer.excludes(REDMI,'search.posts',undefined,{pinned:true}),false,'OPPO cap does not spill over to Redmi');
  assert.equal(profile.android.speed.max,1.5);assert.equal(profile.web.speed.max,1.5,'the pace never passes 1.5');

@@ -3,7 +3,7 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),{spawnSync}=require('node:child_process');
 const {Store}=require('../service/store');
 const {createInputLog}=require('../service/input_log');
-const {Desk,evidence,write,judge,nextRequest,copyRepo,sandbox,MAY_CHANGE,PER_DAY}=require('../tools/fixer/draft');
+const {Desk,evidence,write,judge,nextRequest,localAsk,FIXER_MAX_TOKENS,copyRepo,sandbox,MAY_CHANGE,PER_DAY}=require('../tools/fixer/draft');
 const DAY=86400000;
 
 // A small repository with one bug, and the same test entry point as ours.
@@ -114,4 +114,32 @@ try{fs.appendFileSync('.git/config','x');out.git=true;}catch{out.git=false;}
 net.connect(18199,'127.0.0.1').on('error',e=>{out.net=e.code;console.log(JSON.stringify(out));}).on('connect',()=>{out.net='open';console.log(JSON.stringify(out));process.exit();});`);
  const r=box(['node','test/probe.js']);assert.ok(r.ok,r.out);const o=JSON.parse(r.out);
  assert.deepEqual([o.home,o.run,o.git],[false,false,false]);assert.notEqual(o.net,'open');assert.ok(!/TOKEN|SECRET|KEY/.test(o.env),o.env);
+});
+
+test('localAsk sends X-LLM-Lane: batch and caps max_tokens <= 4096 so fixer never starves interactive slots',async()=>{
+ const calls=[];
+ const fakeFetch=async(url,init)=>{
+  calls.push({url,headers:init.headers,body:JSON.parse(init.body)});
+  return {ok:true,json:async()=>({choices:[{message:{role:'assistant',content:'ok'}}]})};
+ };
+ const source={base_url:'http://127.0.0.1:18199/',model:'local'};
+ assert.equal(FIXER_MAX_TOKENS,4096);
+
+ const askDefault=localAsk(source,'medium',{fetchImpl:fakeFetch});
+ const msg=await askDefault([{role:'user',content:'hi'}],[]);
+ assert.equal(msg.content,'ok');
+ assert.equal(calls[0].url,'http://127.0.0.1:18199/v1/chat/completions');
+ assert.equal(calls[0].headers['X-LLM-Lane'],'batch');
+ assert.equal(calls[0].body.max_tokens,4096);
+ assert.ok(calls[0].body.max_tokens<=4096);
+
+ // Oversized caller budget is strictly clamped to 4096; smaller budget is respected.
+ const askOversized=localAsk(source,'medium',{maxTokens:12000,fetchImpl:fakeFetch});
+ await askOversized([{role:'user',content:'hi'}],[]);
+ assert.equal(calls[1].headers['X-LLM-Lane'],'batch');
+ assert.equal(calls[1].body.max_tokens,4096);
+
+ const askSmall=localAsk(source,'medium',{maxTokens:2048,fetchImpl:fakeFetch});
+ await askSmall([{role:'user',content:'hi'}],[]);
+ assert.equal(calls[2].body.max_tokens,2048);
 });

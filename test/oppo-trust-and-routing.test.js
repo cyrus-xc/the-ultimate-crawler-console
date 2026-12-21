@@ -118,9 +118,12 @@ test('Q1+Q2 preferredDevices prioritizes web for background profile reads and pu
   assert.equal(oppoRec.daily_cap, 80);
   assert.equal(oppoRec.hourly_cap, 13);
   assert.deepEqual(oppoRec.runs['profile.posts'].run, [2, 5]);
-  // Web must be awake at 07:43 CST every day
+  assert.deepEqual(loadProfile('human_v1').android.devices[OPPO].exclude_ops, ['search.posts']);
+  // Web sleeps 02:00-06:30 CST (+-35m max shift+jitter => awake <= 07:05) so asleep at 03:30 and awake at 07:43 every day
   for (let d = 0; d < 14; d++) {
+    const at0330 = localDay(AFTERNOON) + d * DAY + 3 * HOUR + 30 * MIN;
     const at0743 = localDay(AFTERNOON) + d * DAY + 7 * HOUR + 43 * MIN;
+    assert.ok(pacer.sleepWindow(WEB, at0330), `web must sleep at 03:30 CST on day ${d}`);
     assert.equal(pacer.sleepWindow(WEB, at0743), null, `web must be awake at 07:43 CST on day ${d}`);
   }
 });
