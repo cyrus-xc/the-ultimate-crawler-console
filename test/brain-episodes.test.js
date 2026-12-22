@@ -22,12 +22,19 @@ function open(t) {
   return { brain, add, now: () => now, later: (ms) => { now += ms; } };
 }
 
+// The fixer runs this suite in a copy that is itself below /tmp, where the repository would count as temporary.
+function narrowTmp(t) {
+  const old = process.env.TMPDIR;
+  process.env.TMPDIR = fs.mkdtempSync(path.join(os.tmpdir(), 'narrow-'));
+  t.after(() => { fs.rmSync(process.env.TMPDIR, { recursive: true, force: true }); if (old === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = old; });
+}
 test('episodes.db is WAL with the agreed columns, and a test cannot open one outside the temp directory', (t) => {
   const { brain } = open(t);
   assert.equal(brain.db.pragma('journal_mode', { simple: true }), 'wal');
   assert.deepEqual(brain.db.prepare('SELECT name FROM pragma_table_info(?)').all('episodes').map((c) => c.name),
     ['id', 'ts_ms', 'surface', 'device_id', 'platform', 'op_kind', 'error_code', 'ui_sig', 'vision_class', 'vision_subject', 'evidence_json', 'hypothesis',
       'tool_name', 'tool_args_json', 'decided_by', 'verify_due_ms', 'verify_status', 'verify_detail_json', 'human_note']);
+  narrowTmp(t);
   assert.throws(() => openEpisodes({ runtime: path.join(__dirname, '..', 'runtime') }), { code: 'TEST_WRITE_OUTSIDE_TMP' });
 });
 

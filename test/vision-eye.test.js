@@ -189,7 +189,11 @@ test('only wording about the viewed profile, or a sure and prompt look, points a
 // ---- overnight-held.json ----
 const fixedClock = Date.parse('2026-12-11T01:35:00.000Z');
 
-test('a test process cannot write overnight-held.json outside the temp directory', () => {
+test('a test process cannot write overnight-held.json outside the temp directory', (t) => {
+  // The fixer runs this suite in a copy that is itself below /tmp.
+  const old = process.env.TMPDIR;
+  process.env.TMPDIR = tmp(t);
+  t.after(() => { if (old === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = old; });
   const live = path.join(__dirname, '..', 'runtime', 'watcher', 'overnight-held.json');
   const before = fs.existsSync(live) ? fs.readFileSync(live, 'utf8') : null;
   assert.throws(() => policy.recordOvernightHeld(live, { key: 'k', text: 'from a test' }, fixedClock), { code: 'TEST_WRITE_OUTSIDE_TMP' });
