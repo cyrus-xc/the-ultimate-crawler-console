@@ -30,10 +30,32 @@ function fixture(t,{running=true}={}){
  let clock=0;const runtime=new PhoneRuntime(adb,{now:()=>clock+=1000,binary,sha256:sha,contract:{package:'com.xingin.xhs',version:'9.51.0',apk_sha256:sha}});
  return {runtime,adb,state,calls,stat};
 }
-test('passive runtime borrows existing server and owns only its explicit forward',async t=>{
- const {runtime,calls}=fixture(t);assert.equal((await runtime.ensure()).endpoint,'127.0.0.1:41000');await runtime.close();
+// A frida-server left running by an earlier service process had no owner: once
+// wedged (NotSupportedError on every attach) close() never killed it.
+test('an orphaned xhs-lab-frida server is adopted by its /proc identity, then killed and respawned',async t=>{
+ const {runtime,state,calls}=fixture(t);
+ assert.equal((await runtime.ensure()).endpoint,'127.0.0.1:41000');
+ assert.deepEqual(runtime.ownedServer,{pid:'900',start:'12345'});
+ assert.ok(!calls.some(a=>(a[3]||'').includes(' -l ')),'the running server is used, not started twice');
+ await runtime.close();
  assert.ok(calls.some(a=>a[0]==='forward'&&a[1]==='--remove'&&a[2]==='tcp:41000'));
- assert.ok(!calls.some(a=>(a[3]||'').includes('kill ')));
+ assert.deepEqual(calls.map(a=>a[3]).filter(a=>a?.startsWith("'kill ")),["'kill 900'"],'only that pid');
+ assert.equal(runtime.ownedServer,null);assert.equal(state.running,false);
+ state.start='22222';state.forward=false;await runtime.restartApp();
+ assert.equal(calls.filter(a=>(a[3]||'').includes(' -l ')).length,1,'a fresh server is started');
+ assert.deepEqual(runtime.ownedServer,{pid:'900',start:'22222'});
+ assert.ok(!calls.some(a=>a.includes('kill-server')));
+});
+test('a remembered server that is gone is replaced by the one actually running',async t=>{
+ const {runtime,calls}=fixture(t);runtime.ownedServer={pid:'26330',start:'161107065'};
+ await runtime.ensure();assert.deepEqual(runtime.ownedServer,{pid:'900',start:'12345'});
+ await runtime.close();assert.deepEqual(calls.map(a=>a[3]).filter(a=>a?.startsWith("'kill ")),["'kill 900'"]);
+});
+test('two servers under the name, or one without a readable identity, are never adopted',async t=>{
+ const two=fixture(t),shell=two.adb.shell;two.adb.shell=async(...a)=>a[0]==='pidof'&&a[1]!=='com.xingin.xhs'?'900 901':shell(...a);
+ await assert.rejects(two.runtime.ensure(),{code:'RUNTIME_PROCESS_AMBIGUOUS'});assert.equal(two.runtime.ownedServer,null);
+ const odd=fixture(t),command=odd.adb.command;odd.adb.command=async a=>a[3]?.includes('/stat')?'unparseable':command(a);
+ await assert.rejects(odd.runtime.ensure(),{code:'RUNTIME_PROCESS_IDENTITY_UNAVAILABLE'});assert.equal(odd.runtime.ownedServer,null);
 });
 test('owned runtime cleanup is idempotent and checks process creation identity',async t=>{
  const {runtime,calls,stat}=fixture(t,{running:false});assert.equal(processStart(stat()),'12345');await runtime.ensure();await runtime.close();const count=calls.length;await runtime.close();

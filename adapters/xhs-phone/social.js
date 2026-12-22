@@ -43,6 +43,18 @@ const DENIED=/访问已被限制|检测到异常访问|安全验证|验证码|�
 // Feedback right after our own follow/send/publish tap. Checked only on short
 // labels at that moment, so a note's body text cannot brake the account.
 const ACTION_RISK=/操作(?:过于|太)?频繁|频繁操作|账号(?:存在)?异常|功能(?:暂时)?(?:已)?(?:被)?限制|已被限制|禁言|违反社区|社区规范|暂时无法(?:关注|私信|发送|发布)|关注(?:已)?达(?:到)?上限|今日关注|发送过于频繁/;
+// The same words can be about the account on screen, not ours: a muted creator's
+// profile says so in its header. OPPO follow #185 (12-22 08:05) took that banner
+// for its own restriction: a 20 h brake and a device fault for nothing.
+const TARGET_BANNER=/^(?:该|此|对方)(?:账号|帐号|用户|博主).{0,30}(?:禁言|封禁|封号|冻结|限制|违反|违规|异常)/;
+const targetBanner=nodes=>nodes.map(label).find(t=>t.length<=40&&TARGET_BANNER.test(t))||null;
+// Risk wording on screen and how often it shows. Taken right before our tap:
+// only what shows up beyond it afterwards is an answer to the tap.
+function riskLabels(nodes){
+ const seen=new Map();
+ for(const n of nodes){const t=label(n);if(t.length<=40&&ACTION_RISK.test(t))seen.set(t,(seen.get(t)||0)+1);}
+ return seen;
+}
 // The English wordings are guesses (no refused send seen on the Redmi yet).
 const DM_REFUSED=/发送失败|消息发送失败|对方(?:已)?(?:关闭|设置了)(?:私信|消息)|无法(?:给对方)?发送|你已被对方|已将你拉黑|对方暂不接收|被对方拒收|Failed to send|Message (?:failed|not sent)|Couldn't send|Unable to send|blocked you|not accepting messages/i;
 
@@ -367,8 +379,18 @@ class XhsSocial {
   if(nodes.some(n=>DENIED.test(label(n))))fail('XHS_ACCESS_RESTRICTED','platform');
   return nodes;
  }
- // Short feedback (toast/dialog) after one of our own actions.
- actionRisk(nodes){const hit=nodes.find(n=>label(n).length<=40&&ACTION_RISK.test(label(n)));if(hit){this.adb.logIncident?.({kind:'platform_signal',labels:[label(hit)]});fail('XHS_ACCESS_RESTRICTED','platform',label(hit));}}
+ // Short feedback (toast/dialog) after one of our own actions: risk wording that
+ // was not there before the tap (preTapLabels, from riskLabels) is about our account.
+ actionRisk(nodes,preTapLabels){
+  for(const [text,count] of riskLabels(nodes))if(count>(preTapLabels.get(text)||0)){
+   this.adb.logIncident?.({kind:'platform_signal',labels:[text]});fail('XHS_ACCESS_RESTRICTED','platform',text);
+  }
+ }
+ // The creator's own account is restricted: this item ends untapped, the phone is fine.
+ targetRestricted(nodes){
+  const banner=targetBanner(nodes);
+  if(banner){this.adb.logIncident?.({kind:'target_restricted',labels:[banner]});fail('TARGET_ACCOUNT_RESTRICTED','item',banner);}
+ }
  async tap(node,min=500,max=1400){this.guard();await this.adb.tap(node);await this.pause(min,max);}
  async key(...codes){this.guard();await this.adb.shell('input','keyevent',...codes.map(String));}
  async back(){await this.key(4);await this.pause(500,1300);}
@@ -549,6 +571,7 @@ class XhsSocial {
   let nodes=await this.openProfile(nickname,{redId:identity?.redId||null,followers:followers||identity?.followers||null});
   let state=followState(nodes);
   if(state?.state==='followed')return {state:'already',notes_read:0};
+  this.targetRestricted(nodes);
   await this.pause(1500,5000);
   const opened=new Set();let read=0;
   for(let i=0;i<read_notes;i++){
@@ -561,11 +584,14 @@ class XhsSocial {
    nodes=await this.ui();
    await this.scroll(nodes,1);await this.pause(2500,6000);
   }
-  nodes=await this.profileTop(nickname);
-  state=followState(nodes);
+  await this.profileTop(nickname);
+  await this.pause(700,2600);
+  // Read again right before the tap: what is on screen now is not its answer.
+  nodes=await this.profileTop(nickname);state=followState(nodes);
   if(!state)fail('FOLLOW_CONTROL_UNAVAILABLE');
   if(state.state==='followed')return {state:'already',notes_read:read};
-  await this.pause(700,2600);
+  this.targetRestricted(nodes);
+  const preTapLabels=riskLabels(nodes);
   await this.tap(state.node,900,1800);
   this.trace.push('follow_tap');
   // The App may show something else for a moment after the tap (seen on the
@@ -573,7 +599,7 @@ class XhsSocial {
   // Look a while longer, never tap again, and keep what was on screen.
   let visionTried=false;
   for(let attempt=0;attempt<6;attempt++){
-   nodes=await this.ui();this.actionRisk(nodes);
+   nodes=await this.ui();this.actionRisk(nodes,preTapLabels);
    // The 小红书号 seen here is kept with the follow: the DM to this creator
    // finds the same account among namesakes by it.
    if(isProfile(nodes)&&followState(nodes)?.state==='followed'){await this.pause(1500,4500);const red=profileRedId(nodes);return {state:'followed',notes_read:read,...(red?{red_id:red}:{})};}
@@ -583,7 +609,7 @@ class XhsSocial {
     try{cleared=await this.nav.tryVisionDismiss('FOLLOW_UNCONFIRMED',nodes);}
     catch(err){if(err?.code==='VERIFICATION_REQUIRED')fail('VERIFICATION_REQUIRED','platform','PHONE_VISION_CAPTCHA');throw err;}
     if(cleared){
-     nodes=await this.ui();this.actionRisk(nodes);
+     nodes=await this.ui();this.actionRisk(nodes,preTapLabels);
      if(isProfile(nodes)&&followState(nodes)?.state==='followed'){await this.pause(1500,4500);const red=profileRedId(nodes);return {state:'followed',notes_read:read,...(red?{red_id:red}:{})};}
     }
    }
@@ -591,8 +617,10 @@ class XhsSocial {
   }
   fail('FOLLOW_UNCONFIRMED','item',nodes.map(label).filter(Boolean).slice(0,20).join('|'));
  }
- async openChat(nickname,{redId=null,followers=null,userId=null}={}){
+ // toSend: a message will go out (reading a thread is fine with a muted creator).
+ async openChat(nickname,{redId=null,followers=null,userId=null,toSend=false}={}){
   let nodes=await this.openProfile(nickname,{redId,followers,userId});
+  if(toSend)this.targetRestricted(nodes);
   await this.pause(2000,7000);
   if(this.random()<.5){await this.scroll(nodes,1);await this.pause(1500,5000);nodes=await this.profileTop(nickname);}
   const {message}=profileControls(nodes);
@@ -609,7 +637,7 @@ class XhsSocial {
   const ident=user_id?this.identify(user_id):null;
   const redId=red_id||ident?.redId||null;
   const knownFans=followers||ident?.followers||null;
-  let nodes=await this.openChat(nickname,{redId,followers:knownFans,userId:user_id||null});
+  let nodes=await this.openChat(nickname,{redId,followers:knownFans,userId:user_id||null,toSend:true});
   const wanted=normalizeText(message);
   // A retry after an uncertain send must not send twice.
   if(inChat(nodes,wanted))return {state:'already'};
@@ -636,10 +664,11 @@ class XhsSocial {
    this.trace.push('dry_run_ready');await this.back();await this.back();
    return {state:'ready'};
   }
+  const preTapLabels=riskLabels(nodes);
   await this.tap(send,1200,2600);
   this.trace.push('send_tap');
   for(let attempt=0;attempt<4;attempt++){
-   nodes=await this.ui();this.actionRisk(nodes);
+   nodes=await this.ui();this.actionRisk(nodes,preTapLabels);
    const refused=nodes.find(n=>DM_REFUSED.test(label(n)));
    if(refused)fail('DM_SEND_REFUSED','item',label(refused));
    const input=chatInput(nodes);
@@ -814,11 +843,11 @@ class XhsSocial {
  // After the one tap on 发笔记: 'published' (the note is on the 我 tab, or the App
  // said "Posted."), 'editor' (the last look still showed the editor) or
  // 'unknown'. Never taps again.
- async confirmPublished(title){
+ async confirmPublished(title,preTapLabels){
   let nodes,posted=false;
   for(let attempt=0;attempt<8;attempt++){
    await this.pause(2500,6000);
-   nodes=await this.ui();this.actionRisk(nodes);
+   nodes=await this.ui();this.actionRisk(nodes,preTapLabels);
    if(isEditor(nodes))continue;
    if(!tabBar(nodes)){
     if(nodes.some(n=>POSTED.test(label(n)))){posted=true;this.trace.push('app_said_posted');}
@@ -848,9 +877,10 @@ class XhsSocial {
    if(!isEditor(nodes)||!button)fail('PUBLISH_CONTROL_UNAVAILABLE');
    if(editorText(editorFields(nodes).title,TITLE_HINTS)!==title)fail('PUBLISH_TITLE_MISMATCH');
    if(dry_run){this.trace.push('dry_run_ready');return {state:'ready'};}
+   const preTapLabels=riskLabels(nodes);
    await this.tap(button,2000,4000);
    published=true;this.trace.push('publish_tap');
-   const seen=await this.confirmPublished(title);
+   const seen=await this.confirmPublished(title,preTapLabels);
    if(seen==='published')return {state:'published'};
    if(seen==='editor'){
     // The editor never closed, so the tap did nothing. Leave it without saving

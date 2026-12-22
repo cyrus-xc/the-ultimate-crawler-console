@@ -122,6 +122,12 @@ class PhoneConsumer {
   const ms=r()<session.longChance?40000+50000*r():8000+12000*Math.pow(r(),session.skew);
   return Math.max(5000,ms-searchMs);
  }
+ // A phone kept off search.posts (exclude_ops, its own or its probation's) must
+ // not search its way to a profile either. store.pacer is set by service/main.js.
+ searchExcluded(){
+  const pacer=this.store.pacer;
+  return !!pacer&&(pacer.deviceExcludes(this.deviceId,'search.posts')||!!pacer.probation(this.deviceId)?.exclude_ops?.includes('search.posts'));
+ }
  // Nickname and 小红书号 from this user_id's own last profile read, or null.
  knownIdentity(userId){return require('./identity').knownIdentity(this.store,userId);}
  // Linger on the profile just read: 1-3 scrolls of its grid and sometimes one
@@ -175,7 +181,7 @@ class PhoneConsumer {
    // A profile read reaches the profile by search or by link (drawn per
    // profile) and lingers there afterwards. Discovery walks have their own pace.
    const visit=['profile.get','profile.posts'].includes(operation)&&!context.discovery?{session:this.profileSession(),searchMs:0,openedAt:null,path:null}:null;
-   if(visit)visit.bySearch=this.random()<visit.session.searchShare;
+   if(visit)visit.bySearch=this.random()<visit.session.searchShare&&!this.searchExcluded();
    const openProfile=async()=>{
     if(!visit)return nav.openProfile(claim.target.user_id);
     if(visit.bySearch&&!visit.path){

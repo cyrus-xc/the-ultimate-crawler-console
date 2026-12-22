@@ -57,7 +57,8 @@ async function start({env=process.env,listen=true}={}){
   require('./headless_adapters').registerHeadlessAdapters(store,{env,adapters});
   const {phoneConfig,registerPhoneAdapters,uiCapabilities}=require('./phone_adapters'),phoneSettings=phoneConfig(env);
   const phoneActivity=parsePhoneActivity(env.PHONE_ACTIVITY);
-  const registerPhones=()=>{
+  // A phone's XHS operations and its Douyin/UI ones are registered in two steps: one change, not two.
+  const registerPhones=()=>store.coalesceRegistrations(()=>{
    registerPhoneAdapters({store,gateway,adapters,config:phoneSettings,selectorRoot:path.join(root,'selectors'),stateDir:root});
    for(const configured of phoneSettings?.devices||[]){
     const utilityCapabilities=uiCapabilities(configured);
@@ -72,14 +73,14 @@ async function start({env=process.env,listen=true}={}){
       textInput:xhs.textInput!==false,
       activity:phoneActivityEnabled(phoneActivity,device.id)&&typeof xhs.activity==='function'?(...args)=>xhs.activity(...args):undefined,close:async()=>{await xhs.close?.();await douyin.close?.();}});
    }
-  };
+  });
   registerPhones();if(phoneSettings){registrationTimer=setInterval(()=>{try{registerPhones();}catch{}},5000);registrationTimer.unref();}
   if(gateway){
    const {ConnectionRecovery}=require('./connection_recovery');
    connectionRecovery=new ConnectionRecovery(store,gateway,inventory,{hasDisplay:id=>displays.usesDevice(id)}).start();
   }
   // CRAWLER_PACING_PROFILE (config/pacing.json) enables per-device pacing.
-  if(env.CRAWLER_PACING_PROFILE){const {Pacer,loadProfile,applyWebAccountPacing}=require('./pacer');const {loadXhsWebAccounts}=require('./web_adapters');pacer=new Pacer(store,applyWebAccountPacing(loadProfile(env.CRAWLER_PACING_PROFILE),loadXhsWebAccounts({env})),{rhythmPlanFile:path.join(root,'watcher','rhythm-plan.json')});}
+  if(env.CRAWLER_PACING_PROFILE){const {Pacer,loadProfile,applyWebAccountPacing}=require('./pacer');const {loadXhsWebAccounts}=require('./web_adapters');pacer=new Pacer(store,applyWebAccountPacing(loadProfile(env.CRAWLER_PACING_PROFILE),loadXhsWebAccounts({env})),{rhythmPlanFile:path.join(root,'watcher','rhythm-plan.json')});store.pacer=pacer;}
   scheduler=new Scheduler(store,adapters,{pacer});scheduler.start();
   if(gateway){
    const {PhoneWarmup}=require('./phone_warmup');

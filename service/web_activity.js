@@ -43,6 +43,12 @@ const REPLY_ACTIONS=new Set(['sent','saved','skipped']);
 // write failed or waits), no_response (3-day silence, set here only).
 const SAVE_STATUS=new Set(['wechat_saved','wechat_saved_pending']);
 const NO_RESPONSE_MS=3*DAY;
+// A creator whose follow or DM ended on one of these is left alone by that device
+// for a week: follow #185 failed on OPPO and 89 min later #188 was approved for the
+// same creator on the same phone (12-22).
+const TARGET_QUARANTINE_MS=7*DAY,TARGET_QUARANTINE_CODES=['TARGET_ACCOUNT_RESTRICTED','XHS_ACCESS_RESTRICTED'];
+// An approved activity that still has not run after this long is reported once.
+const STALE_APPROVED_MS=72*HOUR,STALE_CHECK_MS=10*MIN;
 
 class WebActivity {
  constructor(store,adapters,{pacer=null,random=Math.random,onError=()=>{},browseMinutesPerDay=90,followsPerDay=5,
@@ -63,6 +69,7 @@ class WebActivity {
   // reply, what a person did with it, and a creator who went silent.
   const cols=new Set(this.store.db.prepare('PRAGMA table_info(dm_threads)').all().map(c=>c.name));
   for(const [name,type] of Object.entries(THREAD_COLUMNS))if(!cols.has(name))this.store.db.exec(`ALTER TABLE dm_threads ADD COLUMN ${name} ${type}`);
+  if(!this.store.db.prepare('PRAGMA table_info(activities)').all().some(c=>c.name==='stale_at'))this.store.db.exec('ALTER TABLE activities ADD COLUMN stale_at INTEGER');
  }
  now(){return this.store.now();}
  // phoneActivity: true (every phone) or a Set of phone ids (e.g. a new account waits).
@@ -75,12 +82,46 @@ class WebActivity {
   if(!d||!['web','android'].includes(d.kind)||!this.capable(d))throw problem('ACTIVITY_DEVICE_REQUIRED',404);
   return d;
  }
+ hasPacing(){return !!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_pacing'").get();}
+ // Why this device takes no new proposal now, or null.
+ held(d,now=this.now()){
+  if(d.quarantined)return 'ACTIVITY_DEVICE_QUARANTINED';
+  if(d.faults?.xiaohongshu)return 'ACTIVITY_DEVICE_FAULTED';
+  if(this.hasPacing()&&this.store.db.prepare('SELECT 1 FROM device_pacing WHERE device_id=? AND brake_until>?').get(d.id,now))return 'ACTIVITY_DEVICE_BRAKED';
+  return null;
+ }
+ // Creators this device leaves alone (see TARGET_QUARANTINE_MS), by user_id.
+ quarantinedTargets(deviceId,now=this.now()){
+  return new Set(this.store.db.prepare(`SELECT DISTINCT lower(json_extract(payload,'$.user_id')) uid FROM activities WHERE device_id=? AND kind IN ('follow','dm') AND state='failed'
+   AND done_at>? AND json_extract(result,'$.code') IN (SELECT value FROM json_each(?))`).all(deviceId,now-TARGET_QUARANTINE_MS,JSON.stringify(TARGET_QUARANTINE_CODES)).map(r=>r.uid));
+ }
+ // Approved work that waits too long: one activity.stale_approved event each, and
+ // expiry where config/activity.json sets approved_ttl_hours ({dm,post}, per device
+ // or for all; none by default). A post counts from its planned time.
+ sweepStale(now=this.now()){
+  const found=[];
+  for(const r of this.store.db.prepare(`SELECT id,kind,device_id,stale_at,coalesce(decided,created) since,json_extract(payload,'$.not_before') nb FROM activities WHERE state='approved' AND coalesce(decided,created)<=?`).all(now-HOUR)){
+   if(this.running.has(r.device_id))continue;
+   const planned=typeof r.nb==='string'?Date.parse(r.nb):Number(r.nb),age=now-Math.max(r.since,Number.isFinite(planned)?planned:0);
+   const ttl=['dm','post'].includes(r.kind)?Number((this.settingsFor(r.device_id)?.approved_ttl_hours||this.plan.approved_ttl_hours)?.[r.kind]):NaN;
+   if(ttl>0&&age>=ttl*HOUR){
+    this.store.db.prepare(`UPDATE activities SET state='expired',done_at=?,result=? WHERE id=? AND state='approved'`).run(now,JSON.stringify({code:'APPROVAL_EXPIRED'}),r.id);
+    this.store.event(null,'activity.expired',{activity_id:r.id,kind:r.kind,device_id:r.device_id});
+   }else if(age>=STALE_APPROVED_MS&&!r.stale_at){
+    this.store.db.prepare('UPDATE activities SET stale_at=? WHERE id=?').run(now,r.id);
+    this.store.event(null,'activity.stale_approved',{activity_id:r.id,kind:r.kind,device_id:r.device_id,age_h:Math.floor(age/HOUR)});
+    found.push(r.id);
+   }
+  }
+  return found;
+ }
  // ---- proposals and decisions ----
  propose(kind,deviceId,payload,{note=null}={}){
   kind=ALIAS[kind]||kind;
   if(!KINDS.has(kind))throw problem('ACTIVITY_KIND_INVALID',400);
   const d=this.device(deviceId);
   if(!this.allows(d.id,kind))throw problem('ACTIVITY_DEVICE_REQUIRED',404);
+  const barred=()=>{if(this.quarantinedTargets(d.id).has(payload.user_id.toLowerCase()))throw problem('ACTIVITY_TARGET_QUARANTINED',409);};
   // A phone that cannot type Chinese text (no clipboard helper) cannot send
   // a message, write a post or read topics; refuse now, not at send time.
   if(['dm','post','topics'].includes(kind)&&d.kind==='android'&&this.adapters.get(d.id)?.textInput===false)throw problem('ACTIVITY_UNSUPPORTED',400);
@@ -90,6 +131,7 @@ class WebActivity {
    if(d.kind==='web')throw problem('ACTIVITY_UNSUPPORTED',400);
    if(!/^[a-f0-9]{24}$/i.test(payload?.user_id||'')||typeof payload?.message!=='string'||!payload.message.trim()||payload.message.length>500)
     throw problem('ACTIVITY_PAYLOAD_INVALID',400);
+   if(!payload.reply)barred();
    // A creator who stayed silent after our last message gets nothing more.
    if(this.silent(payload.user_id))throw problem('DM_NO_RESPONSE',409);
    // One opening message per creator, ever; replies come through reply().
@@ -98,6 +140,7 @@ class WebActivity {
   }
   if(kind==='follow'){
    if(!/^[a-f0-9]{24}$/i.test(payload?.user_id||''))throw problem('ACTIVITY_PAYLOAD_INVALID',400);
+   barred();
    const minFans=Number(this.settingsFor(d.id)?.fan_follow_min);
    if(Number.isFinite(minFans)&&minFans>0&&Number.isFinite(payload?.followers)&&payload.followers<minFans)throw problem('FOLLOW_MIN_FOLLOWERS_NOT_MET',400);
    // One account per creator. Only an approved DM that waits for this account's
@@ -123,6 +166,10 @@ class WebActivity {
    if(payload.dry_run&&!(kind==='post'&&['android','web'].includes(d.kind)))throw problem('ACTIVITY_DRY_RUN_UNSUPPORTED',400);
   }
   const now=this.now();
+  // Nothing new for a device that is out. A person's reply still queues: it is
+  // not proposed again by itself, and goes out once the device is back.
+  const held=payload?.reply?null:this.held(d,now);
+  if(held)throw problem(held,409);
   const autoFollow=kind==='follow'&&Boolean(this.autoApproveFollow);
   const state=(kind==='topics'||autoFollow)?'approved':'proposed';
   const autoAt=(kind==='follow'&&!autoFollow)?now+this.followNoticeMs:null;
@@ -249,8 +296,7 @@ class WebActivity {
   // Follows not run within FOLLOW_TTL expire, so stale proposals never pile up.
   this.store.db.prepare(`UPDATE activities SET state='expired',done_at=? WHERE kind='follow' AND state='proposed' AND created<=?`).run(now,now-FOLLOW_TTL);
   // Approved follows pause expiry while their device is actively braked, and receive +24h grace if a brake occurred after creation.
-  const hasPacing=!!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_pacing'").get();
-  if(hasPacing){
+  if(this.hasPacing()){
    this.store.db.prepare(`UPDATE activities SET state='expired',done_at=? WHERE kind='follow' AND state='approved'
     AND NOT EXISTS (SELECT 1 FROM device_pacing p WHERE p.device_id=activities.device_id AND p.brake_until>?)
     AND ((NOT EXISTS (SELECT 1 FROM device_pacing p WHERE p.device_id=activities.device_id AND p.last_brake_at>=activities.created) AND created<=?)
@@ -268,7 +314,7 @@ class WebActivity {
   const active=this.active(deviceId,now);
   // Silent creators first: their waiting DMs are withdrawn before any is picked.
   this.markSilent(now);
-  // Check recent crawl completion for phones so neither opening DMs nor replies fire seconds after crawling.
+  // Check recent crawl completion for phones so no follow, opening DM or reply fires seconds after crawling.
   const coolMin=Number(this.settingsFor(deviceId)?.dm_crawl_cooldown_min||0);
   const replyCoolMin=Number(this.settingsFor(deviceId)?.reply_crawl_cooldown_min??(coolMin>0?Math.min(10,coolMin):0));
   let lastCrawl=0;
@@ -303,11 +349,13 @@ class WebActivity {
    const p=approvedPost(true);
    if(p)return {kind:'post',activity:this.get(p.id)};
   }
+  const barred=this.quarantinedTargets(deviceId,now);
   // Opening messages 1-3 days (drawn per creator) after the follow; deferred above if within dm_crawl_cooldown_min.
   if(active&&!crawlCooling&&this.allows(deviceId,'dm')&&done('dm',actDay).n<this.target(deviceId,'dm',actDay)&&spaced('dm')){
    const [d0,d1]=this.plan.dm_after_days||[1,3];
    for(const row of this.store.db.prepare(`SELECT id FROM activities WHERE kind='dm' AND device_id=? AND state='approved' AND json_extract(payload,'$.reply') IS NULL ORDER BY id`).all(deviceId)){
     const m=this.get(row.id),uid=m.payload.user_id;
+    if(barred.has(uid.toLowerCase()))continue;
     // Only after this same account followed the creator.
     const followed=this.store.db.prepare(`SELECT done_at FROM activities WHERE kind='follow' AND device_id=? AND state='done' AND json_extract(payload,'$.user_id')=? ORDER BY id DESC LIMIT 1`).get(deviceId,uid);
     if(followed&&now-followed.done_at>=(d0+seeded('dm:'+uid)*(d1-d0))*DAY)return {kind:'dm',activity:m};
@@ -316,8 +364,8 @@ class WebActivity {
   const follows=done('follow',actDay);
   const planned=!!this.settingsFor(deviceId);
   const followCap=planned?this.target(deviceId,'follow',actDay):this.followsPerDay;
-  if(active&&follows.n<followCap&&(planned?spaced('follow'):(!follows.last||now-follows.last>=this.followGapMs))){
-   const f=first('follow');
+  if(active&&!crawlCooling&&this.allows(deviceId,'follow')&&follows.n<followCap&&(planned?spaced('follow'):(!follows.last||now-follows.last>=this.followGapMs))){
+   const f=this.store.db.prepare(`SELECT id,lower(json_extract(payload,'$.user_id')) uid FROM activities WHERE kind='follow' AND device_id=? AND state='approved' ORDER BY id`).all(deviceId).find(r=>!barred.has(r.uid));
    if(f)return {kind:'follow',activity:this.get(f.id)};
   }
   if(phone)return null;   // phones browse through the warm-up runner
@@ -350,6 +398,7 @@ class WebActivity {
  tick(){
   if(this.closing||!this.pacer)return;
   const now=this.now();
+  if(now-(this.staleCheckedAt??-Infinity)>=STALE_CHECK_MS){this.staleCheckedAt=now;this.sweepStale(now);}
   for(const d of this.store.devices()){
    if(this.running.has(d.id)||!this.eligible(d)){this.freeSince.delete(d.id);continue;}
    if(!this.freeSince.has(d.id))this.freeSince.set(d.id,now);

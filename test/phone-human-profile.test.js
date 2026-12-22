@@ -112,6 +112,18 @@ test('the search path is chosen by the session share and pays for itself out of 
  const v=f.visits[0];assert.equal(v.path,'search');assert.equal(v.search_ms,6000);
  assert.ok(Math.abs(v.dwell_ms-(8000+12000*Math.pow(.5,1.4)-6000))<=1);
 });
+// exclude_ops:["search.posts"] kept the queue's searches off a phone while its
+// profile reads still searched their way in (30-90% of them).
+test('a phone excluded from search.posts always opens profiles by link',async t=>{
+ for(const [name,pacer] of [['device',{deviceExcludes:(id,op)=>id==='p'&&op==='search.posts',probation:()=>null}],
+  ['probation',{deviceExcludes:()=>false,probation:()=>({exclude_ops:['search.posts']})}]]){
+  const f=fixture(t,{random:scripted(.5,.5,.5,.5,.1)});f.store.pacer=pacer;await f.run();
+  assert.equal(f.store.request(f.request.id).state,'succeeded');
+  assert.equal(f.events.includes('search'),false,name);assert.equal(f.events[0],'link');assert.equal(f.visits[0].path,'link');
+ }
+ const open=fixture(t,{random:scripted(.5,.5,.5,.5,.1)});open.store.pacer={deviceExcludes:()=>false,probation:()=>null};await open.run();
+ assert.equal(open.events[0],'search','a phone that may search still does');
+});
 test('an unmatched search or an unknown nickname falls back to the profile link',async t=>{
  let f=fixture(t,{random:scripted(.5,.5,.5,.5,.1)});f.nav.openProfileBySearch=async()=>{f.events.push('search');return false;};await f.run();
  assert.deepEqual(f.events.slice(0,3),['search','link','captured']);assert.equal(f.visits[0].fallback,'search_unmatched');

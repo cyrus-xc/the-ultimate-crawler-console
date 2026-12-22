@@ -41,10 +41,10 @@ test('gaps between items vary within the profile bounds and a device waits for i
   while(!f.pacer.ready(REDMI))f.at(f.pacer.state(REDMI).until);
  }
  const real=gaps.filter(g=>g<=30000);
- assert.ok(real.every(g=>g>=3000&&g<=30000));
+ assert.ok(real.every(g=>g>=8000&&g<=30000),'a phone never goes below its 8-15 s floor');
  assert.ok(new Set(real.map(g=>Math.round(g/10))).size>100,'gaps must not repeat a fixed value');
  const sorted=[...real].sort((a,b)=>a-b),median=sorted[sorted.length>>1];
- assert.ok(median>5000&&median<12000,'median near 8 s: '+median);
+ assert.ok(median>8000&&median<16000,'median inside the 8-15 s floor band: '+median);
 });
 
 test('a run of items is followed by a short break and the daily cap stops the device',t=>{
@@ -159,20 +159,21 @@ test('a clean day speeds a device up 5%, a brake returns to the last clean level
  assert.ok(f.pacer.pace(ONEPLUS)>1.05,'after the cap expires it may try again');
 });
 
-test('a faster level shortens the gaps between items',t=>{
- const draw=pace=>{
+test('a faster level shortens the gaps between items, on a phone never below the 8 s floor',t=>{
+ const draw=(id,pace)=>{
   let seed=42;const rng=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296;};
-  const f=pacing(t,afternoon,{speed:true,random:rng});f.at(afternoon+60000);f.pacer.state(REDMI);
-  f.store.db.prepare('UPDATE device_pacing SET pace=?,pace_since=? WHERE device_id=?').run(pace,f.now(),REDMI);
+  const f=pacing(t,afternoon,{speed:true,random:rng});f.at(afternoon+60000);f.pacer.state(id);
+  f.store.db.prepare('UPDATE device_pacing SET pace=?,pace_since=? WHERE device_id=?').run(pace,f.now(),id);
   const gaps=[];
-  for(let i=0;i<50;i++){let st=f.pacer.state(REDMI);while(st.state!=='ready'){f.at(st.until);st=f.pacer.state(REDMI);}
-   f.pacer.started(REDMI);f.pacer.finished(REDMI);const g=f.pacer.state(REDMI);if(g.state==='gap')gaps.push(g.until-f.now());}
+  for(let i=0;i<50;i++){let st=f.pacer.state(id);while(st.state!=='ready'){f.at(st.until);st=f.pacer.state(id);}
+   f.pacer.started(id);f.pacer.finished(id);const g=f.pacer.state(id);if(g.state==='gap')gaps.push(g.until-f.now());}
   const sorted=gaps.sort((a,b)=>a-b);
   return {sorted,median:sorted[sorted.length>>1]};
  };
- const slow=draw(1),fast=draw(2);
+ const slow=draw('web:xhs:default',1),fast=draw('web:xhs:default',2);
  assert.ok(fast.median<slow.median*0.75,'double speed shortens median gap: '+fast.median+' vs '+slow.median);
  assert.ok(fast.sorted[0]>=2999,'never below 3 s (rounding aside)');
+ assert.ok(draw(REDMI,2).sorted[0]>=8000,'double speed does not break the phone floor');
 });
 
 test('after a break the first item waits 10-25 seconds more',t=>{

@@ -633,3 +633,52 @@ test('an editor that stays open after the tap is closed without saving: PUBLISH_
  const miss=seen.find(e=>e.code==='PUBLISH_NOT_SENT');
  assert.ok(miss&&miss.labels.includes(POST.title),'the last screen is kept');
 });
+
+// ---- whose account is restricted (OPPO follow #185, 12-22 08:05) ----------------------
+const BANNER='该账号因违反相关社区规则，已被禁言';
+const withLabel=(text,when=()=>true)=>f=>when(f)?[...profileScreen(f),node(text,[56,1100,1384,1160])]:profileScreen(f);
+const incidents=phone=>{const seen=[];phone.logIncident=e=>seen.push(e);return seen;};
+test('a muted creator is refused untapped as an item: no platform signal, no device scope',async()=>{
+ const phone=profileWorld({screens:{profile:withLabel(BANNER)}}),seen=incidents(phone);
+ await assert.rejects(social(phone).s.run('/follow',{nickname:NICK,read_notes:0}),e=>{
+  assert.equal(e.code,'TARGET_ACCOUNT_RESTRICTED');assert.equal(e.scope,'item');assert.equal(e.detail,BANNER);
+  const n=normalize(e);assert.equal(n.code,'TARGET_ACCOUNT_RESTRICTED');assert.equal(n.scope,'item');return true;});
+ assert.equal(phone.state.followTaps,undefined,'never tapped');
+ assert.deepEqual(seen.map(e=>e.kind),['target_restricted']);
+});
+test('a banner that only shows after the notes were read still stops the tap',async()=>{
+ const phone=profileWorld({screens:{profile:withLabel(BANNER,f=>f.state.opened.length>0)}});
+ await assert.rejects(social(phone).s.run('/follow',{nickname:NICK,read_notes:1}),{code:'TARGET_ACCOUNT_RESTRICTED',scope:'item'});
+ assert.equal(phone.state.followTaps,undefined);
+});
+test('risk wording already on the profile does not brake us; wording the tap brings up does',async()=>{
+ const bio='旧号被禁言了，这是新号';
+ assert.equal((await social(profileWorld({screens:{profile:withLabel(bio)}})).s.run('/follow',{nickname:NICK,read_notes:0})).state,'followed');
+ for(const extra of ['关注已达上限',bio]){   // a second copy of the same words is new too
+  const phone=profileWorld({screens:{profile:withLabel(bio),refused:f=>[...withLabel(bio)(f),node(extra,[400,1500,1040,1600])]}}),seen=incidents(phone);
+  phone.state.refuse=true;
+  await assert.rejects(social(phone).s.run('/follow',{nickname:NICK,read_notes:0}),{code:'XHS_ACCESS_RESTRICTED',scope:'platform'});
+  assert.equal(seen.filter(e=>e.kind==='platform_signal').length,1);
+ }
+});
+test('a DM: the creator\'s own words about a ban are not ours, a new warning is, a muted creator gets none',async()=>{
+ const chat=(after)=>f=>[...dmScreen(f),node('我上周被禁言了',[180,300,700,400]),...(after&&f.state.sent?[node(after,[420,1400,1020,1500])]:[])];
+ const ok=profileWorld({screens:{dm:chat()}});
+ assert.deepEqual(await social(ok).s.run('/dm',{nickname:NICK,message:MESSAGE}),{state:'sent'});
+ await assert.rejects(social(profileWorld({screens:{dm:chat('发送过于频繁')}})).s.run('/dm',{nickname:NICK,message:MESSAGE}),{code:'XHS_ACCESS_RESTRICTED',scope:'platform'});
+ const muted=profileWorld({screens:{profile:withLabel(BANNER)}});
+ await assert.rejects(social(muted).s.run('/dm',{nickname:NICK,message:MESSAGE}),{code:'TARGET_ACCOUNT_RESTRICTED',scope:'item'});
+ assert.equal(muted.state.sent,undefined);
+});
+test('a post: risk wording in our own editor is not an answer to the publish tap, a new warning is',async t=>{
+ const title='账号异常怎么办';
+ const run=warning=>{
+  const phone=publishWorld(),me=phone.screens.me,home=phone.screens.home;
+  phone.screens.me=()=>me().map(n=>/^笔记,周末/.test(n['content-desc'])?{...n,'content-desc':'笔记,周末的甜品小记,来自小红薯6AFF255D,0赞，'}:n);
+  if(warning)phone.screens.home=f=>f.state.publishTaps?[...clone(load(home)),node(warning,[400,1500,1040,1600])]:clone(load(home));
+  const editor=phone.screens.editor;phone.screens.editor=f=>[...editor(f),node(title,[56,900,900,960])];
+  return social(phone).s.run('/publish',{...POST,images:images(t)});
+ };
+ assert.deepEqual(await run(null),{state:'published'});
+ await assert.rejects(run('违反社区规范'),{code:'XHS_ACCESS_RESTRICTED',scope:'platform'});
+});

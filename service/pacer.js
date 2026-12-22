@@ -22,6 +22,10 @@ function loadProfile(name,file=path.join(__dirname,'..','config','pacing.json'))
  return all[name];
 }
 
+// No two items on a phone closer than this, whatever the priority, pace or rhythm
+// plan: gap_s.min 5 s x a 0.85 multiplier let campaign reads follow one another
+// about every 5 s (Redmi 12-18 09:46-12:57).
+const PHONE_GAP_FLOOR_S=[8,15];
 const HEADLESS_DEFAULT={gap_s:{median:1,sigma:0.3,min:0.5,max:3},burst:[50,100],break_s:[5,15],daily_cap:5000,start_stagger_s:[0,1]};
 class Pacer {
  constructor(store,profile,{random=Math.random,now=()=>store.now(),rhythmPlanFile=null}={}){
@@ -434,6 +438,7 @@ class Pacer {
   // never a burst of profiles even when the hourly allowance is unused.
   const rate=this.rateFor(id,op);
   if(rate)gap=Math.max(gap,Math.round(speed(HOUR/rate.per_hour*this.between(rate.spread||[0.4,1.6]))*gMul));
+  if(this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind==='android')gap=Math.max(gap,Math.round(this.between(PHONE_GAP_FLOOR_S)*1000));
   const bf=this.effectiveBurstFactors(id,now);
   const update={next_at:Math.round(now+gap),burst_left:row.burst_left,break_until:row.break_until};
   if(row.burst_left<=0){

@@ -69,6 +69,9 @@ function profilePageMiss(error,platform,operation,kind){
   return error?.code==='PHONE_FIRST_PAGE_UNOBSERVED' && error.scope==='device' &&
     platform==='xiaohongshu' && operation==='profile.posts' && kind==='android';
 }
+// Ports for new phones' clipboard helpers. 38617 and 38618 stay with the phones
+// that have them; 38619 belongs to the older xhs_root project.
+const CLIPBOARD_PORTS={from:38620,to:38639};
 class Store {
   constructor(filename=':memory:', {now=Date.now,leaseMs=30000,externalIdleTimeoutMs,env=process.env,rawEvidence=new RawEvidenceStore()}={}) {
     require('./raw_migration').assertReadable(filename,rawEvidence);
@@ -123,9 +126,7 @@ class Store {
         this.db.exec('ALTER TABLE lease_activity ADD COLUMN had_user_input INTEGER NOT NULL DEFAULT 0');
       }
       for(const d of this.db.prepare("SELECT id FROM devices WHERE kind='android' AND clipboard_port IS NULL ORDER BY id").all()){
-        const next=this.db.prepare('SELECT coalesce(max(clipboard_port),38616)+1 port FROM devices').get().port;
-        if(next>65535)throw problem('CLIPBOARD_PORT_CAPACITY',500);
-        this.db.prepare('UPDATE devices SET clipboard_port=? WHERE id=?').run(next,d.id);
+        this.db.prepare('UPDATE devices SET clipboard_port=? WHERE id=?').run(this.nextClipboardPort(),d.id);
       }
       this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS device_clipboard_port ON devices(clipboard_port)');
       const seedAt=this.now();
@@ -181,6 +182,23 @@ class Store {
   }
   devices(){return this.db.prepare('SELECT d.*,l.owner,l.expires,l.attempt_id FROM devices d LEFT JOIN leases l ON l.device_id=d.id ORDER BY d.id').all()
     .map(d=>({...d,capabilities:parse(d.capabilities),faults:parse(d.faults)}));}
+  nextClipboardPort(){
+    const used=new Set(this.db.prepare('SELECT clipboard_port port FROM devices WHERE clipboard_port IS NOT NULL').all().map(r=>r.port));
+    for(let port=CLIPBOARD_PORTS.from;port<=CLIPBOARD_PORTS.to;port++)if(!used.has(port))return port;
+    throw problem('CLIPBOARD_PORT_CAPACITY',409);
+  }
+  // Registrations made inside fn count by their net effect: one device.registered
+  // event per device whose capabilities ended up different, none otherwise.
+  coalesceRegistrations(fn){
+    if(this.registrations)return fn();
+    const before=this.registrations=new Map();
+    try{return fn();}
+    finally{
+      this.registrations=null;
+      for(const [id,capabilities] of before)
+        if(this.db.prepare('SELECT capabilities FROM devices WHERE id=?').get(id)?.capabilities!==capabilities)this.event(null,'device.registered',{device_id:id});
+    }
+  }
   register({id,kind,serial=null,capabilities=[]}) {
     const webPlatform=kind==='web'?webDevicePlatform(id):null;
     if(!identifier(id) || !DEVICE_KINDS.includes(kind) || (kind==='android' && !identifier(serial)) ||
@@ -192,8 +210,7 @@ class Store {
       if(prior && (prior.kind!==kind || prior.serial!==serial))throw problem('DEVICE_IDENTITY_CONFLICT',409);
       // Registration must not clear a fault or quarantine, nor grant capabilities while held.
       if(this.db.prepare('SELECT 1 FROM leases WHERE device_id=?').get(id))throw problem('DEVICE_BUSY',409);
-      const clipboardPort=prior?.clipboard_port??(kind==='android'?this.db.prepare('SELECT coalesce(max(clipboard_port),38616)+1 port FROM devices').get().port:null);
-      if(clipboardPort>65535)throw problem('CLIPBOARD_PORT_CAPACITY',409);
+      const clipboardPort=prior?.clipboard_port??(kind==='android'?this.nextClipboardPort():null);
       this.db.prepare(`INSERT INTO devices(id,kind,serial,clipboard_port,capabilities,health) VALUES (?,?,?,?,?,'ready')
         ON CONFLICT(id) DO UPDATE SET capabilities=excluded.capabilities`).run(id,kind,serial,clipboardPort,canonical(capabilities));
       const accountPlatforms=webPlatform?[webPlatform]:(kind==='android'?[...new Set(capabilities.map(c=>c.platform).filter(p=>PLATFORMS.includes(p)))]:[]);
@@ -204,7 +221,9 @@ class Store {
             VALUES (?,?,?,?,?,'{}',?,?)`).run(`account:${p}:${id}`,p,id,id,'unknown',at,at);
         }
       }
-      this.event(null,'device.registered',{device_id:id}); return id;
+      if(this.registrations){if(!this.registrations.has(id))this.registrations.set(id,prior?.capabilities??null);}
+      else if(prior?.capabilities!==canonical(capabilities))this.event(null,'device.registered',{device_id:id});
+      return id;
     });
   }
   setPresence(deviceId,present) {

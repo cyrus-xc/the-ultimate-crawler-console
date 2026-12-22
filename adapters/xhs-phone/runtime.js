@@ -53,14 +53,17 @@ class PhoneRuntime {
   if(!present)await this.adb.command(['push',this.binary,this.devicePath]);
   await this.root(`chmod 700 ${this.devicePath}`);
   const name=path.posix.basename(this.devicePath);let pid=await this.pidof(name);
+  if(pid&&!/^\d+$/.test(pid))throw fail('RUNTIME_PROCESS_AMBIGUOUS');
   if(!pid){
    await this.root(`${this.devicePath} -l 127.0.0.1:${this.devicePort} -P --policy-softener=internal > ${this.devicePath}.log 2>&1 < /dev/null &`);
    for(let i=0;i<20;i++){pid=await this.pidof(name);if(/^\d+$/.test(pid))break;await this.adb.wait(250);}
    if(!/^\d+$/.test(pid))throw fail('FRIDA_START_FAILED');
-   const start=processStart(await this.root(`cat /proc/${pid}/stat`));
-   if(!start)throw fail('RUNTIME_PROCESS_IDENTITY_UNAVAILABLE');
-   this.ownedServer={pid,start};
-  }else if(!/^\d+$/.test(pid))throw fail('RUNTIME_PROCESS_AMBIGUOUS');
+  }
+  // The server under this name is ours whoever started it: one left running by an
+  // earlier service process, once wedged, was never killed because nobody owned it.
+  const start=processStart(await this.root(`cat /proc/${pid}/stat`));
+  if(!start)throw fail('RUNTIME_PROCESS_IDENTITY_UNAVAILABLE');
+  if(this.ownedServer?.pid!==pid||this.ownedServer.start!==start)this.ownedServer={pid,start};
   const forwards=await this.adb.command(['forward','--list'],{device:false});
   if(this.forward&&!forwards.split('\n').some(line=>{const [serial,local,remote]=line.trim().split(/\s+/);return serial===this.adb.serial&&local===`tcp:${this.forward}`&&remote===`tcp:${this.devicePort}`;}))this.forward=null;
   if(!this.forward){
