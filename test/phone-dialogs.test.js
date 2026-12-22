@@ -85,7 +85,8 @@ test('swipes vary in column, length, drift and speed',async()=>{
  for(let i=0;i<50;i++)await nav.swipe(1);
  const swipes=f.commands.filter(c=>c[1]==='swipe').map(c=>c.slice(2).join(','));
  assert.ok(new Set(swipes).size/swipes.length>=.9);
- for(const s of swipes){const [x0,y0,,y1,ms]=s.split(',').map(Number);assert.ok(x0>=1080*.3&&x0<=1080*.7);assert.ok(ms>=250&&ms<=650);assert.ok(y0!==y1);}
+ // A scroll starts in the middle columns; the small correction back after an overshoot may start further out.
+ for(const s of swipes){const [x0,y0,,y1,ms]=s.split(',').map(Number),[lo,hi]=y1<y0?[.35,.65]:[.2,.8];assert.ok(x0>=1080*lo&&x0<=1080*hi,s);assert.ok(ms>=250&&ms<=650);assert.ok(y0!==y1);}
 });
 
 test('a known dialog we cannot dismiss is recorded with its text before stopping',async()=>{
