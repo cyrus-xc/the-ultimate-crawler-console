@@ -29,8 +29,8 @@ function loadProfile(name,file=path.join(__dirname,'..','config','pacing.json'))
 const PHONE_GAP_FLOOR_S=[8,15];
 const HEADLESS_DEFAULT={gap_s:{median:1,sigma:0.3,min:0.5,max:3},burst:[50,100],break_s:[5,15],daily_cap:5000,start_stagger_s:[0,1]};
 class Pacer {
- constructor(store,profile,{random=Math.random,now=()=>store.now(),rhythmPlanFile=null,standbyFile=undefined}={}){
-  Object.assign(this,{store,profile,random,now,rhythmPlanFile:rhythmPlanFile===undefined?null:rhythmPlanFile,
+ constructor(store,profile,{random=Math.random,now=()=>store.now(),rhythmPlanFile=null,standbyFile=undefined,sharedExits=undefined}={}){
+  Object.assign(this,{store,profile,random,now,sharedExits,rhythmPlanFile:rhythmPlanFile===undefined?null:rhythmPlanFile,
    standbyFile:standbyFile===undefined?defaultStandbyFile(store):standbyFile,_rhythmCache:{at:0,data:null}});
   this.brakeCodes=new Set(profile.brake.codes);
   this.rateLimitCodes=new Set(profile.rate_limit_backoff?.codes||['RATE_LIMITED']);
@@ -53,7 +53,7 @@ class Pacer {
    this.store.db.prepare('UPDATE device_pacing SET warm_in_started_at=? WHERE device_id=?').run(now,id);
    pRow={...(pRow||{}),warm_in_started_at:now};
   }
-  return resolveRoleStatus({db:this.store.db,profile:this.profile,deviceId:id,kind,pacingRow:pRow,now,standbyFile:this.standbyFile});
+  return resolveRoleStatus({db:this.store.db,profile:this.profile,deviceId:id,kind,pacingRow:pRow,now,standbyFile:this.standbyFile,sharedExits:this.sharedExits});
  }
  // Optional per-operation runs: e.g. at most 10-16 profile visits in a row,
  // then a short break (filled by warm-up browsing on phones).

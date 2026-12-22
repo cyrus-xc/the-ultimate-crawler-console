@@ -283,7 +283,7 @@ function peerDegradedReason(db, row, sharedPlatforms, now) {
   return null;
 }
 
-function evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig, now, standbyFile = null }) {
+function evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig, now, standbyFile = null, sharedExits = () => [] }) {
   if (!db) {
     return { promoted: false, reason: null, for_device_id: null, source: null, healthy_active_peers: [], degraded_active_peers: [] };
   }
@@ -291,8 +291,14 @@ function evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig, now
   const selfRow = allDevices.find((d) => d.id === deviceId);
   const selfPlats = devicePlatforms(selfRow || { id: deviceId });
 
+  // Two working phones on one exit look like one person with two accounts, so a standby stays put beside its own group.
+  const exitGroups = sharedExits();
+  const exitTaken = (id) => exitGroups.some((group) => group.includes(id)
+    && allDevices.some((d) => d.id !== id && group.includes(d.id) && !peerDegradedReason(db, d, devicePlatforms(d), now)));
+  const canCover = (row) => !peerDegradedReason(db, row, devicePlatforms(row), now) && !exitTaken(row.id);
+
   // A standby that is itself braked, faulted, quarantined, or unavailable cannot cover peers.
-  if (selfRow && peerDegradedReason(db, selfRow, selfPlats, now)) {
+  if (selfRow && !canCover(selfRow)) {
     return { promoted: false, reason: null, for_device_id: null, source: null, healthy_active_peers: [], degraded_active_peers: [] };
   }
 
@@ -355,7 +361,7 @@ function evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig, now
       if (roleConfig.standby_match_kind && d.kind !== kind && activeAll.some((a) => a.kind === kind)) return false;
       const plats = devicePlatforms(d);
       if (!selfPlats.some((p) => plats.includes(p))) return false;
-      return !peerDegradedReason(db, d, plats, now);
+      return canCover(d);
     })
     .map((d) => d.id)
     .sort();
@@ -363,7 +369,7 @@ function evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig, now
   const rank = eligibleStandbys.indexOf(deviceId);
   const directiveCount = Object.keys(directives).filter((sid) => {
     const row = allDevices.find((d) => d.id === sid);
-    return row && devicePlatforms(row).some((p) => selfPlats.includes(p));
+    return row && canCover(row) && devicePlatforms(row).some((p) => selfPlats.includes(p));
   }).length;
   const remainingNeeded = Math.max(0, needed - directiveCount);
 
@@ -382,7 +388,7 @@ function evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig, now
   return { promoted: false, reason: null, for_device_id: null, source: null, healthy_active_peers: healthy, degraded_active_peers: degraded };
 }
 
-function resolveRoleStatus({ db, profile, deviceId, kind, pacingRow = null, now = Date.now(), standbyFile = null }) {
+function resolveRoleStatus({ db, profile, deviceId, kind, pacingRow = null, now = Date.now(), standbyFile = null, sharedExits = undefined }) {
   const cfg = configuredRoleConfig(profile, kind, deviceId);
 
   if (cfg.role === 'warm_in') {
@@ -416,7 +422,7 @@ function resolveRoleStatus({ db, profile, deviceId, kind, pacingRow = null, now 
   }
 
   if (cfg.role === 'hot_standby') {
-    const promo = evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig: cfg, now, standbyFile });
+    const promo = evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig: cfg, now, standbyFile, sharedExits });
     return {
       role: 'hot_standby',
       effective_role: promo.promoted ? 'active' : 'hot_standby',

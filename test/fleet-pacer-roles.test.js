@@ -11,6 +11,7 @@ const { createServer } = require('../service/server');
 const { computeWarmIn, listConfiguredStandbys } = require('../service/fleet_roles');
 const { boundsForDevice, planDailyRhythm } = require('../tools/watcher/behavior_planner');
 const { configuredStandbys } = require('../tools/watcher/self_heal');
+const { sharedExits } = require('../tools/watcher/phone_proxy');
 
 const MIN = 60000;
 const HOUR = 60 * MIN;
@@ -533,7 +534,8 @@ test('/v1/devices exposes role, effective_role, warm_in_progress, ramp_factor, s
   });
   const pacer = new Pacer(store, profile, { now: () => now, random: () => 0.5 });
   const token = 'test-fleet-roles-token-000000000000';
-  const server = createServer({ store, token, pacer });
+  // The live server has an inventory, whose describe() returns the whole device row, `role` column included.
+  const server = createServer({ store, token, pacer, inventory: { describe: (d) => ({ ...d }) } });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
     server.closeAllConnections();
@@ -585,3 +587,31 @@ test('/v1/devices exposes role, effective_role, warm_in_progress, ramp_factor, s
   assert.equal(devs[warmId].pacing.cap, 120);
 });
 
+
+test('a standby that shares an exit with a working phone is not promoted, by failover or by directive', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'standby-exit-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const now = Date.parse('2026-12-22T10:00:00+08:00');
+  const store = new Store(':memory:', { now: () => now });
+  t.after(() => store.close());
+  const [p1, p2, p3, p4] = ['android:p1', 'android:p2', 'android:p3', 'android:p4'];
+  for (const id of [p1, p2, p3, p4]) store.register({ id, kind: 'android', serial: id.split(':')[1], capabilities: XHS_CAPS });
+  const profile = baseProfile({ [p1]: { daily_cap: 120 }, [p2]: { daily_cap: 120 }, [p3]: { role: 'hot_standby', daily_cap: 120 }, [p4]: { role: 'hot_standby', daily_cap: 120 } });
+  const standbyFile = path.join(dir, 'standby.json');
+  const relay = (host) => ({ host, port: 1080 });
+  let config = {};
+  const pacer = new Pacer(store, profile, { now: () => now, random: () => 0.5, standbyFile, sharedExits: () => sharedExits(config) });
+  const promoted = () => [p3, p4].filter((id) => pacer.roleStatus(id).standby_promoted);
+  pacer.finished(p1, 'VERIFICATION_REQUIRED', now, 'profile.posts');
+  assert.deepEqual(promoted(), [p3]);
+
+  config = { [p2]: relay('a'), [p3]: relay('a'), [p4]: relay('b') };
+  assert.deepEqual(promoted(), [p4], 'the next standby covers instead');
+  assert.equal(pacer.excludes(p3, 'profile.posts', now, { priority: 'campaign' }), true);
+  fs.writeFileSync(standbyFile, JSON.stringify({ version: 1, promoted: { [p3]: { for_device_id: p1, reason: 'PHONE_BRAKED', expires_at: now + HOUR } } }));
+  assert.deepEqual(promoted(), [p4], 'a directive neither overrides it nor uses up the place of the next standby');
+  fs.rmSync(standbyFile);
+
+  config = { [p1]: relay('a'), [p3]: relay('a') };
+  assert.deepEqual(promoted(), [p3], 'the exit of the resting phone is free');
+});

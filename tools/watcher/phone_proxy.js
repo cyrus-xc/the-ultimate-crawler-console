@@ -387,6 +387,9 @@ function detectProxyCollisions(inputEntries, opts = {}) {
   };
 }
 
+// Groups of phones that leave through the same exit, relay or Wi-Fi. The pacer never puts a standby to work beside its own group.
+const sharedExits = (config = loadPhoneProxies()) => detectProxyCollisions(config).hard_collisions.map((c) => c.devices);
+
 async function auditFleetProxyIsolation(config = null, opts = {}) {
   const map = config && typeof config === 'object' ? config : loadPhoneProxies(opts.configFile);
   const policy = map && typeof map._policy === 'object' ? map._policy : {};
@@ -455,6 +458,7 @@ module.exports = {
   normalizeProxyEntry,
   resolveLiveExit,
   detectProxyCollisions,
+  sharedExits,
   auditFleetProxyIsolation,
   formatCollisionSummary,
 };
