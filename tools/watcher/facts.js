@@ -5,18 +5,30 @@
 // (Until 12-05 the model got raw JSON and had to name one trigger and one
 // pacing value every time, so it always produced both, evidence or not.)
 const {summarize,HUMAN_BASELINE}=require('./guard');
+const {devicePlatform}=require('./behavior_planner');
 
 const MIN=60000;
-// What each code means, in the words Feishu readers need.
+const SITES={xiaohongshu:['XHS','Xiaohongshu'],douyin:['Douyin','Douyin'],bili:['Bilibili','Bilibili'],youtube:['YouTube','YouTube']};
+// Which platform and surface an incident is about. Without a device id: an XHS phone, as before.
+function deviceContext(device){
+ const id=String(device||'android:'),[site,siteName]=SITES[devicePlatform(id)]||['The platform','unknown-platform'];
+ return {id,site,siteName,surface:id.startsWith('android:')?'phone':id.startsWith('headless:')?'headless':'web'};
+}
+// Codes any platform can raise: worded for the platform of the device that hit them.
+const SITE_MEANING={
+ VERIFICATION_REQUIRED:s=>`${s} showed a verification (slider or captcha) screen: a platform signal about the account or device.`,
+ CRAWLER_VERIFICATION_REQUIRED:s=>`${s} showed a verification screen: a platform signal about the account or device.`,
+ LOGIN_OR_VERIFICATION_REQUIRED:s=>`${s} asked to log in or verify: a platform signal, or an expired session.`,
+ CRAWLER_ACCESS_RESTRICTED:s=>`${s} restricted access: a platform signal.`,
+ ACCESS_RESTRICTED:s=>`${s} restricted access: a platform signal.`,
+ CRAWLER_ACCESS_UNAVAILABLE:s=>`The ${s} web crawler could not open a target card/page (often ${s==='XHS'?'missing xsec_token or deleted post':'a deleted or private post'}), not a login/captcha signal.`,
+};
+// What each code means, in the words Feishu readers need (XHS wording; meaningOf words it per device).
 const GLOSSARY={
- VERIFICATION_REQUIRED:'XHS showed a verification (slider or captcha) screen: a platform signal about the account or device.',
- CRAWLER_VERIFICATION_REQUIRED:'XHS showed a verification screen: a platform signal about the account or device.',
- LOGIN_OR_VERIFICATION_REQUIRED:'XHS asked to log in or verify: a platform signal, or an expired session.',
+ ...Object.fromEntries(Object.entries(SITE_MEANING).map(([code,text])=>[code,text('XHS')])),
  LOGIN_REQUIRED:'The account was logged out (session expired or revoked).',
  XHS_ACCESS_RESTRICTED:'XHS restricted access to a page or the account: a platform signal.',
  XHS_NOTE_IDS_ALTERED:'XHS sent this phone a list with altered note ids: a platform signal that it distrusts the account or device. The list was not used, and the phone rests.',
- CRAWLER_ACCESS_RESTRICTED:'XHS restricted access: a platform signal.',
- ACCESS_RESTRICTED:'XHS restricted access: a platform signal.',
  PHONE_CAPTCHA:'A captcha appeared on the phone: a platform signal.',
  UI_BLOCKED_BY_OVERLAY:'Something covered the XHS screen (an XHS prompt or an Android dialog).',
  UI_BLOCKED:'The phone saw the screen stop responding to scrolling; an overlay is named when one was seen.',
@@ -37,8 +49,8 @@ const GLOSSARY={
  ACCOUNT_LOGIN_EXPIRED:'The logged-in platform account session expired; human re-login required.',
  DOUYIN_WORKER_PROTOCOL:'The Douyin web worker wrote unexpected output on its protocol stream; transient worker glitch, auto-recoverable.',
  DOUYIN_READ_FAILED:'The Douyin web worker failed a read cleanly without a platform verification/login wall; transient worker glitch, auto-recoverable.',
- CRAWLER_ACCESS_UNAVAILABLE:'The XHS web crawler could not open a target card/page (often missing xsec_token or deleted post), not a login/captcha signal.',
 };
+const meaningOf=(code,device)=>SITE_MEANING[code]?.(deviceContext(device).site)??GLOSSARY[code]??null;
 const PLATFORM_SIGNALS=new Set(['VERIFICATION_REQUIRED','CRAWLER_VERIFICATION_REQUIRED','LOGIN_OR_VERIFICATION_REQUIRED',
  'XHS_ACCESS_RESTRICTED','XHS_NOTE_IDS_ALTERED','CRAWLER_ACCESS_RESTRICTED','ACCESS_RESTRICTED','PHONE_CAPTCHA']);
 const STALL_CODES=new Set(['SEARCH_NEXT_PAGE_UNAVAILABLE','PHONE_PAGE_RESPONSE_UNOBSERVED']);
@@ -63,6 +75,17 @@ const REVIEW={
  recent_fast_input:'adapters/xhs-phone/navigation.js (swipe/overshoot waits triggered guard FAST_INPUT)',
  session_expiry:null,notice_only:null,our_ui_miss:null,
 };
+// REVIEW is worded for phones; a web device has its own pacing section and no phone activity.
+function reviewOf(cause,device){
+ const base=REVIEW[cause]??null,{id,site,surface}=deviceContext(device);
+ if(!base||surface==='phone')return base;
+ if(cause==='crawl_only_account')return site==='XHS'
+  ?`config/activity.json devices.${id} (web follow/post & higher searchShare)`
+  :`config/pacing.json ${surface}.devices.${id} (profile.posts vs search.posts mix; no follow/post activity is configured for ${site} ${surface})`;
+ if(cause==='deep_search_swipe_burst')return `${surface}.devices.${id}.op_caps.search.posts (hourly/gap_min: space deep searches)`;
+ if(cause==='fast_gestures'||cause==='recent_fast_input')return `${site} ${surface} adapter scroll rhythm`;
+ return base.replaceAll('android.',`${surface}.`).replaceAll('devices.<id>',`devices.${id}`);
+}
 
 const median=values=>{if(!values.length)return null;const s=[...values].sort((a,b)=>a-b);return s[Math.floor((s.length-1)/2)];};
 const r1=x=>x===null?null:Math.round(x*10)/10;
@@ -70,7 +93,7 @@ const r1=x=>x===null?null:Math.round(x*10)/10;
 // incident: {code, op, overlay, labels}; seq: watcher.sequence(); inputs: raw
 // input-log rows of the 30 min before; ctx: {searchGapMin, dailyCap, countToday}.
 function incidentFacts(incident,seq,inputs,ctx={}){
- const code=incident.code,items=seq.items||[];
+ const code=incident.code,items=seq.items||[],where=deviceContext(incident.device),meaning=meaningOf(code,incident.device);
  const before=items.filter(i=>i.t<=60);
  const searches=before.filter(i=>SEARCH_OPS.has(i.op)).map(i=>i.t).sort((a,b)=>a-b);
  const searchGaps=[];for(let i=1;i<searches.length;i++)searchGaps.push((searches[i]-searches[i-1])/60);
@@ -82,7 +105,7 @@ function incidentFacts(incident,seq,inputs,ctx={}){
  const longestGapMin=gapsS.length?r1(Math.max(...gapsS)/60):null;
  const resultPage=(incident.labels||[]).some(l=>RESULT_PAGE.test(String(l).trim()));
  const facts={
-  code,meaning:GLOSSARY[code]||null,platform_signal:PLATFORM_SIGNALS.has(code),op:incident.op||null,
+  code,platform:where.siteName,surface:where.surface,meaning,platform_signal:PLATFORM_SIGNALS.has(code),op:incident.op||null,
   items_30min:before.length,failed_30min:before.filter(i=>i.state==='failed').length,
   searches_30min:searches.length,closest_searches_min:searchGaps.length?r1(Math.min(...searchGaps)):null,
   search_gap_rule_min:ctx.searchGapMin??null,stalled_pages_30min:stalls,
@@ -103,10 +126,10 @@ function incidentFacts(incident,seq,inputs,ctx={}){
   fast_input_12h:ctx.fastInput12h??0,
  };
  const candidates=[];
- const add=(id,evidence)=>candidates.push({id,evidence,review:REVIEW[id]});
+ const add=(id,evidence)=>candidates.push({id,evidence,review:reviewOf(id,incident.device)});
  if(code==='XHS_NOTICE')add('notice_only','a notice the phone dismissed; work went on');
  else if(code==='LOGIN_REQUIRED'&&facts.failed_30min===0)add('session_expiry',`logged out with ${facts.items_30min} items and no failure in the 30 min before`);
- else if(!facts.platform_signal&&!['UI_BLOCKED','UI_BLOCKED_BY_OVERLAY'].includes(code))add('our_ui_miss',GLOSSARY[code]||code);
+ else if(!facts.platform_signal&&!['UI_BLOCKED','UI_BLOCKED_BY_OVERLAY'].includes(code))add('our_ui_miss',meaning||code);
  // Our own filter sheet over the results takes the scrolls (12-07); the list did not stall.
  if(code==='UI_BLOCKED'&&facts.filter_sheet_open)add('our_ui_miss','our own search filter sheet was still open over the results, so the scrolls never reached the list');
  else if(code==='UI_BLOCKED'&&!facts.overlay_seen&&facts.screen_is_result_list)
@@ -165,7 +188,8 @@ const factLine=f=>[
 // returns JSON; anything else is replaced by the code's own pick.
 function prompt(incident,result,examples=[]){
  const ids=result.candidates.map(c=>c.id);
- const system='You explain one interruption of a Xiaohongshu crawler account to partners, in English. '+
+ const {siteName,surface}=deviceContext(incident.device);
+ const system=`You explain one interruption of a ${siteName} crawler account (${surface}) to partners, in English. `+
   'The facts were computed by code and are correct; do not invent numbers or events. '+
   `Pick the cause only from these ids: ${JSON.stringify([...ids,'unknown'])}. Choose "unknown" when no candidate fits the facts. `+
   'Return only JSON: {"screen":"what the screen or notice says, from the labels, at most 12 words, or empty","cause":"one id","why":"one sentence that cites a number from the facts"}';
@@ -190,4 +214,4 @@ function fallback(result){
  return c?{screen:'',cause:c.id,why:c.evidence,by:'code'}:{screen:'',cause:'unknown',why:'no rule in the evidence explains it',by:'code'};
 }
 
-module.exports={incidentFacts,prompt,parseAnswer,fallback,factLine,codeScreen,GLOSSARY,PLATFORM_SIGNALS,REVIEW};
+module.exports={incidentFacts,prompt,parseAnswer,fallback,factLine,codeScreen,meaningOf,reviewOf,deviceContext,GLOSSARY,PLATFORM_SIGNALS,REVIEW};

@@ -9,6 +9,11 @@ const path = require('node:path');
 const HOUR = 3600000, DAY = 24 * HOUR, OFFSET = 8 * HOUR;
 const localDay = ms => Math.floor((ms + OFFSET) / DAY) * DAY - OFFSET;
 
+// Code forces post-brake protection while a brake is active and this long after it ends.
+const FORCED_PREBRAKE_HOURS = 48;
+const needsBrakeProtection = (brakeActive, hoursSinceBrake) =>
+  Boolean(brakeActive) || (hoursSinceBrake !== null && hoursSinceBrake < FORCED_PREBRAKE_HOURS);
+
 const FLEET_TARGET_SHARE = { xiaohongshu: 65, douyin: 25, bili: 10 };
 
 const PERSONAS = {
@@ -158,7 +163,7 @@ Operating modes: zero-warmup phone/web mode (no idle feed browsing; real follow/
 Given a device's persona, day-of-week, past 3 days' actual item counts, recent friction signals (timeouts, UI warnings, brakes), fleet 24h/7d platform share % vs 65/25/10 target, and strict [daily_min, daily_max] bounds, output a realistic NON-ROBOTIC daily rhythm plan for TODAY.
 Hard rules:
 1. NEVER pick the same daily_cap two days in a row — deliberately vary by at least 6-15% from yesterday's actual count while staying strictly inside [daily_min, daily_max].
-2. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier between 1.12 and 1.30. Client/item validation bugs in non_antibot_errors_24h (e.g. INVALID_BUDGET) are NOT anti-bot friction and must NEVER trigger friction_prebrake. NEVER cite any error code in reason that does not appear verbatim in this device's telemetry.friction_codes or last_brake_reason.
+2. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier between 1.12 and 1.30. If telemetry.brake_active is true the device is STILL INSIDE an active platform brake (brake_remaining_hours left, hours_since_brake is 0): this is NOT "no friction"; plan the hours after it resumes with the same conservative post-brake protection. Client/item validation bugs in non_antibot_errors_24h (e.g. INVALID_BUDGET) are NOT anti-bot friction and must NEVER trigger friction_prebrake. NEVER cite any error code in reason that does not appear verbatim in this device's telemetry.friction_codes or last_brake_reason.
 3. When clean (no pre-brake), strictly obey share_status (when fleet_share.excluded_platforms is non-empty, every device of those platforms waits for human verification: share_status already uses fleet_share.effective_target_pct renormalized over the healthy platforms, so never raise caps to compensate for an excluded platform): if status is "OVER_TARGET" (actual_pct > target_pct + 10pp), keep daily_cap MODERATE (<= lower-to-mid 65% of [daily_min, daily_max]), burst_style="medium_casual", gap_multiplier >= 1.02, and NEVER claim a "deficit" or raise to max. If "UNDER_TARGET", lean higher within bounds.
 4. Build a natural 24-hour CST human curve using peak_hours (2-4 active hours) and quiet_hours (2-4 WAKING dip hours like 10-11 or 15-17; on phones NEVER include any hour listed in sleep_hours; for 24/7 web accounts include light overnight hours if appropriate) matching the persona & weekday/weekend.
 Return strict JSON only:
@@ -210,7 +215,7 @@ function isNonAntibotError(err) {
   return err.scope === 'item' || NON_ANTIBOT_CODES.has(err.code);
 }
 
-function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount = null, hoursSinceBrake = null, allowedCodes = null, shareStatus = null, sleepHours = null } = {}) {
+function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount = null, hoursSinceBrake = null, brakeActive = false, allowedCodes = null, shareStatus = null, sleepHours = null } = {}) {
   const lo = Math.min(bounds.daily_min, bounds.daily_max);
   const hi = Math.max(bounds.daily_min, bounds.daily_max);
   let parsed = null;
@@ -219,24 +224,33 @@ function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount
     const m = raw.match(/\{[\s\S]*\}/);
     if (m) { try { parsed = JSON.parse(m[0]); } catch {} }
   }
-  if (!parsed || !Number.isFinite(Number(parsed.daily_cap))) return null;
+  const forced = needsBrakeProtection(brakeActive, hoursSinceBrake);
+  let fromCode = false;
+  if (!parsed || !Number.isFinite(Number(parsed.daily_cap))) {
+    if (!forced) return null;
+    // No usable answer must not leave a braked device on an unprotected plan.
+    parsed = { daily_cap: lo };
+    fromCode = true;
+  }
 
   let cap = clamp(Math.round(Number(parsed.daily_cap)), lo, hi);
   const recentBrake = hoursSinceBrake !== null && hoursSinceBrake < 72;
   const prebrakeEligible = frictionCount >= 2 || recentBrake;
-  const prebrake = (Boolean(parsed.friction_prebrake) && (allowedCodes === null || prebrakeEligible)) || frictionCount >= 3;
-  if (prebrake) {
-    const upperLowThird = Math.round(lo + (hi - lo) * 0.35);
-    cap = Math.min(cap, upperLowThird);
-  }
+  const prebrake = forced || (Boolean(parsed.friction_prebrake) && (allowedCodes === null || prebrakeEligible)) || frictionCount >= 3;
+  const capCeiling = prebrake ? Math.round(lo + (hi - lo) * 0.35) : hi;
+  cap = Math.min(cap, capCeiling);
   // Enforce anti-repeat variance if model echoed yesterday's exact count
   if (Number.isFinite(yesterdayCount) && Math.abs(cap - yesterdayCount) < 3 && hi - lo >= 10) {
-    cap = cap + 7 <= hi ? cap + 7 : Math.max(lo, cap - 7);
+    cap = cap + 7 <= capCeiling ? cap + 7 : Math.max(lo, cap - 7);
   }
   let style = ['short_snappy', 'medium_casual', 'cautious_slow'].includes(parsed.burst_style)
     ? parsed.burst_style
     : (prebrake ? 'cautious_slow' : 'medium_casual');
   let gMul = clamp(Number.isFinite(Number(parsed.gap_multiplier)) ? Number(parsed.gap_multiplier) : (prebrake ? 1.18 : 1.0), 0.88, 1.30);
+  if (forced) {
+    style = 'cautious_slow';
+    gMul = Math.max(gMul, 1.12);
+  }
   if (!prebrake && Boolean(parsed.friction_prebrake) && allowedCodes !== null) {
     style = 'medium_casual';
     gMul = Math.min(gMul, 1.08);
@@ -277,6 +291,12 @@ function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount
         : 'Clean telemetry (0 anti-bot friction); pacing tuned to 65/25/10 fleet target.';
     }
   }
+  // The model denied (or never gave) the protection the code enforces: its reason would contradict the plan.
+  if (forced && !parsed.friction_prebrake) {
+    reason = brakeActive
+      ? 'Active platform brake; conservative post-brake resume enforced by code.'
+      : `Brake ended ${hoursSinceBrake}h ago (<${FORCED_PREBRAKE_HOURS}h); conservative post-brake pacing enforced by code.`;
+  }
   if (overTarget && /\b(deficit|boost|raise[ds]?\s+to\s+max|max\s+cap|under[- ]?target)\b/i.test(reason)) {
     reason = `${shareStatus.platform} over target (${shareStatus.actual_pct}% vs ${shareStatus.target_pct}%); kept moderate cap (${cap}) with steady pacing.`;
   }
@@ -289,6 +309,7 @@ function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount
     gap_multiplier: Number(gMul.toFixed(2)),
     friction_prebrake: prebrake,
     reason: reason.slice(0, 140),
+    ...(fromCode ? { by: 'code' } : {}),
   };
 }
 
@@ -320,7 +341,10 @@ function collectDeviceTelemetry(db, deviceId, now) {
   let pacingRow = {};
   try { pacingRow = db.prepare("SELECT last_brake_at, brake_until, reason, count FROM device_pacing WHERE device_id=?").get(deviceId) || {}; } catch {}
   const brakeRef = Math.max(pacingRow.last_brake_at || 0, pacingRow.brake_until || 0);
-  const hoursSinceBrake = brakeRef > 0 ? Math.round((now - brakeRef) / HOUR) : null;
+  const brakeActive = Boolean(pacingRow.brake_until && pacingRow.brake_until > now);
+  // Never negative: 12-22 a brake with 11 h left read as -11 and the model called it "no friction".
+  // Floor, so "within 48 h" does not end half an hour early.
+  const hoursSinceBrake = brakeRef > 0 ? Math.max(0, Math.floor((now - brakeRef) / HOUR)) : null;
   return {
     today_count_so_far: pacingRow.count || 0,
     last_3_days: last3Days,
@@ -329,6 +353,8 @@ function collectDeviceTelemetry(db, deviceId, now) {
     non_antibot_errors_24h: nonAntibotTotal,
     non_antibot_codes: nonAntibotCodes.slice(0, 5),
     hours_since_brake: hoursSinceBrake,
+    brake_active: brakeActive,
+    brake_remaining_hours: brakeActive ? round1((pacingRow.brake_until - now) / HOUR) : 0,
     last_brake_reason: pacingRow.reason || null,
   };
 }
@@ -350,7 +376,7 @@ Given all devices with their personas, weekday, fleet 24h/7d platform share % vs
 Hard rules:
 1. NEVER pick the same daily_cap two days in a row — vary by at least 6-15% from yesterday's count while staying strictly inside [daily_min, daily_max].
 2. ANTI-CORRELATE devices: Android phones (Redmi vs OPPO) MUST have ZERO overlapping peak_hours, DIFFERENT daily_cap values, varied burst_style, and quiet_hours picked strictly from WAKING dip hours (NEVER include any hour from that phone's sleep_hours!). Also stagger peak_hours across web:xhs:default, web:douyin:default, and web:bili:default.
-3. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier in [1.12, 1.30]. Client/item validation errors (non_antibot_errors_24h, e.g. INVALID_BUDGET) are NOT anti-bot friction and must NEVER trigger friction_prebrake. NEVER invent or cite an error code that is not verbatim in telemetry.friction_codes or last_brake_reason.
+3. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier in [1.12, 1.30]. If telemetry.brake_active is true the device is STILL INSIDE an active platform brake (brake_remaining_hours left, hours_since_brake is 0): this is NOT "no friction"; plan the hours after it resumes with the same conservative post-brake protection. Client/item validation errors (non_antibot_errors_24h, e.g. INVALID_BUDGET) are NOT anti-bot friction and must NEVER trigger friction_prebrake. NEVER invent or cite an error code that is not verbatim in telemetry.friction_codes or last_brake_reason.
 4. When clean (no pre-brake), strictly follow each device's share_status (actual_pct vs target_pct; if fleet_share.excluded_platforms is non-empty those platforms wait for human verification and target_pct is already renormalized over healthy platforms — never compensate for them): if share_status.status === "OVER_TARGET", keep daily_cap MODERATE (<= lower-to-mid 65% of bounds, NEVER max cap, NEVER burst_style="short_snappy", NEVER call it a "deficit"). Only nudge caps higher when share_status.status === "UNDER_TARGET" (e.g., Douyin/Bilibili below target; keep Douyin 02-07 CST quiet for overnight profile refreshes).
 5. Output STRICT JSON ONLY mapping EVERY requested device_id -> plan object:
 {
@@ -422,7 +448,9 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
     const tel = collectDeviceTelemetry(db, id, now);
     const bounds = boundsForDevice(pacingCfg, id, tel.hours_since_brake);
     const needsFrictionRefresh = tel.friction_24h >= 2 && prev && prev.day === day && !prev.friction_prebrake;
-    if (!force && prev && Number(prev.day) === day && !needsFrictionRefresh) continue;
+    // A brake after today's plan was written (or misread by it) must not wait for tomorrow's plan.
+    const needsBrakeRefresh = prev && !prev.friction_prebrake && needsBrakeProtection(tel.brake_active, tel.hours_since_brake);
+    if (!force && prev && Number(prev.day) === day && !needsFrictionRefresh && !needsBrakeRefresh) continue;
     if (bounds.daily_min === bounds.daily_max) continue;
     const plat = devicePlatform(id);
     const shareStatus = computeShareStatus(plat, fleetShare);
@@ -456,6 +484,7 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
       frictionCount: item.tel.friction_24h,
       yesterdayCount: item.tel.last_3_days[0]?.items ?? null,
       hoursSinceBrake: item.tel.hours_since_brake,
+      brakeActive: item.tel.brake_active,
       allowedCodes,
       shareStatus: item.shareStatus,
       sleepHours: item.sleepHours,
@@ -477,14 +506,15 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
         ...(item.tel.friction_codes || []).map(x => x.code),
         ...(item.tel.last_brake_reason ? [item.tel.last_brake_reason] : []),
       ]);
-      const plan = sub ? parseBehaviorAnswer(JSON.stringify(sub), item.bounds, {
+      const plan = parseBehaviorAnswer(sub ? JSON.stringify(sub) : null, item.bounds, {
         frictionCount: item.tel.friction_24h,
         yesterdayCount: item.tel.last_3_days[0]?.items ?? null,
         hoursSinceBrake: item.tel.hours_since_brake,
+        brakeActive: item.tel.brake_active,
         allowedCodes,
         shareStatus: item.shareStatus,
         sleepHours: item.sleepHours,
-      }) : null;
+      });
       if (plan) {
         updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen3.8', ...plan };
         planned.push({ device_id: item.id, ...updated.devices[item.id] });

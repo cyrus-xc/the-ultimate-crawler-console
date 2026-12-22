@@ -18,7 +18,8 @@
 // It runs until WATCHER_UNTIL when set, otherwise permanently.
 const fs=require('node:fs'),path=require('node:path');
 const Database=require('better-sqlite3');
-const {incidentFacts,prompt:factPrompt,parseAnswer,fallback,factLine,codeScreen,REVIEW,GLOSSARY}=require('./facts');
+const {incidentFacts,prompt:factPrompt,parseAnswer,fallback,factLine,codeScreen,reviewOf,meaningOf}=require('./facts');
+const {brakeReport}=require('./brake_report');
 const {loadProfile}=require('../../service/pacer');
 const {appEnds,uiCode,APP_ENDED_CODES}=require('../../service/store');
 const {APP_ENDS_PER_DAY,phoneDay}=require('../../service/connection_recovery');
@@ -142,7 +143,7 @@ class Watcher {
   this.state.llm.push(now);
   const started=Date.now();
   try{
-   const res=await this.fetchImpl(source.base_url.replace(/\/$/,'')+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+   const res=await this.fetchImpl(source.base_url.replace(/\/$/,'')+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json','X-LLM-Lane':'batch'},
     // Reasoning per sources.json ('none' by default): the qwen3.8 served on 12-04
     // spent 400+ tokens thinking even at 'low', leaving these short budgets empty.
     body:JSON.stringify({model:source.model,temperature:0.2,max_tokens:maxTokens,reasoning_effort:source.reasoning_effort||'none',messages:[{role:'system',content:system},{role:'user',content:user}]}),
@@ -462,7 +463,7 @@ class Watcher {
    const picked=parseAnswer(await this.ask(system,user,{maxTokens:300}),result);
    const analysis=picked?{...picked,by:'model'}:fallback(result);
    analysis.screen=codeScreen(result.facts)||analysis.screen;
-   const review=REVIEW[analysis.cause]||null;
+   const review=reviewOf(analysis.cause,incident.device);
    record.facts=result.facts;record.candidates=result.candidates;record.confidence=result.confidence;record.analysis=analysis;
    this.append('incidents.jsonl',JSON.stringify(record)+'\n');
    const screen=incident.labels?.length?incident.labels.slice(0,12).join(' | '):'';
@@ -718,6 +719,7 @@ class Watcher {
    auto_follows_24h,
    auto_fixes_24h,
    active_device_faults:[...faultByDev.values()],
+   ...brakeReport(this.db,now,{devices:allDevices,faulted:new Set([...faultByDev.values()].filter(f=>f.source!=='watcher_alert').map(f=>f.device_id)),nameOf:id=>NAMES[id]||nameOf(id)}),
    overnight_held_count:heldData.unreported.length,
    overnight_held_file:'overnight-held.json',
    notes_24h,
@@ -742,7 +744,7 @@ class Watcher {
    // The model gets yesterday's numbers, 65/25/10 platform share, zero-warmup state, and auto-recovered web faults.
    const codes=new Set(Object.values(stats.devices).flatMap(d=>Object.keys(d.codes)));
    const input={today:stats,yesterday:this.dayStats(day-DAY,day).devices,fleet_share:fleetShare,warmup_status:warmup,web_faults_recovered:webFaults,
-    code_meanings:Object.fromEntries([...codes].map(c=>[c,GLOSSARY[c]||'no description'])),device_names:NAMES};
+    code_meanings:Object.fromEntries([...codes].map(c=>[c,[...new Set(Object.entries(stats.devices).filter(([,d])=>c in d.codes).map(([id])=>meaningOf(c,id)))].filter(Boolean).join(' / ')||'no description'])),device_names:NAMES};
    const noted=this.checkup?this.checkup.notes(day):[];
    // Feishu is read by partners: summaries and reports go out in English.
    const pb=this.playbookContext();

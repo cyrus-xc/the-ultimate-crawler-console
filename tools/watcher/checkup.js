@@ -17,7 +17,7 @@
 const {execFile}=require('node:child_process');
 const fs=require('node:fs');
 const {uiCode}=require('../../service/store');
-const {GLOSSARY,PLATFORM_SIGNALS}=require('./facts');
+const {meaningOf,PLATFORM_SIGNALS}=require('./facts');
 const {collectFleetShare}=require('./behavior_planner');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR,EVERY=3*HOUR;
@@ -478,7 +478,7 @@ function gather(db,{now,from,units=null,orchestratorJournal=null,audit=null}){
   const {device,op,code}=g[0],same=rows.filter(r=>r.device===device&&r.op===op),after=same.filter(r=>r.at>g.at(-1).at);
   findings.push({key:'repeat:'+k,kind:'repeated_failure',device,op,code,count:g.length,
    what:`${nameOf(device)} ${op} failed with ${code} ${times(now3)} since the last check, ${times(day)} in 24 hours`,
-   numbers:{meaning:GLOSSARY[code]||null,since_last_check:now3,in_24h:day,in_14_days:g.length,same_operation_worked_24h:same.filter(r=>r.state==='succeeded'&&r.at>now-DAY).length,worked_after_the_last_failure:after.filter(r=>r.state==='succeeded').length}});
+   numbers:{meaning:meaningOf(code,device),since_last_check:now3,in_24h:day,in_14_days:g.length,same_operation_worked_24h:same.filter(r=>r.state==='succeeded'&&r.at>now-DAY).length,worked_after_the_last_failure:after.filter(r=>r.state==='succeeded').length}});
  }
  // Approved follows, DMs and posts that did not happen: their card only turns red.
  const acts=!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='activities'").get()?[]:db.prepare("SELECT id,kind,device_id device,payload,state,decided,done_at at,result FROM activities WHERE done_at>? AND done_at<=? AND state IN ('done','failed','expired') AND kind IN ('follow','dm','post') ORDER BY done_at").all(now-30*DAY,now)
