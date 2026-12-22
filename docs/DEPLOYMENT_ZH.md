@@ -91,6 +91,13 @@ curl --fail --silent http://127.0.0.1:18323/health
 
 Web 画面经控制台的带票据 WebSocket 代理连接 loopback WayVNC。原始服务 token 不交给浏览器。接管期间全部 Web 租约持续续租；丢失租约就停止输入。单次打开/定位/确认操作也受租约守卫约束，释放必须等待操作和子进程完成清理。
 
+## 手机硬件：adb、USB、电池与遥测
+
+- `adb-server.service`：adb 使用独立 cgroup，重启爬虫不再终止 adb。先安装并 enable 该单元，再更新 `ultimate-crawler.service`、执行 `daemon-reload`，最后在设备空闲时重启一次爬虫完成切换；不需要 `adb kill-server`。切换后用 `systemctl --user status adb-server.service` 确认 adb 属于该单元。
+- `deploy/udev/99-android-fleet-usb.rules`：root 安装到 `/etc/udev/rules.d/`，关闭手机与 USB hub 的自动挂起。
+- `deploy/phone/battery/95-charge-limit.sh`：安装到手机 `/data/adb/service.d/`。充电 50–70%，38°C 暂停，42°C 停止，36°C 恢复。日志 `/data/local/tmp/charge-limit.log` 出现 `NOT limited` 表示该机型没有可用的充电开关。
+- `crawler-device-telemetry.timer`：每 5 分钟只读采集 USB、电池、温度、存储，写入 `runtime/watcher/device-telemetry.json`；`/v1/devices` 的 `telemetry` 字段只读展示，超过 15 分钟标记 `stale`。
+
 ## 开机启动与队列重新分配
 
 运行 `systemctl --user enable ultimate-crawler.service` 和 `loginctl enable-linger "$USER"` 后，服务会在开机时由 systemd 启动。可用 `systemctl --user is-active ultimate-crawler.service` 查看运行状态。服务异常退出后，systemd 等待 5 秒再启动，每分钟最多尝试 3 次。

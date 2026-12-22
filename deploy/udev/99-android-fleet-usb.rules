@@ -1,0 +1,16 @@
+# Keep phones and the hubs they hang on powered: USB autosuspend drops adb.
+# Install: /etc/udev/rules.d/ (root), then udevadm control --reload and replug or udevadm trigger.
+ACTION!="add|change", GOTO="android_fleet_end"
+SUBSYSTEM!="usb", GOTO="android_fleet_end"
+ENV{DEVTYPE}!="usb_device", GOTO="android_fleet_end"
+TEST!="power/control", GOTO="android_fleet_end"
+
+# USB hubs
+ATTR{bDeviceClass}=="09", ATTR{power/control}="on"
+# Google, OPPO/OnePlus, Xiaomi, Samsung
+ATTR{idVendor}=="18d1", ATTR{power/control}="on"
+ATTR{idVendor}=="22d9", ATTR{power/control}="on"
+ATTR{idVendor}=="2717", ATTR{power/control}="on"
+ATTR{idVendor}=="04e8", ATTR{power/control}="on"
+
+LABEL="android_fleet_end"

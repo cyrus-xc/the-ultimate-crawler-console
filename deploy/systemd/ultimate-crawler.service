@@ -1,6 +1,7 @@
 [Unit]
 Description=Unified crawler queue, platform consumers and device control
-After=network-online.target pipeline-crawler-desktop.service
+After=network-online.target pipeline-crawler-desktop.service adb-server.service
+Wants=adb-server.service
 Requires=pipeline-crawler-desktop.service
 StartLimitIntervalSec=60s
 StartLimitBurst=3

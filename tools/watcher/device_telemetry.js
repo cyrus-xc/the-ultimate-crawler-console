@@ -1,0 +1,105 @@
+'use strict';
+// One read-only hardware pass over the phones on USB, every 5 minutes
+// (deploy/systemd/crawler-device-telemetry.timer). Writes
+// runtime/watcher/device-telemetry.json; /v1/devices shows it as `telemetry`.
+// It only reads dumpsys, /proc and the host's USB state: no input, no root, no App.
+const fs=require('node:fs'),net=require('node:net'),path=require('node:path');
+const {promisify}=require('node:util');
+const run=promisify(require('node:child_process').execFile);
+const {parseDevices}=require('../../service/device_inventory');
+
+const KEEP_ABSENT_MS=7*86400000;
+const LIMITS={hot_c:38,critical_c:42,high_mv:4300,low_pct:15,data_free_pct:10};
+const MARK='=====';
+const PROBE=['dumpsys battery',`echo ${MARK}`,'dumpsys thermalservice',`echo ${MARK}`,'cat /proc/uptime',`echo ${MARK}`,'df -k /data',`echo ${MARK}`,'cat /proc/meminfo'].join('; ');
+const HEALTH={1:'unknown',2:'good',3:'overheat',4:'dead',5:'over_voltage',6:'failure',7:'cold'};
+const STATUS={1:'unknown',2:'charging',3:'discharging',4:'not_charging',5:'full'};
+const number=(text,pattern)=>{const m=pattern.exec(text);return m?Number(m[1]):null;};
+
+function parseBattery(text){
+ const level=number(text,/^\s*level:\s*(\d+)/m),temp=number(text,/^\s*temperature:\s*(-?\d+)/m);
+ return {level_pct:level,temp_c:temp===null?null:temp/10,voltage_mv:number(text,/^\s*voltage:\s*(\d+)/m),
+  status:STATUS[number(text,/^\s*status:\s*(\d+)/m)]||null,health:HEALTH[number(text,/^\s*health:\s*(\d+)/m)]||null,
+  powered:/^\s*(?:AC|USB|Wireless|Dock) powered:\s*true/m.test(text)};
+}
+// The live HAL section only: the cached section above it can be hours old.
+function parseThermal(text){
+ const live=text.split('Current temperatures from HAL:')[1]?.split(/\n\S/)[0]||'';
+ const max=type=>{const values=[...live.matchAll(/mValue=(-?[\d.]+), mType=(\d+)/g)].filter(m=>Number(m[2])===type).map(m=>Number(m[1]));return values.length?Math.max(...values):null;};
+ return {status:number(text,/Thermal Status:\s*(\d+)/),cpu_c:max(0),skin_c:max(3)};
+}
+function parseProbe(stdout){
+ const [battery='',thermal='',uptime='',df='',mem='']=stdout.replace(/\r/g,'').split(MARK);
+ const disk=df.trim().split('\n').at(-1).trim().split(/\s+/),total=Number(disk[1]),free=Number(disk[3]);
+ const memTotal=number(mem,/MemTotal:\s*(\d+)/),memFree=number(mem,/MemAvailable:\s*(\d+)/);
+ return {battery:parseBattery(battery),thermal:parseThermal(thermal),uptime_s:number(uptime,/^\s*(\d+)/),
+  data_free_pct:total>0&&Number.isFinite(free)?Math.round(free/total*100):null,
+  mem_available_pct:memTotal&&memFree!==null?Math.round(memFree/memTotal*100):null};
+}
+// `adb devices -l` names the port ("usb:3-2.1"), which is also the sysfs directory.
+function usbPorts(stdout){
+ const ports={};
+ for(const line of stdout.split('\n')){const m=/^(\S+)\s+.*\busb:(\d+-[\d.]+)/.exec(line);if(m)ports[m[1]]=m[2];}
+ return ports;
+}
+function readUsb(port,sysfs='/sys/bus/usb/devices'){
+ if(!port)return null;
+ const read=name=>{try{return fs.readFileSync(path.join(sysfs,port,name),'utf8').trim();}catch{return null;}};
+ const speed=read('speed');
+ return {port,speed_mbps:speed===null?null:Number(speed),autosuspend_off:(c=>c===null?null:c==='on')(read('power/control'))};
+}
+function warningsOf({connection,usb,battery,thermal,data_free_pct}){
+ const out=[],b=battery||{};
+ if(connection!=='device')out.push('NOT_CONNECTED');
+ if(usb?.autosuspend_off===false)out.push('USB_AUTOSUSPEND_ON');
+ if(b.temp_c!=null&&b.temp_c>=LIMITS.critical_c)out.push('BATTERY_CRITICAL_HEAT');
+ else if(b.temp_c!=null&&b.temp_c>=LIMITS.hot_c)out.push('BATTERY_HOT');
+ if(b.voltage_mv!=null&&b.voltage_mv>=LIMITS.high_mv)out.push('BATTERY_HIGH_VOLTAGE');
+ if(b.level_pct!=null&&b.level_pct<=LIMITS.low_pct)out.push('BATTERY_LOW');
+ if(b.health&&!['good','unknown'].includes(b.health))out.push('BATTERY_HEALTH_'+b.health.toUpperCase());
+ if(thermal?.status>=3)out.push('THERMAL_THROTTLING');
+ if(data_free_pct!=null&&data_free_pct<LIMITS.data_free_pct)out.push('STORAGE_LOW');
+ return out;
+}
+// An adb client that finds no server starts one inside its own cgroup, so look before calling adb.
+function serverListening({port=5037,host='127.0.0.1',timeoutMs=2000}={}){
+ return new Promise(resolve=>{
+  const socket=net.connect({port,host}),done=value=>{socket.destroy();resolve(value);};
+  socket.setTimeout(timeoutMs,()=>done(false));socket.once('connect',()=>done(true));socket.once('error',()=>done(false));
+ });
+}
+async function collect({previous={},execute=run,adbPath='adb',listening=serverListening,sysfs,now=Date.now()}={}){
+ const at=new Date(now).toISOString(),before=previous.devices||{};
+ // Entries keep their own collected_at, so readers see them go stale.
+ if(!await listening())return {version:1,collected_at:at,adb_server:'down',devices:before};
+ const {stdout}=await execute(adbPath,['devices','-l'],{timeout:10000,maxBuffer:256*1024});
+ const ports=usbPorts(stdout),found=parseDevices(stdout);
+ const devices=Object.fromEntries(await Promise.all(found.map(async({serial,state})=>{
+  const entry={collected_at:at,last_seen:at,connection:state,usb:readUsb(ports[serial],sysfs)};
+  if(state==='device'){
+   try{Object.assign(entry,parseProbe((await execute(adbPath,['-s',serial,'shell',PROBE],{timeout:20000,maxBuffer:1024*1024})).stdout));}
+   catch(error){entry.error=error.killed?'PROBE_TIMEOUT':'PROBE_FAILED';}
+  }
+  return [serial,{...entry,warnings:warningsOf(entry)}];
+ })));
+ for(const [serial,old] of Object.entries(before)){
+  if(devices[serial]||!(now-Date.parse(old.last_seen)<KEEP_ABSENT_MS))continue;
+  devices[serial]={collected_at:at,last_seen:old.last_seen,connection:'absent',usb:null,warnings:['NOT_CONNECTED']};
+ }
+ return {version:1,collected_at:at,adb_server:'up',devices};
+}
+function writeAtomic(file,value){
+ fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
+ const temp=file+'.'+process.pid+'.tmp';
+ fs.writeFileSync(temp,JSON.stringify(value,null,1)+'\n',{mode:0o600});fs.renameSync(temp,file);
+}
+async function main(env=process.env){
+ const file=path.join(path.resolve(env.CRAWLER_RUNTIME_DIR||'runtime'),'watcher','device-telemetry.json');
+ let previous={};try{previous=JSON.parse(fs.readFileSync(file,'utf8'));}catch{}
+ const result=await collect({previous,adbPath:env.ADB_PATH||'adb'});
+ writeAtomic(file,result);
+ const all=Object.values(result.devices);
+ process.stdout.write(`device telemetry: adb ${result.adb_server}, ${all.filter(d=>d.connection==='device').length}/${all.length} connected, ${all.filter(d=>d.warnings.length).length} with warnings\n`);
+}
+if(require.main===module)main().catch(error=>{process.stderr.write('DEVICE_TELEMETRY_FAILED '+(error.code||error.message)+'\n');process.exit(1);});
+module.exports={collect,parseProbe,parseThermal,readUsb,usbPorts,warningsOf,writeAtomic};

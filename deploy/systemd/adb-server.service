@@ -1,0 +1,17 @@
+[Unit]
+Description=Shared adb server (its own cgroup, so a crawler restart never kills it)
+# Retry forever: while another adb server still holds the port, this one exits.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/adb -L tcp:5037 nodaemon server
+# After=adb-server.service means "listening": an adb client that finds no server forks one into its own cgroup.
+ExecStartPost=/usr/bin/bash -c 'for i in {1..50}; do (exec 3<>/dev/tcp/127.0.0.1/5037) 2>/dev/null && exit 0; sleep 0.1; done; exit 1'
+Restart=always
+RestartSec=2s
+KillMode=process
+UMask=0077
+
+[Install]
+WantedBy=default.target
