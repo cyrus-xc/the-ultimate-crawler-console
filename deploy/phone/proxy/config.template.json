@@ -1,0 +1,54 @@
+{
+  "log": {
+    "level": "${LOG_LEVEL}",
+    "output": "${PROXY_DIR}/sing-box.log",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "type": "udp",
+        "tag": "bootstrap-dns",
+        "server": "${DNS_SERVER}",
+        "server_port": 53
+      }
+    ],
+    "strategy": "ipv4_only"
+  },
+  "inbounds": [
+    {
+      "type": "redirect",
+      "tag": "uid-redirect-in",
+      "listen": "127.0.0.1",
+      "listen_port": ${LISTEN_PORT}
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "${PROXY_TYPE}",
+      "tag": "upstream-proxy",
+      "server": "${PROXY_HOST}",
+      "server_port": ${PROXY_PORT},
+      "username": "${PROXY_USER}",
+      "password": "${PROXY_PASS}",
+      "domain_resolver": "bootstrap-dns"
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      }
+    ],
+    "final": "upstream-proxy",
+    "default_domain_resolver": "bootstrap-dns"
+  }
+}

@@ -180,3 +180,40 @@ Douyin 地点采集通过 `locator.known_ids`（最多10,000个真实帖子ID）
 登录 QR 的重发只读取 `/v1/desktop/qr-current` 缓存：缓存由持有 Web 租约的
 `/v1/desktop/qr` 操作生成，同一图片重复读取不会延长10分钟窗口。Pipeline
 不再读取浏览器或 QR 运行时文件；服务重启后无缓存时明确返回未获取 QR。
+
+## 5 台手机舰队部署与隔离（P-B1）
+
+面向 5 台已 root Android 舰队的标准化入网、按 UID 透明代理隔离、设备角色调度与出口 IP/ASN 防碰撞审计能力：
+
+### 1. `sing-box v2` 按 UID 透明代理套件（`deploy/phone/proxy/`）
+
+- `config.template.json`：参数化 `sing-box` 1.14+ `redirect` 模板，使用 `${PROXY_TYPE}`（`socks`/`http`）、`${PROXY_HOST}`、`${PROXY_PORT}`、`${PROXY_USER}`、`${PROXY_PASS}`、`${DNS_SERVER}`、`${LISTEN_PORT}` 占位符，含本地 LAN 旁路与零硬编码凭证。
+- `start.sh` / `stop.sh` / `99-xhs-proxy.sh`：
+  - `start.sh` 动态解析目标包名 UID（默认 `com.xingin.xhs`，支持 `TARGET_PACKAGE` 覆盖，拒绝 `< 10000` 的系统/root UID），仅将目标 UID 的公网 TCP 重定向到 `sing-box`，完整放行 ADB、`frida-server`、loopback 及 RFC1918/LAN，同时封锁目标 UID 的 IPv6 与 UDP/QUIC 泄漏。
+  - **Fail-Closed Kill-Switch**：启动 `sing-box` 前先挂起严格阻断规则；若 `sing-box` 配置校验失败、启动失败或后续异常退出，目标 UID 外出流量保持阻断，不会静默回落到办公室 Wi-Fi。
+  - `stop.sh` 幂等拆除专用 `XHS_PROXY_TCP` / `XHS_PROXY_KILL` / `XHS_PROXY_V6KILL` 链并按 PID 停止 `sing-box`；`99-xhs-proxy.sh` 安装在 `/data/adb/service.d/` 下，开机等待 `sys.boot_completed=1` 与 Wi-Fi 就绪后拉起代理并记录 `boot.log`。
+- `install.sh` / `verify.sh`：
+  - `install.sh --serial <serial> --config-file <private.env>` 默认 `--dry-run` 只读预览；显式 `--apply` 才会推送脚本、可选验证 `--sing-box-sha256` 二进制校验和，并将设备侧 `config.json` 权限锁定为 `0600`（不在命令行或日志中暴露密码）。
+  - `verify.sh --serial <serial>` 只读核验 `pidof sing-box`、三条 `XHS_PROXY_*` 链与 Fail-Closed 规则、`config.json` `0600` 权限，以及目标 UID 与 shell 出口 IP 分离（支持 `--check-url` 与 `--dry-run`）。
+
+### 2. Magisk DenyList 与 5 机统一入网套件（`deploy/phone/provision/`）
+
+- `magisk-denylist.sh`：支持主机侧（`--serial <serial>`）与设备侧（`--local`），默认 `--mode audit` 只读审计 `su -v`、`magisk -v`、Zygisk 状态、`magisk --denylist status` 与 `magisk --denylist ls`；显式 `--mode apply` 时幂等开启 DenyList、补齐 `--packages`（默认 `com.xingin.xhs`）并复核结果，不重启、不刷机。
+- `provision-phone.sh`：默认 `--dry-run`（`--check-only` 强制只读体检，覆盖 `--apply`），审计 ADB 状态、Android 版本/ABI、root/Magisk、电池与充电状态、Frida 及目标 App 版本；显式 `--apply` 时可组合部署电池守卫（`--with-battery` -> `/data/adb/service.d/95-charge-limit.sh`）、代理套件（`--with-proxy-config`）、DenyList（`--with-denylist`）以及插电常亮/低亮度防烧屏设置，并提示手动关闭应用商店自动更新。全流程严禁调用 `adb kill-server` 或重启手机。
+
+### 3. 舰队设备角色与 2 小时爬坡（`service/fleet_roles.js` / `service/pacer.js` / `config/pacing.json`）
+
+每台设备可在 `config/pacing.json` 声明 `role`（缺省为 `active`，与现有配置完全向后兼容），并在 `/v1/devices` 暴露 `role`、`effective_role`、`warm_in_progress`、`ramp_factor`、`standby_promoted` 等只读状态：
+
+| 角色 | 行为 |
+| --- | --- |
+| `active` | 默认常规调度与限速行为。 |
+| `hot_standby` | 同平台活跃设备健康且未触发 brake 时抑制背景/常规流量；当同平台活跃同伴触发 brake 或不可用时自动故障转移接管，并在状态中标明提升原因。 |
+| `warm_in` | 新入网设备从 `warm_in_started_at` 起按默认 2 小时（`warm_in_ramp_hours: 2`）由保守系数平滑爬坡至 `1.0` 后自动转入 `active`；期间遵守稳态上限与 brake 重置，并可叠加保守操作限制（如排除 `search.posts`）。 |
+
+### 4. 手机出口 IP / ASN 碰撞检查（`tools/watcher/phone_proxy.js` / `config/phone-proxies.json`）
+
+- `config/phone-proxies.json` 保持零凭证，支持为每台设备补充可选 `exit_ip`、`asn`、`isp`、`direct_wifi_group` 元数据，并与既有 OPPO 代理项完全兼容。
+- `tools/watcher/phone_proxy.js` 在既有进程存活与中继 TCP 探活基础上，提供只读舰队碰撞审计并接入 watcher / checkup：
+  - **`IP_COLLISION`（硬冲突）**：检测到两台及以上设备共用同一 `exit_ip`、同一代理 `host:port` 中继或同一 `direct_wifi_group` 直连 Wi-Fi 出口时立即告警。
+  - **`ASN_COLLISION`（运营商/ASN 重叠告警）**：检测到同平台多台活跃手机落在同一 `asn` 时输出告警，确保 5 机舰队维持独立出口 IP 并及时暴露同运营商聚合风险。
