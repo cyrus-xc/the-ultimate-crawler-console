@@ -18,6 +18,7 @@ const ROW_GAP=6*HOUR;
 const ACTIONS={
  reconnect:'return the phone to work now',
  rest:`keep the phone off for ${REST_MIN[0]}-${REST_MIN[1]} minutes, then return it`,
+ 'phone.frida_recycle':'stop and clear this phone\'s own observer process first, then return the phone',
  person:'a fixed limit was reached, so a person is being asked; you only explain',
 };
 const parse=text=>{try{return JSON.parse(text);}catch{return null;}};
@@ -61,6 +62,7 @@ function prompt(facts,options,playbook='',memory=null){
   (options.includes('rest')?'How to decide:\n'+
   '- reconnect: the normal answer. A stop whose previous stop was more than 2 hours earlier is a one-off.\n'+
   '- rest: the previous stop was less than 2 hours before this one and there were fewer than about 10 good reads between them, so returning it at once did not hold.\n':'')+
+  (options.includes('phone.frida_recycle')?'- phone.frida_recycle: the same observer failure came back after a plain reconnect.\n':'')+
   'code_change: null when this failure came fewer than twice before (same_failure_before_14_days.times). When same_failure_before_14_days.times >= 2 on an internal failure (e.g. OBSERVER_DETACHED, OBSERVER_START_TIMEOUT, SEARCH_CONTROL_UNAVAILABLE, APP_MAIN_PROCESS_MISMATCH, PROFILE_RESTORE_UNCONFIRMED), you MUST provide one crisp sentence naming the failing adapter/observer step so fix-draft investigates it; null only if times < 2 or the facts truly do not identify any step.\n'+
   'Return only JSON: {"action":"one of the actions","why":"one plain English sentence for partners that cites a number from the facts","code_change":null or "one sentence"}'+ (playbook?'\n\n'+playbook:'');
  return {system,user:JSON.stringify(memory?{...facts,episodic_memory:memory}:facts)};

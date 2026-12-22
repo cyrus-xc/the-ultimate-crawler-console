@@ -10,6 +10,7 @@
 const fs=require('node:fs'),path=require('node:path');
 const {problem}=require('./contract');
 const {seeded}=require('./pacer');
+const {applyReroutes}=require('./activity_reroute');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const localDay=now=>Math.floor((now+OFFSET)/DAY)*DAY-OFFSET;
@@ -425,6 +426,7 @@ class WebActivity {
    const job=this.due(d.id,now);
    if(job)this.run(d,job,windowMs);
   }
+  try{applyReroutes(this,now);}catch(error){this.onError(error);}
  }
  run(device,job,windowMs){
   let lease;

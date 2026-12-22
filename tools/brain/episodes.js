@@ -14,6 +14,8 @@ const STRIKES = 2;
 const BREAKER_MS = DAY;
 const MAX_PROMPT_TOKENS = 600;
 const FAILED = ['still_failing', 'regressed'];
+// A look at the screen repairs nothing, so it is neither a case to learn from nor a healed one.
+const ACTED = "json_extract(evidence_json,'$.observe') IS NULL";
 const FINAL = new Set(['healed', ...FAILED, 'escalated']);
 
 const SCHEMA = `
@@ -130,6 +132,14 @@ class EpisodeStore {
     ).lastInsertRowid);
   }
 
+  // Everything carried out, whatever came of it: the rate limits count from here.
+  countActions(deviceId, tool, since) {
+    return this.db.prepare('SELECT count(*) n FROM episodes WHERE device_id=? AND tool_name=? AND ts_ms>?').get(deviceId, tool, since).n;
+  }
+
+  // Removes a pending episode whose action never started.
+  withdraw(id) { return this.db.prepare("DELETE FROM episodes WHERE id=? AND verify_status='pending'").run(id).changes === 1; }
+
   openBreakers(deviceId, now = this.now(), errorCode = null) {
     const prefix = errorCode ? `${deviceId}:${errorCode}:` : `${deviceId}:`;
     return this.db.prepare(`SELECT * FROM circuit_breakers WHERE substr(breaker_key,1,length(?))=? AND open_until_ms>? ORDER BY open_until_ms DESC LIMIT 5`)
@@ -146,13 +156,13 @@ class EpisodeStore {
 
   // Top 3 of the same device and code, then top 3 by text, `limit` in all, plus open breakers.
   retrieveRelevantEpisodes({ device_id, error_code, ui_sig = '', vision_class = null, limit = 5, now = this.now() }) {
-    const exact = this.db.prepare(`SELECT * FROM episodes WHERE device_id=? AND error_code=?
+    const exact = this.db.prepare(`SELECT * FROM episodes WHERE device_id=? AND error_code=? AND ${ACTED}
       ORDER BY (ui_sig<>'' AND ui_sig=?)+(vision_class IS NOT NULL AND vision_class=?) DESC, ts_ms DESC, id DESC LIMIT 3`)
       .all(device_id, error_code, ui_sig || '', vision_class).slice(0, limit);
     const query = ftsQuery({ error_code, ui_sig, vision_class });
     const known = new Set(exact.map((e) => e.id));
     const similar = query ? this.db.prepare(`SELECT e.* FROM episodes_fts f JOIN episodes e ON e.id=f.rowid
-      WHERE episodes_fts MATCH ? AND NOT (e.device_id=? AND e.error_code=?) ORDER BY bm25(episodes_fts), e.ts_ms DESC LIMIT 3`)
+      WHERE episodes_fts MATCH ? AND ${ACTED} AND NOT (e.device_id=? AND e.error_code=?) ORDER BY bm25(episodes_fts), e.ts_ms DESC LIMIT 3`)
       .all(query, device_id, error_code).filter((e) => !known.has(e.id)).slice(0, Math.max(0, limit - exact.length)) : [];
     const breakers = this.openBreakers(device_id, now);
     return { exact, similar, breakers, text: formatMemory({ exact, similar, breakers }, now) };
@@ -199,7 +209,7 @@ class EpisodeStore {
 
   // healed_without_reads: the device stayed ready with no repeat, but nothing was read in between.
   scorecard(from, to) {
-    const by = Object.fromEntries(this.db.prepare(`SELECT verify_status s,count(*) n FROM episodes WHERE verify_status<>'pending'
+    const by = Object.fromEntries(this.db.prepare(`SELECT verify_status s,count(*) n FROM episodes WHERE verify_status<>'pending' AND ${ACTED}
       AND json_extract(verify_detail_json,'$.finalized_at')>? AND json_extract(verify_detail_json,'$.finalized_at')<=? GROUP BY 1`).all(from, to).map((r) => [r.s, r.n]));
     const idle = this.db.prepare(`SELECT count(*) n FROM episodes WHERE verify_status='healed' AND json_extract(verify_detail_json,'$.good_reads')=0
       AND json_extract(verify_detail_json,'$.finalized_at')>? AND json_extract(verify_detail_json,'$.finalized_at')<=?`).get(from, to).n;
@@ -207,7 +217,7 @@ class EpisodeStore {
     return {
       healed_count: by.healed || 0, healed_without_reads: idle, still_failing: by.still_failing || 0, regressed: by.regressed || 0,
       breaker_trips: trips, escalations: by.escalated || 0,
-      pending: this.db.prepare("SELECT count(*) n FROM episodes WHERE verify_status='pending'").get().n,
+      pending: this.db.prepare(`SELECT count(*) n FROM episodes WHERE verify_status='pending' AND ${ACTED}`).get().n,
       open_breakers: this.db.prepare('SELECT breaker_key FROM circuit_breakers WHERE open_until_ms>? ORDER BY 1').all(to).map((r) => r.breaker_key),
     };
   }

@@ -42,18 +42,11 @@ const methods={
   for(const id of names){
    let r;try{r=JSON.parse(fs.readFileSync(path.join(root,id,'report.json'),'utf8'));}catch{continue;}
    if(r?.schema!=='fix_draft_v1')continue;
-   const stageKey=r.deploy_status?`${r.status}:${r.deploy_status}`:r.status;
-   if(seen[id]===stageKey)continue;
+   if(seen[id]===r.status)continue;
    const who=operator.modelName(r.model),where=`${r.request.failure} during ${r.request.op} on ${nameOf(r.request.device)} (${r.times} times in 14 days)`;
-   if(r.deploy_status==='auto_deployed'){
-    if(!await this.feishu(`Auto-deployed Tier-1 fix by ${who} (${String(r.deploy_commit||'').slice(0,7)}): ${where}\nCause: ${r.cause}\nChange: ${r.change}\nFiles: ${(r.files||[]).join(', ')}\nCanary is watching the next 3 attempts and will auto-revert on regression (runtime/fix-drafts/${id}).`,{tier:'infra',key:`fixdraft:deployed:${id}`,source:'crawler-watcher'}))continue;
-   }else if(r.deploy_status==='canary_reverted'){
-    if(!await this.feishu(`Canary auto-reverted Tier-1 fix (${String(r.deploy_commit||'').slice(0,7)} -> ${String(r.canary?.revert_commit||'').slice(0,7)}): ${where}\nReason: ${r.canary?.verdict?.reason||'regression detected'} (runtime/fix-drafts/${id}).`,{tier:'action',all:true,key:`fixdraft:reverted:${id}`,source:'crawler-watcher'}))continue;
-   }else if(r.status==='draft'&&!seen[id]){
-    if(!await this.feishu(`Fix draft by ${who}, not live: ${where}\nCause: ${r.cause}\nChange: ${r.change}\nFiles: ${(r.files||[]).join(', ')}\nAll tests pass, and its new test fails without the change. It can still be wrong, so a person or supervisor (Tier ${r.tier||2}) must review it before it is used (runtime/fix-drafts/${id}).`,{tier:'infra',key:`fixdraft:draft:${id}`,source:'crawler-watcher'}))continue;
-   }
-   this.journal(`Fix draft ${stageKey} · ${r.request.failure}`,`- ${where}\n- ${r.reason||r.cause||r.missing||'-'}\n- ${id}, ${r.turns??0} steps, ${r.seconds} s`);
-   seen[id]=stageKey;
+   if(r.status==='draft'&&!seen[id]&&!await this.feishu(`Fix draft by ${who}, not live: ${where}\nCause: ${r.cause}\nChange: ${r.change}\nFiles: ${(r.files||[]).join(', ')}\nAll tests pass, and its new test fails without the change. It can still be wrong, so a person must review it before it is used (weekly review, Tier ${r.tier||2}, runtime/fix-drafts/${id}/change.diff). Nothing applies it automatically.`,{tier:'infra',key:`fixdraft:draft:${id}`,source:'crawler-watcher'}))continue;
+   this.journal(`Fix draft ${r.status} · ${r.request.failure}`,`- ${where}\n- ${r.reason||r.cause||r.missing||'-'}\n- ${id}, ${r.turns??0} steps, ${r.seconds} s`);
+   seen[id]=r.status;
   }
  },
 };

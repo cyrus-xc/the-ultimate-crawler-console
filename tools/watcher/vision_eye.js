@@ -64,6 +64,11 @@ const methods={
  async dismissVisionPopup(device,code,triage,now){
   if(!device?.serial||!triage||triage.class!=='harmless_popup')return null;
   if(this.visionDismiss)return this.visionDismiss(device,code,triage,now);
+  if(this.healer){
+   // The playbook also refuses when the screen cannot be read, and keeps its own episode.
+   const r=await this.playbook('device.dismiss_harmless_popup',{device_id:device.id,label_or_box:triage.dismiss_label||triage.dismiss_box},{code,by:'vision',why:triage.reason});
+   return {action:'playbook',dismissed:r.ok,...(r.code==='RED_LINE_AUTH_SCREEN'?{guard_blocked:'auth_or_risk_node'}:{})};
+  }
   if(isTestProcess())return null;
   try{
    const adb=new AndroidAdb(device.serial);

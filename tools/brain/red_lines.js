@@ -1,0 +1,74 @@
+'use strict';
+// The five permanent red lines as code. Every adb call, service call and directive file of a
+// playbook passes through here, so a wrong playbook is refused before it acts:
+//   1 no tap on a login, CAPTCHA, verification or restriction screen
+//   2 no change to pacing, caps, speed or brakes
+//   3 no database schema change and no deploy (nothing below can reach either)
+//   4 no message or post, and no activity approval
+//   5 no `adb kill-server`; one phone at a time, by serial
+const { SAFE_DISMISS_RE, isSafeDismissLabel, hasAuthOrRiskNode, parseDismissBox } = require('../watcher/vision_triage');
+
+const refuse = (code, detail = '') => { throw Object.assign(new Error(detail ? `${code}: ${detail}` : code), { code, redLine: true }); };
+
+const SERIAL = /^[\w.:-]{1,64}$/;
+const BATTERY = '/sys/class/power_supply/battery';
+// Every shell command a playbook can run, word for word. Nothing from the model gets in.
+const SHELL = Object.freeze({
+  observerList: "su -c 'pgrep -l ^xhs-lab-frida-'",
+  observerStop: "su -c 'pkill -9 ^xhs-lab-frida-'",
+  appStop: 'am force-stop com.xingin.xhs',
+  appUid: 'pm list packages -U com.xingin.xhs',
+  proxyStart: "su -c /data/adb/xhs-proxy/start.sh",
+  batteryRead: `su -c 'cat ${BATTERY}/capacity ${BATTERY}/temp ${BATTERY}/input_suspend'`,
+  chargeStop: `su -c 'echo 1 > ${BATTERY}/input_suspend'`,
+  chargeStart: `su -c 'echo 0 > ${BATTERY}/input_suspend'`,
+});
+const SHELL_ALLOWED = new Set(Object.values(SHELL));
+// The exit is read as the XHS app's own user, so the check uses the route the app uses.
+const exitCommand = (uid) => `su ${uid} -c 'curl -s -m 12 -w "\\n%{time_total}" https://ipinfo.io/json'`;
+const EXIT = /^su (1\d{4}) -c /;
+
+function assertAdb(serial, args) {
+  if (typeof serial !== 'string' || !SERIAL.test(serial)) refuse('RED_LINE_ADB_SERIAL');
+  if (!Array.isArray(args) || !args.every((a) => typeof a === 'string')) refuse('RED_LINE_ADB_ARGS');
+  const [verb, ...rest] = args;
+  const line = rest.join(' ');
+  const ok = verb === 'shell' ? rest.length === 1 && (SHELL_ALLOWED.has(line) || (EXIT.test(line) && line === exitCommand(EXIT.exec(line)[1])))
+    : verb === 'forward' ? line === '--list' || /^--remove tcp:\d{1,5}$/.test(line)
+      : ['reconnect', 'get-state'].includes(verb) && !rest.length;
+  if (!ok) refuse('RED_LINE_ADB_COMMAND', args.join(' ').slice(0, 80));
+  return ['-s', serial, ...args];
+}
+
+const only = (body, keys) => !!body && typeof body === 'object' && Object.keys(body).every((k) => keys.includes(k));
+const ROUTES = [
+  [/^\/v1\/devices\/repair-connection$/, (b) => only(b, ['device_id'])],
+  [/^\/v1\/device-leases$/, (b) => only(b, ['device_id', 'owner'])],
+  [/^\/v1\/device-leases\/(?:heartbeat|release)$/, (b) => only(b, ['lease'])],
+  [/^\/v1\/desktop\/close$/, (b) => only(b, ['lease'])],
+  // Returns a session to work. It can never clear a platform fault or a quarantine: a person does that.
+  [/^\/v1\/devices\/[^/]+\/recover$/, (b) => only(b, ['clear_faults', 'unquarantine', 'by', 'reason']) && b.clear_faults === false && b.unquarantine === false],
+];
+function assertServiceCall(route, body) {
+  if (!ROUTES.some(([path, allowed]) => path.test(route) && allowed(body))) refuse('RED_LINE_SERVICE_CALL', String(route).slice(0, 80));
+}
+
+const LIMIT_KEY = /brake|pac(?:e|ing)|(?:^|_)caps?(?:$|_)|(?:^|_)rate|limit|(?:^|_)gap|speed|burst|probation|sleep|quota|approv/i;
+// A directive says who covers for whom, or that a collector should wait. It carries no limit.
+function assertDirective(value) {
+  if (!value || typeof value !== 'object') return;
+  for (const [key, inner] of Object.entries(value)) {
+    if (!Array.isArray(value) && LIMIT_KEY.test(key)) refuse('RED_LINE_DIRECTIVE', key);
+    assertDirective(inner);
+  }
+}
+
+const safeLabel = (label) => typeof label === 'string' && isSafeDismissLabel(label) && SAFE_DISMISS_RE.test(label.trim());
+// A tap needs a readable screen with no login or risk text on it, and a known close label or a point.
+function assertTap(nodes, target) {
+  if (!Array.isArray(nodes) || !nodes.length) refuse('RED_LINE_SCREEN_UNREADABLE');
+  if (hasAuthOrRiskNode(nodes)) refuse('RED_LINE_AUTH_SCREEN');
+  if (!(Array.isArray(target) ? parseDismissBox(target) : safeLabel(target))) refuse('RED_LINE_TAP_TARGET');
+}
+
+module.exports = { SHELL, exitCommand, SERIAL, assertAdb, assertServiceCall, assertDirective, assertTap, safeLabel, refuse };

@@ -67,6 +67,7 @@ const methods={
   this.withBrain(b=>{
    for(const episode of b.listDueVerifications(now)){
     const evidence=JSON.parse(episode.evidence_json);
+    if(evidence.playbook)continue;   // judged by its own check (tools/brain/playbooks.js)
     const device=this.db.prepare('SELECT health,quarantined FROM devices WHERE id=?').get(episode.device_id);
     const reads=this.db.prepare("SELECT state,error FROM attempts WHERE device_id=? AND finished>? AND rowid>? AND NOT (state='failed' AND coalesce(json_extract(error,'$.scope'),'')='item') ORDER BY rowid")
      .all(episode.device_id,episode.ts_ms,evidence.seq||0).map(r=>{let e=null;try{e=JSON.parse(r.error);}catch{}return {ok:r.state==='succeeded',code:e?uiCode(e):null};});

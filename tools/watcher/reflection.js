@@ -43,7 +43,6 @@ function readRecentFixReports(runtime, sinceMs) {
           op: r.request?.op || null,
           status: r.status,
           tier: r.tier ?? null,
-          deploy_status: r.deploy_status || null,
           cause: r.cause ? String(r.cause).slice(0, 140) : null,
           missing: r.missing ? String(r.missing).slice(0, 140) : null,
         });

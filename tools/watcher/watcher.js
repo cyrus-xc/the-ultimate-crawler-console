@@ -52,15 +52,16 @@ function explainAlert(code){
   DEVICE_FAULT:`platform/device fault (${detail||'unknown'}); human review or re-login needed.`,
   DEVICE_DOWN:`unavailable/quarantined (${detail||'unknown'}) for 15+ minutes.`,
   ACCOUNT_AUTH:`account auth state is ${detail||'invalid'}; human login/verification check needed.`,
-  PHONE_PROXY_UNREACHABLE:`isolated phone proxy is down/unreachable (${detail||'unknown'}); XHS is blocked by Fail-Closed Kill-Switch. Check QiyunIP node/renewal or /data/adb/xhs-proxy/start.sh — skipped app restart.`}[kind])||code;
+  PHONE_PROXY_UNREACHABLE:`isolated phone proxy is down/unreachable (${detail||'unknown'}); XHS is blocked by Fail-Closed Kill-Switch. Check QiyunIP node/renewal or /data/adb/xhs-proxy/start.sh — skipped app restart.`,
+  PROXY_FAIL_CLOSED:`kept offline on purpose: the phone proxy was restarted but its exit could not be proven (${detail||'unknown'}). The phone's firewall keeps XHS blocked and the phone rests; check the proxy node or its renewal, and the expected exit in config/phone-proxies.json.`}[kind])||code;
 }
 const SELF_FIX=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBSERVED','UI_BLOCKED_BY_OVERLAY',
  'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','OBSERVER_START_TIMEOUT','OBSERVER_ATTACH_FAILED','QUICK_FILTER_RESET_UNAVAILABLE',
  'FILTER_RESET_UNAVAILABLE','SORT_CONTROL_UNAVAILABLE','SORT_OPTION_UNAVAILABLE',
  'APP_WARNING_CANCEL_UNAVAILABLE','APP_WARNING_DISMISS_FAILED','ADB_COMMAND_UNSUPPORTED',
  'UI_CONTROL_AMBIGUOUS','UI_CONTROL_NOT_FOUND','SEARCH_CONTROL_UNAVAILABLE','SEARCH_INPUT_UNAVAILABLE','CLIPBOARD_PORT_BUSY','PROFILE_RESTORE_UNCONFIRMED']);
-// Tools of the automatic phone fix. A tool that did not hold twice in 24 h is taken away (memory.js).
-const PHONE_TOOLS=['reconnect','rest'];
+// One tool of the automatic phone fix, next to reconnect and rest. Any that did not hold twice in 24 h is taken away (memory.js).
+const RECYCLE='phone.frida_recycle';
 
 class Watcher {
  constructor({runtime,env=process.env,until=Infinity,intervalMs=5*MIN,now=Date.now,fetchImpl=fetch,startedAt,service}){
@@ -206,17 +207,6 @@ class Watcher {
    return res.ok&&body.health==='ready'?{ok:true}:{ok:false,code:body.code||body.error||'HTTP_'+res.status};
   }catch(error){return {ok:false,code:error.name==='TimeoutError'?'REPAIR_TIMEOUT':'REPAIR_UNREACHABLE'};}
  }
- async recoverWeb(id,code){
-  const service=this.service();if(!service)return {ok:false,code:'SERVICE_UNCONFIGURED'};
-  try{
-   const res=await this.fetchImpl(service.url.replace(/\/$/,'')+'/v1/devices/'+encodeURIComponent(id)+'/recover',{method:'POST',
-    headers:{Authorization:'Bearer '+service.token,'Content-Type':'application/json'},
-    body:JSON.stringify({confirmed:true,by:'crawler-watcher',reason:'transient_'+String(code||'socket').toLowerCase()}),
-    signal:AbortSignal.timeout(30000)});
-   const body=await res.json().catch(()=>({}));
-   return res.ok&&(body.recovered||body.device?.health==='ready')?{ok:true}:{ok:false,code:body.code||body.error||'HTTP_'+res.status};
-  }catch(error){return {ok:false,code:error.name==='TimeoutError'?'REPAIR_TIMEOUT':'REPAIR_UNREACHABLE'};}
- }
  webFixPlan(d,now){
   if(d.kind!=='web'||d.health!=='unavailable'||d.quarantined)return null;
   if(this.has('accounts')){
@@ -287,7 +277,7 @@ class Watcher {
  }
  playbookContext(){return playbook.loadContext({runtime:this.runtime});}
  get modelName(){return operator.modelName(this.state.model?.served);}
- phoneTools(d,code,now){return this.allowedTools(d.id,code,this.guard?PHONE_TOOLS:['reconnect'],now);}
+ phoneTools(d,code,now){return this.allowedTools(d.id,code,['reconnect',...(this.healer&&code.startsWith('OBSERVER_')?[RECYCLE]:[]),...(this.guard?['rest']:[])],now);}
  async selfFix(d,plan,now){
   const {seq,code,fixes}=plan,options=this.phoneTools(d,code,now);
   if(!options.length)return 'circuit_open';
@@ -299,8 +289,13 @@ class Watcher {
    if(r.ok)minutes=r.minutes;else restError=r.code;
   }
   // A rest that could not start would be a plain reconnect, which may be blocked.
-  const tool=minutes?'rest':'reconnect';
+  let tool=minutes?'rest':action===RECYCLE?RECYCLE:'reconnect';
   if(!options.includes(tool))return 'circuit_open';
+  // The recycle keeps its own episode; the return after it is not a second action.
+  if(tool===RECYCLE&&!(await this.playbook(RECYCLE,{serial:d.serial},{code,seq,why:decision?.why,by:decision?this.state.model?.served||'local':'rule'})).ok){
+   if(!options.includes('reconnect'))return 'circuit_open';
+   tool='reconnect';
+  }
   let result=await this.repair(d.id);
   if(!result.ok&&result.code==='REPAIR_UNREACHABLE'){
    const waitMs=this.repairRetryMs??5000;
@@ -316,7 +311,7 @@ class Watcher {
   const record={agent:AGENT,at:this.now(),device:d.id,self_fix:code,ok:result.ok,result:result.code||'ready',fixes_today:fixes.n+1,
    decided_by:decision?'model':'rule',action,rest_min:minutes,...(restError?{rest_error:restError}:{})};
   this.append('digests.jsonl',JSON.stringify(record)+'\n');
-  this.rememberAction({device:d.id,code,tool,seq,args:minutes?{minutes}:{},why:decision?.why,by:decision?this.state.model?.served||'local':'rule',ok:result.ok,result:record.result,restMin:minutes},now);
+  if(tool!==RECYCLE)this.rememberAction({device:d.id,code,tool,seq,args:minutes?{minutes}:{},why:decision?.why,by:decision?this.state.model?.served||'local':'rule',ok:result.ok,result:record.result,restMin:minutes},now);
   this.journal(`Auto-fix ${result.ok?'succeeded':'failed'} · ${d.id}`,`- Cause ${code}\n- Decision (${decision?this.modelName:'fixed rule, no model answer'}): ${decision?`${decision.action}. ${decision.why}`:action}${minutes?` (rest ${minutes} min)`:''}\n${decision?.code_change?`- Code change requested: ${decision.code_change}\n`:''}- Result ${record.result}, ${record.fixes_today}/${FIX_PER_DAY} today`);
   await this.feishu(`Crawler auto-fix by ${decision?this.modelName:'the fixed rule (the local model gave no usable answer)'}: ${nameOf(d.id)} after ${code} -> `+
    `${!result.ok?'still down: '+record.result:minutes?`rests ${minutes} min, then back to work`:'back to work'} (${record.fixes_today}/${FIX_PER_DAY} today)`+
@@ -325,9 +320,11 @@ class Watcher {
   return result.ok;
  }
  async selfFixWeb(d,plan,now){
-  const {seq,code,fixes}=plan;
-  if(!this.allowedTools(d.id,code,['recover_web'],now).length)return 'circuit_open';
-  let result=await this.recoverWeb(d.id,code);
+  const {seq,code,fixes}=plan,RESTART='device.recover_web_session';
+  // The second time in a day a reset was not enough: the session's worker is restarted.
+  const restart=this.healer&&fixes.n>0?await this.playbook(RESTART,{device_id:d.id,mode:'worker_restart'},{code,seq}):null;
+  if(!restart?.ok&&!this.allowedTools(d.id,code,['recover_web'],now).length)return 'circuit_open';
+  let result=restart?.ok?restart:await this.recoverWeb(d.id,code);
   if(!result.ok&&result.code==='REPAIR_UNREACHABLE'){
    const waitMs=this.repairRetryMs??5000;
    if(waitMs>0)await new Promise(r=>setTimeout(r,waitMs));
@@ -340,9 +337,9 @@ class Watcher {
   const store=(this.state.webFixes??={});
   store[d.id]={day:fixes.day,n:fixes.n+1,lastSeq:seq,lastResult:result.ok?'recovered':result.code};
   this.save();
-  const record={agent:AGENT,at:this.now(),device:d.id,self_fix:code,ok:result.ok,result:result.code||'ready',fixes_today:fixes.n+1,decided_by:'rule',action:'recover_web'};
+  const record={agent:AGENT,at:this.now(),device:d.id,self_fix:code,ok:result.ok,result:result.code||'ready',fixes_today:fixes.n+1,decided_by:'rule',action:'recover_web',...(restart?.ok?{worker_restarted:true}:{})};
   this.append('digests.jsonl',JSON.stringify(record)+'\n');
-  this.rememberAction({device:d.id,code,tool:'recover_web',seq,ok:result.ok,result:record.result},now);
+  if(!restart?.ok)this.rememberAction({device:d.id,code,tool:'recover_web',seq,ok:result.ok,result:record.result},now);
   this.journal(`Web auto-fix ${result.ok?'succeeded':'failed'} · ${d.id}`,`- Cause ${code} (transient, not an auth fault)\n- Result ${record.result}, ${record.fixes_today}/${WEB_FIX_PER_DAY} today`);
   await this.feishu(`Crawler auto-fix (web transient): ${nameOf(d.id)} after ${code} -> ${result.ok?'back to work':'still down: '+record.result} (${record.fixes_today}/${WEB_FIX_PER_DAY} today)`,
    {tier:'infra',key:`autofix-web:${d.id}:${code}`,source:'crawler-watcher',alreadyJournaled:true});
@@ -369,8 +366,8 @@ class Watcher {
     else if(plan.dayRest)await this.dayRest(d,plan.dayRest,now);
     else if(plan.fix&&!this.phoneTools(d,plan.fix.code,now).length)codes.push('CIRCUIT_OPEN:'+plan.fix.code);
     else if(plan.fix){
-    const pchk=await this.checkPhoneProxy(d,now,{code:plan.fix.code,force:true});
-    if(pchk&&!pchk.ok)codes.push('PHONE_PROXY_UNREACHABLE:'+pchk.reason);
+    const down=await this.proxyAlert(d,{...await this.checkPhoneProxy(d,now,{code:plan.fix.code,force:true})||{ok:true},sustained:true},now);
+    if(down)codes.push(down);
     else{
      const vt=await this.triageIncidentVision(d,plan.fix.code,now);
      if(vt?.class==='security_captcha')codes.push('PHONE_VISION_CAPTCHA:'+plan.fix.code);
@@ -404,9 +401,9 @@ class Watcher {
    if(p&&p.stopped_day===day)codes.push('PACING_STOPPED:'+(p.reason||'UNKNOWN'));
    const w=this.has('phone_warmup')?this.db.prepare("SELECT state,error FROM phone_warmup WHERE device_id=? AND day=?").get(d.id,day):null;
    if(w?.state==='failed')codes.push('WARMUP_FAILED:'+(w.error||'UNKNOWN'));
-   if(d.health==='ready'&&!d.quarantined){
-    const pchk=await this.checkPhoneProxy(d,now,{force:false});
-    if(pchk&&!pchk.ok&&pchk.sustained)codes.push('PHONE_PROXY_UNREACHABLE:'+pchk.reason);
+   if(!codes.some(c=>c.includes('PROXY'))){
+    const down=await this.proxyAlert(d,d.health==='ready'&&!d.quarantined?await this.checkPhoneProxy(d,now,{force:false}):null,now);
+    if(down)codes.push(down);
    }
    if(codes.length)wanted[d.id]=codes.join(',');
   }
@@ -587,9 +584,10 @@ class Watcher {
   // Save after each step so a stop never repeats a delivered alert or report.
   // Collect incident facts first so alerts() can emit 1 consolidated P0 alert per device with full context.
   const inc=await this.incidents(now,{deferAlert:true});this.save();
-  this.verifyEpisodes(now);   // before alerts(): a second strike blocks the tool this very tick
+  this.verifyEpisodes(now);await this.verifyPlaybooks(now);   // before alerts(): a second strike blocks the tool this very tick
   await this.alerts(now,{incidentContext:inc.byDevice});this.save();
   await this.dispatchIncidents(inc.collected);this.save();
+  await this.selfHeal(now);this.save();
   await this.fixDrafts();this.save();
   await this.webAuthHealth(now);this.save();
   if(this.checkup){await this.checkup.cycle(now);this.save();}
@@ -617,7 +615,7 @@ class Watcher {
  }
 }
 
-Object.assign(Watcher.prototype,...['pacing_context','daily_summary','notices','vision_eye','memory'].map(name=>require('./'+name).methods));
+Object.assign(Watcher.prototype,...['pacing_context','daily_summary','notices','vision_eye','memory','self_heal'].map(name=>require('./'+name).methods));
 
 if(require.main===module){
  const runtime=path.resolve(process.env.CRAWLER_RUNTIME_DIR||'runtime');
@@ -628,6 +626,8 @@ if(require.main===module){
  if(process.env.WATCHER_GUARD!=='0')watcher.guard=new (require('./guard').Guard)(watcher);
  // WATCHER_CHECKUP=0 turns the three-hourly overall check off.
  if(process.env.WATCHER_CHECKUP!=='0')watcher.checkup=new (require('./checkup').Checkup)(watcher);
+ // WATCHER_PLAYBOOKS=0 turns the bounded self-healing playbooks off.
+ if(process.env.WATCHER_PLAYBOOKS!=='0')watcher.healer=require('./self_heal').createHealer(watcher);
  watcher.run({onError:e=>process.stderr.write('[watcher] '+(e.code||e.message)+'\n')})
   .then(()=>process.exit(0),e=>{process.stderr.write(String(e)+'\n');process.exit(1);});
 }

@@ -1,0 +1,174 @@
+'use strict';
+// Playbooks that do not touch a phone's screen: a web session, a rest, and three directive files
+// under runtime/brain/ that others read and that all expire by themselves:
+//   standby.json       which standby covers for which phone      (service/pacer.js, config)
+//   reroute.json       whose follows may move, and where to      (service/activity_reroute.js)
+//   backpressure.json  which platform a collector should leave   (Loop 1 collectors)
+const fs = require('node:fs');
+const path = require('node:path');
+const { assertDirective } = require('./red_lines');
+const { assertWritable } = require('./live_guard');
+const { localDay, BAD_ACCOUNT_AUTH } = require('../watcher/common');
+const { has, deviceById, sameFailureSince } = require('./playbook_phone');
+
+const MIN = 60000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+const STANDBY_TTL = DAY;
+const REROUTE_TTL = DAY;
+const STALE_DM_MS = 72 * HOUR;
+const TARGET_QUARANTINE_MS = 7 * DAY;
+const BAD_TARGET = ['TARGET_ACCOUNT_RESTRICTED', 'XHS_ACCESS_RESTRICTED'];
+const XHS = 'xiaohongshu';
+const parse = (text, fallback) => { try { return JSON.parse(text) ?? fallback; } catch { return fallback; } };
+const fail = (code, extra = {}) => ({ ok: false, code, ...extra });
+
+// ---- directive files: {"version":1,"<field>":{"<key>":{…,"expires_at":ms}}} ----
+const fileOf = (ctx, name) => path.join(ctx.runtime, 'brain', name + '.json');
+function readDirective(ctx, name, field) {
+  let entries = {};
+  try { entries = parse(fs.readFileSync(fileOf(ctx, name), 'utf8'), {})[field] || {}; } catch { /* none yet */ }
+  return Object.fromEntries(Object.entries(entries).filter(([, e]) => e?.expires_at > ctx.now()));
+}
+function writeDirective(ctx, name, field, key, entry) {
+  assertDirective(entry);
+  const entries = readDirective(ctx, name, field);
+  if (entry) entries[key] = entry; else delete entries[key];
+  const file = fileOf(ctx, name);
+  assertWritable(file);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file + '.tmp', JSON.stringify({ version: 1, updated_at: ctx.now(), [field]: entries }, null, 1) + '\n', { mode: 0o600 });
+  fs.renameSync(file + '.tmp', file);
+}
+
+// ---- who can work ----
+const pacingOf = (ctx, id) => (has(ctx.db, 'device_pacing') ? ctx.db.prepare('SELECT brake_until,stopped_day,reason FROM device_pacing WHERE device_id=?').get(id) : null) || {};
+// Out for longer than the next self-fix: a brake, a platform fault, a quarantine or a stopped day.
+function outReason(ctx, d) {
+  const now = ctx.now();
+  const p = pacingOf(ctx, d.id);
+  if (Object.keys(parse(d.faults, {})).length) return 'FAULTED';
+  if (d.quarantined) return 'QUARANTINED';
+  if (p.brake_until > now) return 'BRAKED';
+  return p.stopped_day === localDay(now) ? 'STOPPED_TODAY' : null;
+}
+function notReady(ctx, d) {
+  const out = outReason(ctx, d);
+  if (out) return out;
+  if (d.health !== 'ready') return 'UNAVAILABLE';
+  const mode = has(ctx.db, 'device_modes') ? ctx.db.prepare('SELECT mode,until FROM device_modes WHERE device_id=?').get(d.id) : null;
+  return mode?.mode === 'off' && (mode.until === null || mode.until > ctx.now()) ? 'MODE_OFF' : null;
+}
+const serves = (d, platform) => parse(d.capabilities, []).some((c) => c.platform === platform);
+const devicesFor = (ctx, platform) => ctx.db.prepare('SELECT * FROM devices ORDER BY id').all().filter((d) => serves(d, platform));
+
+const recoverWeb = {
+  params: { device_id: 'web', mode: ['soft', 'worker_restart'] }, device: (a) => a.device_id, max: 3, per_ms: DAY,
+  check({ device_id }, ctx) {
+    const d = deviceById(ctx, device_id);
+    if (d.quarantined || Object.keys(parse(d.faults, {})).length) return 'PERSON_REQUIRED';
+    const auth = has(ctx.db, 'accounts') && ctx.db.prepare('SELECT auth_state FROM accounts WHERE device_id=?').all(device_id);
+    return auth && auth.some((a) => BAD_ACCOUNT_AUTH.has(a.auth_state)) ? 'PERSON_REQUIRED' : null;
+  },
+  async run({ device_id, mode }, ctx, { code }) {
+    if (mode === 'worker_restart') {
+      const taken = await ctx.api('/v1/device-leases', { device_id, owner: 'brain-playbook' });
+      if (!taken.ok) return fail(taken.code);
+      const { lease } = taken.body;
+      let closed;
+      try { closed = await ctx.api('/v1/desktop/close', { lease }); } finally { await ctx.api('/v1/device-leases/release', { lease }); }
+      if (!closed.ok) return fail(closed.code);
+    }
+    const r = await ctx.api(`/v1/devices/${encodeURIComponent(device_id)}/recover`, { clear_faults: false, unquarantine: false, by: 'crawler-watcher', reason: 'transient_' + code.toLowerCase() });
+    return r.ok && r.body.device?.health === 'ready' ? { ok: true } : fail(r.code || 'WEB_NOT_READY');
+  },
+  verify: ({ device_id }, ctx, { code, since }) => deviceById(ctx, device_id)?.health === 'ready' && !sameFailureSince(ctx, device_id, code, since),
+};
+
+const softRest = {
+  params: { device_id: 'device', minutes: [30, 120], reason: 'code' }, device: (a) => a.device_id, max: 6, per_ms: DAY,
+  check: (args, ctx) => (ctx.guard ? null : 'GUARD_UNAVAILABLE'),
+  async run({ device_id, minutes, reason }, ctx) {
+    const r = await ctx.guard.restAtLeast(device_id, minutes, [reason], ctx.now());
+    return r.ok ? { ok: true, until: r.until, changed: r.changed } : fail(r.code);
+  },
+  verify({ device_id }, ctx, { result }) {
+    if (!result?.until || ctx.now() >= result.until) return true;
+    const mode = ctx.db.prepare('SELECT mode FROM device_modes WHERE device_id=?').get(device_id);
+    return mode?.mode === 'off';
+  },
+};
+
+const promoted = (ctx) => readDirective(ctx, 'standby', 'promoted');
+const promote = {
+  params: { standby_id: 'phone', for_device_id: 'phone', reason: 'code' }, device: (a) => a.for_device_id, max: 4, per_ms: DAY,
+  check({ standby_id, for_device_id }, ctx) {
+    if (standby_id === for_device_id || !ctx.standbys().includes(standby_id)) return 'NOT_A_STANDBY';
+    if (notReady(ctx, deviceById(ctx, standby_id))) return 'STANDBY_NOT_READY';
+    return outReason(ctx, deviceById(ctx, for_device_id)) ? null : 'COVER_NOT_NEEDED';
+  },
+  async run({ standby_id, for_device_id, reason }, ctx) {
+    const expires_at = ctx.now() + STANDBY_TTL;
+    writeDirective(ctx, 'standby', 'promoted', standby_id, { for_device_id, reason, since: ctx.now(), expires_at });
+    return { ok: true, expires_at };
+  },
+  verify: ({ standby_id }, ctx, { result }) => !!promoted(ctx)[standby_id] || ctx.now() >= result.expires_at,
+};
+const demote = {
+  params: { standby_id: 'phone' }, device: (a) => a.standby_id, max: 4, per_ms: DAY,
+  check: ({ standby_id }, ctx) => (promoted(ctx)[standby_id] ? null : 'NOT_PROMOTED'),
+  async run({ standby_id }, ctx) { writeDirective(ctx, 'standby', 'promoted', standby_id, null); return { ok: true }; },
+  verify: ({ standby_id }, ctx, { since }) => !(promoted(ctx)[standby_id]?.since <= since),
+};
+
+const waiting = (ctx, id) => ctx.db.prepare("SELECT count(*) n FROM activities WHERE device_id=? AND kind='follow' AND state IN ('approved','proposed')").get(id).n;
+const reroute = {
+  params: { from_device_id: 'device' }, device: (a) => a.from_device_id, max: 4, per_ms: DAY,
+  check: ({ from_device_id }, ctx) => (!has(ctx.db, 'activities') ? 'NO_ACTIVITIES' : outReason(ctx, deviceById(ctx, from_device_id)) ? null : 'DEVICE_NOT_OUT'),
+  async run({ from_device_id: from }, ctx, { code }) {
+    const now = ctx.now();
+    const cover = Object.entries(promoted(ctx)).filter(([, e]) => e.for_device_id === from).map(([id]) => id);
+    const to = devicesFor(ctx, XHS).filter((d) => d.id !== from && !notReady(ctx, d)).map((d) => d.id)
+      .sort((a, b) => cover.includes(b) - cover.includes(a) || waiting(ctx, a) - waiting(ctx, b));
+    const stale_dms = ctx.db.prepare("SELECT id FROM activities WHERE device_id=? AND kind='dm' AND state='approved' AND coalesce(decided,created)<=? ORDER BY id")
+      .all(from, now - STALE_DM_MS).map((r) => r.id);
+    const quarantined_targets = ctx.db.prepare(`SELECT DISTINCT lower(json_extract(payload,'$.user_id')) uid FROM activities WHERE state='failed' AND kind IN ('follow','dm')
+      AND done_at>? AND json_extract(result,'$.code') IN (SELECT value FROM json_each(?))`).all(now - TARGET_QUARANTINE_MS, JSON.stringify(BAD_TARGET)).map((r) => r.uid).filter(Boolean);
+    // With nowhere to go the follows stay where they are: an empty list parks them.
+    writeDirective(ctx, 'reroute', 'sources', from, { to, reason: code, since: now, expires_at: now + REROUTE_TTL, quarantined_targets, stale_dms });
+    return { ok: true, to, waiting: waiting(ctx, from), stale_dms, quarantined: quarantined_targets.length, parked: !to.length };
+  },
+  // Held when the service took the directive up, or there was nothing to move.
+  verify({ from_device_id: from }, ctx, { since, result, last }) {
+    if (!last || result.parked || !result.waiting || !waiting(ctx, from) || !outReason(ctx, deviceById(ctx, from))) return true;
+    return !!ctx.db.prepare("SELECT 1 FROM events WHERE type='activity.reroute_applied' AND json_extract(payload,'$.device_id')=? AND created>=?").get(from, since);
+  },
+};
+
+const backpressure = {
+  params: { platform: 'platform', pause_min: [5, 60], reason: 'code' }, device: (a) => 'fleet:' + a.platform, max: 60, per_ms: DAY,
+  // The model cannot stop a collector: code counts the ready devices itself.
+  check({ platform }, ctx) {
+    const devices = devicesFor(ctx, platform);
+    return !devices.length ? 'NO_DEVICE_FOR_PLATFORM' : devices.some((d) => !notReady(ctx, d)) ? 'PLATFORM_HAS_READY_DEVICE' : null;
+  },
+  async run({ platform, pause_min, reason }, ctx) {
+    const now = ctx.now();
+    const expires_at = now + pause_min * MIN;
+    writeDirective(ctx, 'backpressure', 'platforms', platform, { pause_min, reason, ready_devices: 0, since: now, expires_at, until: new Date(expires_at).toISOString() });
+    return { ok: true, expires_at };
+  },
+  verify: ({ platform }, ctx, { result }) => ctx.now() >= result.expires_at || !!readDirective(ctx, 'backpressure', 'platforms')[platform],
+};
+
+module.exports = {
+  PLAYBOOKS: {
+    'device.recover_web_session': recoverWeb,
+    'device.soft_rest': softRest,
+    'fleet.promote_hot_standby': promote,
+    'fleet.demote_hot_standby': demote,
+    'fleet.reroute_or_park_activities': reroute,
+    'fleet.apply_collector_backpressure': backpressure,
+  },
+  readDirective, outReason, notReady, devicesFor, serves, XHS,
+};

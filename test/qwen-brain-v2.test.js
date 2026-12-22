@@ -4,7 +4,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
 
 const { Store } = require('../service/store');
 const { Watcher } = require('../tools/watcher/watcher');
@@ -143,110 +142,6 @@ test('fixer Wave 1 MAY_CHANGE allows bili/youtube/douyin read adapters and class
   assert.equal(forbidden.tier, 2);
   assert.ok(forbidden.reasons.some((r) => r.startsWith('forbidden_token')));
 });
-
-test('canary evaluator promotes on 3 clean reads and triggers revert on 3 recurring failures', (t) => {
-  const dir = tempDir(t);
-  let now = Date.UTC(2026, 11, 10, 8);
-  const store = new Store(path.join(dir, 'queue.db'), { now: () => now });
-  t.after(() => store.close());
-  store.register({ id: 'headless:bili', kind: 'headless', serial: null, capabilities: [{ platform: 'bili', operation: 'post.detail' }] });
-
-  const deployedAt = now;
-  const canary = { status: 'watching', draft_id: 'd1', commit: 'abc', device: 'headless:bili', op: 'post.detail', failure: 'PARSE_ERROR', deployed_at: deployedAt };
-
-  for (let i = 0; i < 3; i++) {
-    now += 1000;
-    store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'ok-' + i, platform: 'bili', operation: 'post.detail', targets: [{ post_id: 'BV' + i }] });
-    const c = store.claim('headless:bili');
-    now += 1000;
-    store.finish(c, 'succeeded');
-  }
-  assert.equal(deploy.evaluateCanary(store.db, canary, now).action, 'promote');
-
-  const deployedAt2 = now;
-  const canary2 = { ...canary, deployed_at: deployedAt2 };
-  for (let i = 0; i < 3; i++) {
-    now += 1000;
-    store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'bad-' + i, platform: 'bili', operation: 'post.detail', targets: [{ post_id: 'BVbad' + i }] });
-    const c = store.claim('headless:bili');
-    now += 1000;
-    store.fail(c, { code: 'PARSE_ERROR', scope: 'item' });
-  }
-  assert.equal(deploy.evaluateCanary(store.db, canary2, now).action, 'revert');
-});
-
-test('maybeAutoDeploy applies clean Tier 1 diff, commits, and canary checkCanary reverts on regression', (t) => {
-  const root = tempDir(t, 'auto-deploy-');
-  const repo = path.join(root, 'repo');
-  const drafts = path.join(root, 'fix-drafts');
-  fs.mkdirSync(path.join(repo, 'adapters', 'bili'), { recursive: true });
-  fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
-  fs.writeFileSync(path.join(repo, 'adapters', 'bili', 'adapter.js'), 'exports.val = () => 1;\n');
-  fs.writeFileSync(path.join(repo, 'test', 'media-web.test.js'), 'const assert=require("node:assert/strict");\n');
-  const g = (...a) => spawnSync('git', a, { cwd: repo, encoding: 'utf8' });
-  g('init', '-q');
-  g('config', 'user.name', 'test');
-  g('config', 'user.email', 'test@local');
-  g('add', '-A');
-  g('commit', '-q', '-m', 'base');
-  const base = g('rev-parse', 'HEAD').stdout.trim();
-
-  const draftId = '20261210-2200-PARSE_ERROR';
-  const ddir = path.join(drafts, draftId);
-  fs.mkdirSync(ddir, { recursive: true });
-  const diff = [
-    'diff --git a/adapters/bili/adapter.js b/adapters/bili/adapter.js',
-    '--- a/adapters/bili/adapter.js',
-    '+++ b/adapters/bili/adapter.js',
-    '@@ -1 +1 @@',
-    '-exports.val = () => 1;',
-    '+exports.val = () => 2;',
-    '',
-  ].join('\n');
-  fs.writeFileSync(path.join(ddir, 'change.diff'), diff);
-  const report = {
-    schema: 'fix_draft_v1',
-    status: 'draft',
-    tier: 1,
-    base,
-    files: ['adapters/bili/adapter.js'],
-    request: { device: 'headless:bili', op: 'post.detail', failure: 'PARSE_ERROR' },
-    cause: 'wrong value',
-    change: 'return 2',
-  };
-  fs.writeFileSync(path.join(ddir, 'report.json'), JSON.stringify(report));
-
-  let now = Date.UTC(2026, 11, 10, 9);
-  const res = deploy.maybeAutoDeploy({
-    repo,
-    dir: drafts,
-    draftId,
-    report,
-    state: { auto_deploys: {} },
-    now,
-    env: { FIX_AUTO_DEPLOY_TIER1: '1' },
-    runTests: () => ({ ok: true, out: 'ok' }),
-    restart: false,
-  });
-  assert.equal(res.deployed, true);
-  assert.match(fs.readFileSync(path.join(repo, 'adapters', 'bili', 'adapter.js'), 'utf8'), /=> 2/);
-
-  // Simulate 3 recurring failures -> canary auto-reverts commit
-  const store = new Store(path.join(root, 'queue.db'), { now: () => now });
-  t.after(() => store.close());
-  store.register({ id: 'headless:bili', kind: 'headless', serial: null, capabilities: [{ platform: 'bili', operation: 'post.detail' }] });
-  for (let i = 0; i < 3; i++) {
-    now += 1000;
-    store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'reg-' + i, platform: 'bili', operation: 'post.detail', targets: [{ post_id: 'BVr' + i }] });
-    const c = store.claim('headless:bili');
-    now += 1000;
-    store.fail(c, { code: 'PARSE_ERROR', scope: 'item' });
-  }
-  const rev = deploy.checkCanary({ repo, db: store.db, dir: drafts, now, restart: false });
-  assert.equal(rev.status, 'canary_reverted');
-  assert.match(fs.readFileSync(path.join(repo, 'adapters', 'bili', 'adapter.js'), 'utf8'), /=> 1/);
-});
-
 
 test('parsePhoneActivity / phoneActivityEnabled supports both 1 and comma-separated device ids (OPPO phoneMultiplex fix)', () => {
   const { parsePhoneActivity, phoneActivityEnabled } = require('../service/main');

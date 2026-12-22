@@ -179,6 +179,33 @@ class Guard {
   this.w.save();
   return {...result,minutes};
  }
+ // A rest that can only grow: a longer rest and a person's "off" stay as they are.
+ async restAtLeast(id,minutes,codes,now){
+  if(now>=this.state.pauses[id]?.until)await this.resume(now);
+  const p=this.state.pauses[id],until=now+minutes*MIN,mode=this.mode(id,now);
+  if(!p)return mode.mode==='off'?{ok:true,changed:null,until:mode.until}:{...await this.rest(id,minutes,codes,now,mode),changed:'rested',until};
+  // Our pause, but the mode is no longer ours: a person decided.
+  if(mode.mode!=='off'||mode.until===null||Math.abs(mode.until-p.until)>=10*MIN)return {ok:false,code:'CHANGED_BY_PERSON'};
+  if(p.until>=until)return {ok:true,changed:null,until:p.until};
+  const result=await this.setMode({device_id:id,mode:'off',hours:minutes/60});
+  if(!result.ok)return result;
+  Object.assign(p,{until,minutes:Math.round((until-p.from)/MIN),codes:[...new Set([...p.codes,...codes])]});
+  this.w.save();
+  return {ok:true,changed:'extended',until};
+ }
+ // Ends a pause set for this one reason. A pause with any other reason runs its time.
+ async liftOwn(id,code,now){
+  const p=this.state.pauses[id];
+  if(!p||p.codes.some(c=>c!==code)||now>=p.until)return {ok:true,changed:null};
+  const mode=this.mode(id,now),b=p.before;
+  if(mode.mode!=='off'||mode.until===null||Math.abs(mode.until-p.until)>=10*MIN)return {ok:true,changed:null};
+  const back=b.until===null||b.until>now+MIN?b:{mode:'mixed',projects:[],topics:[],until:null};
+  const result=await this.setMode({device_id:id,mode:back.mode,projects:back.projects,topics:back.topics,...(back.until?{hours:(back.until-now)/HOUR}:{})});
+  if(!result.ok)return result;
+  delete this.state.pauses[id];this.w.save();
+  this.record({device:id,resumed:true,restored:back.mode,reason:code});
+  return {ok:true,changed:'lifted'};
+ }
  async pauseFor(id,summary,hits,mode,now){
   const [lo,hi]=this.rules.pause_min,minutes=Math.round(lo+unit(id+':'+Math.floor(now/HOUR))*(hi-lo)),until=now+minutes*MIN;
   const result=await this.rest(id,minutes,hits.map(h=>h.code),now,mode);

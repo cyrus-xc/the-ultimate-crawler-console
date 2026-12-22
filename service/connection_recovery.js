@@ -9,6 +9,7 @@ function requireOnline(transport){
 
 const {verifyPhoneIdle}=require('./phone_idle');
 const {PhoneRecoveryLog}=require('./phone_recovery_log');
+const {UsbPower}=require('./usb_power');
 // A phone a UI miss left unavailable (an App that ended at attachment, a
 // missing filter control) used to wait for an operator: OPPO sat out 12-05
 // from 18:06 on. It is now repaired on its own, with the same incident check
@@ -26,8 +27,8 @@ const APP_ENDS_PER_DAY=3,DAY=86400000,DAY_START=5*3600000-8*3600000;
 const phoneDay=now=>Math.floor((now-DAY_START)/DAY)*DAY+DAY_START;
 
 class ConnectionRecovery {
- constructor(store,gateway,inventory,{hasDisplay=()=>false,pollMs=1000,retryMs=60000,waitMs=800,attempts=24,sleep=delay,verifyIdle=serial=>verifyPhoneIdle(serial,{adbPath:gateway.adbPath})}={}){
-  Object.assign(this,{store,gateway,inventory,hasDisplay,pollMs,retryMs,waitMs,attempts,sleep,verifyIdle});
+ constructor(store,gateway,inventory,{hasDisplay=()=>false,pollMs=1000,retryMs=60000,waitMs=800,attempts=24,sleep=delay,verifyIdle=serial=>verifyPhoneIdle(serial,{adbPath:gateway.adbPath}),usbPower=new UsbPower(store)}={}){
+  Object.assign(this,{store,gateway,inventory,hasDisplay,pollMs,retryMs,waitMs,attempts,sleep,verifyIdle,usbPower});
   this.log=new PhoneRecoveryLog(store);
   this.pending=new Map();
   this.lastAttempt=new Map();
@@ -70,7 +71,14 @@ class ConnectionRecovery {
   const lease=this.store.externalLease(id,'local:connection-repair',{connectionRepair:true});
   let verified=false;
   try{
-   let transport=await this.readTransport(device.serial);
+   let transport=await this.readTransport(device.serial),cycled=false;
+   // Only a repair someone asked for may switch the USB port, once; this lease keeps every other use away.
+   const powerCycle=async()=>{
+    if(!manual||cycled||(transport&&transport.state!=='offline'))return;
+    cycled=await this.usbPower.cycle(device);
+    if(cycled)transport=await this.waitOnline(lease,device.serial);
+   };
+   if(!transport)await powerCycle();
    if(!transport)throw problem('PHONE_NOT_DETECTED',409);
    if(transport.state==='unauthorized')throw problem('ADB_AUTHORIZATION_REQUIRED',409);
    if(!['device','offline'].includes(transport.state))throw problem('PHONE_CONNECTION_UNAVAILABLE',409);
@@ -83,13 +91,8 @@ class ConnectionRecovery {
      // Recheck the connection without retrying an uncertain command.
      if(error.code!=='ADB_COMMAND_FAILED')throw error;
     }
-    const deadline=performance.now()+20000;
-    for(let attempt=0;attempt<this.attempts&&performance.now()<deadline;attempt++){
-     this.store.heartbeat(lease);
-     await this.sleep(this.waitMs);
-     transport=await this.readTransport(device.serial);
-     if(transport?.state==='device'||transport?.state==='unauthorized')break;
-    }
+    transport=await this.waitOnline(lease,device.serial);
+    await powerCycle();
    }
    requireOnline(transport);
    this.store.heartbeat(lease);
@@ -134,6 +137,16 @@ class ConnectionRecovery {
   const current=this.store.devices().find(d=>d.id===id);
   return {connection_state:'device',health:current.health,capabilities:current.capabilities.length};
  }
+ async waitOnline(lease,serial){
+  const deadline=performance.now()+20000;let transport;
+  for(let attempt=0;attempt<this.attempts&&performance.now()<deadline;attempt++){
+   this.store.heartbeat(lease);
+   await this.sleep(this.waitMs);
+   transport=await this.readTransport(serial);
+   if(transport?.state==='device'||transport?.state==='unauthorized')break;
+  }
+  return transport;
+ }
  async readTransport(serial){
   const found=await this.inventory.refresh();
   if(this.inventory.lastError)throw problem(this.inventory.lastError,503);
@@ -141,7 +154,9 @@ class ConnectionRecovery {
  }
  tick(){
   if(this.closed)return;
+  if(this.inventory.lastError||!this.inventory.snapshot)this.usbPower.forget();
   for(const device of this.store.devices()){
+   if(device.kind==='android'&&this.inventory.snapshot&&!this.inventory.lastError)this.usbPower.observe(device.serial,this.inventory.snapshot.get(device.serial)?.state);
    if(device.kind!=='android'||this.isRepairing(device.id))continue;
    if(device.quarantined){
     if(this.store.now()>=this.log.schedule(device.id).next)this.repair(device.id,{manual:false}).catch(()=>{});

@@ -4,13 +4,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
 
 const { Store } = require('../service/store');
 const { LocalWorker } = require('../service/worker');
 const { Watcher } = require('../tools/watcher/watcher');
 const { Checkup, classifyJobJournal, TIMERS, JOBS, SOURCING_JOBS } = require('../tools/watcher/checkup');
-const { Desk, evidence, sanitizeRequestMeta, redactLog, write, judge, nextRequest, copyRepo, pythonSuite, XHS_ANALYSIS_MAY_CHANGE } = require('../tools/fixer/draft');
+const { evidence, nextRequest } = require('../tools/fixer/draft');
 const deploy = require('../tools/fixer/deploy');
 const playbook = require('../tools/watcher/playbook');
 
@@ -96,23 +95,23 @@ test('Q1: transient sourcing failure auto-retries safely once per day, then esca
   assert.match(f.sent[0], /transient retry already used today/);
 });
 
-test('Q1/Q2: Python traceback in sourcing job queues a Tier-2 xhs-analysis code request', async (t) => {
+test('Q1/Q2: Python traceback in sourcing job queues an xhs-analysis code request', async (t) => {
   let now = Date.UTC(2026, 11, 16, 4, 5);
   const f = setupCheckup(t, {
     units: () => [
       ...GOOD,
-      { id: 'bili-food-daily@am.service', enabled: true, active: 'failed', result: 'exit-code', ended: now - 30000 },
+      { id: 'kol-asset-auditor.service', enabled: true, active: 'failed', result: 'exit-code', ended: now - 30000 },
     ],
-    readJournal: async () => 'Traceback (most recent call last):\n  File "core/kol_sourcing/bili_ingest.py", line 91\nKeyError: "owner"\n',
+    readJournal: async () => 'Traceback (most recent call last):\n  File "core/unified_collect/auditor.py", line 91\nKeyError: "owner"\n',
   });
   await f.check();
   assert.equal(f.sent.length, 1);
-  assert.match(f.sent[0], /KeyError in xhs-analysis — queued for Tier-2 fix draft/);
+  assert.match(f.sent[0], /KeyError in xhs-analysis — queued for a fix draft that a person reviews/);
   const lines = fs.readFileSync(path.join(f.runtime, 'watcher', 'code-requests.jsonl'), 'utf8').trim().split('\n');
   const req = JSON.parse(lines[0]);
   assert.equal(req.repo, 'xhs-analysis');
   assert.equal(req.failure, 'SOURCING_KEYERROR');
-  assert.equal(req.op, 'sourcing.bili-food-daily_am');
+  assert.equal(req.op, 'sourcing.kol-asset-auditor');
   assert.ok(nextRequest(lines, { done: {} }, now), 'nextRequest must accept xhs-analysis sourcing request');
 });
 
@@ -171,44 +170,6 @@ test('Q2: worker preserves full redacted Go/adapter diagnostics and evidence() e
   assert.equal(hit.request_meta.target_kind, 'post');
   assert.match(ev.adapter_log_tail, /NOTE_CARD_NOT_FOUND/);
   assert.ok(!ev.adapter_log_tail.includes('MYCOOKIE123'));
-});
-
-test('Q2: Desk + judge support Python unittest files & xhs-analysis Tier-2 drafts (never auto-deployed)', async (t) => {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'py-fixdraft-')));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const repo = path.join(dir, 'repo'), tree = path.join(dir, 'tree');
-  const git = (...a) => assert.equal(spawnSync('git', a, { cwd: repo }).status, 0, a.join(' '));
-  fs.mkdirSync(path.join(repo, 'core', 'kol_sourcing'), { recursive: true });
-  fs.writeFileSync(path.join(repo, 'core/kol_sourcing/sample.py'), 'def parse_fans(d):\n    return d["fans"]\n');
-  fs.writeFileSync(path.join(repo, 'core/kol_sourcing/test_sample.py'),
-    'import unittest\nfrom core.kol_sourcing.sample import parse_fans\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(parse_fans({"fans": 10}), 10)\n');
-  git('init', '-q'); git('add', '-A');
-  git('-c', 'user.name=t', '-c', 'user.email=t@localhost', 'commit', '-q', '-m', 'base');
-  copyRepo(repo, 'HEAD', tree);
-
-  const direct = (cmd, timeout = 60000) => {
-    const r = spawnSync(cmd[0], cmd.slice(1), { cwd: tree, encoding: 'utf8', timeout });
-    return { ok: r.status === 0, out: (r.stdout || '') + (r.stderr || '') };
-  };
-  const desk = new Desk(tree, direct, { mayChange: XHS_ANALYSIS_MAY_CHANGE });
-  assert.match(desk.use('replace', { path: 'local_proxy.py', old: 'a', new: 'b' }), /error:/);
-  assert.equal(desk.use('replace', { path: 'core/kol_sourcing/sample.py', old: 'return d["fans"]', new: 'return d.get("fans", 0)' }), 'changed');
-  assert.equal(desk.use('replace', {
-    path: 'core/kol_sourcing/test_sample.py',
-    old: 'self.assertEqual(parse_fans({"fans": 10}), 10)',
-    new: 'self.assertEqual(parse_fans({"fans": 10}), 10)\n    def test_missing(self):\n        self.assertEqual(parse_fans({}), 0)',
-  }), 'changed');
-  assert.match(desk.use('run_tests', { files: ['core/kol_sourcing/test_sample.py'] }), /^passed\n/);
-  assert.match(desk.use('run_tests', { files: ['core/kol_sourcing/test_sample.py'], old_code: true }), /^FAILED on the old code/);
-
-  const judged = judge(tree, direct, { mayChange: XHS_ANALYSIS_MAY_CHANGE, runSuite: (r) => pythonSuite(r, 'core/kol_sourcing') });
-  assert.equal(judged.status, 'draft', judged.reason);
-  const tier = deploy.classifyTier({ files: judged.files, diffText: '+return d.get("fans", 0)', reviewed: true, status: 'draft', repoKind: 'xhs-analysis' });
-  assert.equal(tier.tier, 2, 'xhs-analysis drafts MUST ALWAYS stay Tier 2');
-  assert.ok(tier.reasons.includes('repo_requires_tier2:xhs-analysis'));
-  const dep = deploy.maybeAutoDeploy({ repo, dir, draftId: 'x', report: { status: 'draft', tier: 1, repo_kind: 'xhs-analysis' }, state: {}, env: { FIX_AUTO_DEPLOY_TIER1: '1' } });
-  assert.equal(dep.deployed, false);
-  assert.equal(dep.reason, 'repo_requires_tier2');
 });
 
 test('Q2/Q5: deploy Tier-1 allows consumer.js & douyin-web/*.py while strictly blocking all 5 permanent red lines', () => {

@@ -3,9 +3,10 @@
 // back (runtime/watcher/code-requests.jsonl, written by the watcher). It works
 // in a copy of the repository with six tools and no shell, git or network, and
 // tests run in a sandbox. Supports both ultimate-crawler (JS + Python adapter
-// tests) and xhs-analysis/core/kol_sourcing (Python Tier-2 drafts only — never
-// auto-deployed). What it may change is a fixed list: never posts, DMs,
-// follows, pacing, caps, brakes, approvals, the adb gateway or the observers.
+// tests) and xhs-analysis core/unified_collect + core/kol_analysis (Python). What
+// it may change is a fixed list: never posts, DMs, follows, pacing, caps, brakes,
+// approvals, the adb gateway or the observers. The result is a diff under
+// runtime/fix-drafts/ for the weekly review; nothing is applied or restarted.
 const config=require('../settings');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),{spawnSync}=require('node:child_process');
 const {GLOSSARY,PLATFORM_SIGNALS}=require('../watcher/facts');
@@ -20,11 +21,13 @@ const READS=new Set(['search.posts','profile.posts','profile.get','post.detail',
 const ACTIVITY_OPS=new Set(['follow','dm','post']);
 const ACTIVITY_UI_FIX_CODES=new Set(['FOLLOW_BUTTON_NOT_FOUND','DM_SEND_CONTROL_UNAVAILABLE','PUBLISH_SHEET_UNCONFIRMED','PUBLISH_CONTENT_MISMATCH','PUBLISH_UNCONFIRMED']);
 const MAY_CHANGE=/^(?:adapters\/xhs-phone\/(?:navigation|consumer|projection)\.js|adapters\/xhs-phone\/(?:capture_cli|observer_host)\.py|adapters\/xhs-web\/adapter\.js|adapters\/bili\/adapter\.js|adapters\/youtube\/adapter\.js|adapters\/media-web\/(?:adapter\.js|browser_worker\.py)|adapters\/douyin-web\/(?:adapter\.js|worker\.py|transport\.py)|android\/(?:ui_locator|android_adb|android_clipboard)\.js|service\/(?:store|worker|connection_recovery)\.js|test\/[\w.-]+\.(?:test\.js|py))$/;
-const XHS_ANALYSIS_MAY_CHANGE=/^(?:core\/kol_sourcing\/[\w.-]+\.py|tools\/rockhouse_kol_ingest\.py)$/;
+const XHS_ANALYSIS_DIRS=['core/unified_collect','core/kol_analysis'];
+const XHS_ANALYSIS_MAY_CHANGE=/^core\/(?:unified_collect|kol_analysis)\/[\w.-]+\.py$/;
 const DEVICE_LABELS={'android:c7dee0b3':'OPPO (GM1910, Chinese XHS App)','android:7e9c701e':'Redmi (English XHS App)','web:xhs:default':'XHS Web','web:douyin:default':'Douyin Web','web:bili:default':'Bilibili Web','web:youtube:default':'YouTube Web','headless:bili':'Bilibili Headless','headless:youtube':'YouTube Headless'};
 const IS_JS_TEST=/^test\/.+\.test\.js$/;
-const IS_PY_TEST=/^(?:test\/test_[\w.-]+\.py|core\/kol_sourcing\/test_[\w.-]+\.py)$/;
-const IS_TEST=/^(?:test\/|core\/kol_sourcing\/test_[\w.-]+\.py$)/;
+const IS_PYTEST=/^core\/(?:unified_collect|kol_analysis)\/test_[\w.-]+\.py$/;   // plain functions: unittest finds none of them
+const IS_PY_TEST=f=>/^test\/test_[\w.-]+\.py$/.test(f)||IS_PYTEST.test(f);
+const IS_TEST=f=>f.startsWith('test/')||IS_PYTEST.test(f);
 const parse=text=>{try{return JSON.parse(text);}catch{return null;}};
 const stamp=ms=>new Date(ms+OFFSET).toISOString().slice(0,16).replace('T',' ');
 const redactLog=text=>String(text||'').replace(/(Bearer\s+|(?:xsec_token|token|password|secret|cookie|authorization|sessionid)\s*[=:]\s*)[^\s&;,"']+/gi,'$1<redacted>');
@@ -36,8 +39,8 @@ Add one test that fails without your change to the matching file in test/ (JS te
 Rules: never change or delete an existing test; no catch-all that hides the failure; no new retries of reads and no shorter waits; never get around a login, verification or restriction screen.
 Call finish only when the tests you ran pass. You have ${TURNS} steps in all, and a review of your change comes after the first finish: aim to call it by step ${TURNS-LEFT[0]}.`;
 
-const SYSTEM_XHS_ANALYSIS=`You maintain the Python KOL sourcing & enrichment pipelines in xhs-analysis (core/kol_sourcing/*.py and tools/rockhouse_kol_ingest.py). You get the production systemd failure log and traceback for a recurring sourcing job crash and must produce a verified Tier-2 patch draft.
-Work like a careful engineer: trace the traceback with grep and read_file, find the root cause, make the smallest clean fix, and add one unittest in core/kol_sourcing/test_*.py that fails on the old code and passes with your fix.
+const SYSTEM_XHS_ANALYSIS=`You maintain the Python KOL pipelines in xhs-analysis: collection and audit in core/unified_collect/*.py, analysis in core/kol_analysis/*.py. You get the production systemd failure log and traceback of a job that crashed and must produce a verified patch draft for a person to review.
+Work like a careful engineer: trace the traceback with grep and read_file, find the root cause, make the smallest clean fix, and add one pytest function to the matching test_*.py beside the code that fails on the old code and passes with your fix.
 If the log and code do not prove the root cause, call give_up and say what is missing.
 Rules: never change or delete an existing test; never touch outbound DM/email/approval code or weaken safety guards; never invent schema fields not accepted by ROCK-HOUSE.
 Call finish only when the tests you ran pass. You have ${TURNS} steps in all, and a review of your change comes after the first finish: aim to call it by step ${TURNS-LEFT[0]}.`;
@@ -57,7 +60,7 @@ const TOOLS=[
  tool('grep','Search the repository with a regular expression.',{pattern:S,path:{...S,description:'Optional relative directory or file.'}},['pattern']),
  tool('read_file','Read numbered lines from a file (at most 250 lines).',{path:S,start_line:I,end_line:I},['path']),
  tool('replace','Replace one exact string in a file you are allowed to change.',{path:S,old:S,new:S},['path','old','new']),
- tool('run_tests','Run JavaScript test files in test/ (*.test.js) or Python unittest files (test/test_*.py or core/kol_sourcing/test_*.py) in the sandbox. Set old_code to true to check that your new test fails without your code change.',{files:{type:'array',items:S},name:{...S,description:'Optional test name pattern (JS) or -k filter (Python).'},old_code:{type:'boolean'}},['files']),
+ tool('run_tests','Run JavaScript test files in test/ (*.test.js) or Python test files (test/test_*.py, core/unified_collect/test_*.py, core/kol_analysis/test_*.py) in the sandbox. Set old_code to true to check that your new test fails without your code change.',{files:{type:'array',items:S},name:{...S,description:'Optional test name pattern (JS) or -k filter (Python).'},old_code:{type:'boolean'}},['files']),
  tool('finish','Call when the fix is in place and the tests pass.',{cause:{...S,description:'Why the failure happened, naming the code.'},change:{...S,description:'What you changed and what the new test checks.'}},['cause','change']),
  tool('give_up','Call when the record and code do not prove a cause, or the fix belongs in a file you may not change.',{found:S,missing:S},['found','missing']),
 ];
@@ -103,29 +106,25 @@ const plain=(tree,file)=>{const p=path.join(fs.realpathSync(tree),file);try{retu
 // Runs something on the code as it was, with the new tests in place.
 function onOldCode(tree,fn){
  if(git(tree,'diff','--name-only').split('\n').some(f=>f&&!plain(tree,f)))throw Error('a changed file is not a plain file');
- const kept=git(tree,'diff','--name-only').split('\n').filter(f=>f&&!IS_TEST.test(f)).map(f=>[path.join(tree,f),fs.readFileSync(path.join(tree,f))]);
+ const kept=git(tree,'diff','--name-only').split('\n').filter(f=>f&&!IS_TEST(f)).map(f=>[path.join(tree,f),fs.readFileSync(path.join(tree,f))]);
  try{for(const [p] of kept)fs.writeFileSync(p,spawnSync('git',['show','HEAD:'+path.relative(tree,p)],{cwd:tree,maxBuffer:64<<20}).stdout);return fn();}
  finally{for(const [p,t] of kept)fs.writeFileSync(p,t);}
 }
 const suite=run=>{const r=run(['node','tools/test.cjs'],600000);return {ok:r.ok,failed:[...new Set([...r.out.matchAll(/^✖ (.+?) \(/gm)].map(m=>m[1]))],out:r.out};};
-const pythonSuite=(run,dir='core/kol_sourcing')=>{
- const r=run(['python3','-m','unittest','discover','-s',dir,'-p','test_*.py'],300000);
- const failed=[...new Set([...r.out.matchAll(/^(?:FAIL|ERROR): (\S+)/gm)].map(m=>m[1]))];
+const PYTEST=['python3','-m','pytest','-q','-p','no:cacheprovider'];
+const pythonSuite=run=>{
+ const r=run([...PYTEST,...XHS_ANALYSIS_DIRS],300000);
+ const failed=[...new Set([...r.out.matchAll(/^(?:FAILED|ERROR) (\S+)/gm)].map(m=>m[1]))];
  return {ok:r.ok,failed,out:r.out};
 };
 function runTestFiles(run,files,name=null){
- const js=files.filter(f=>IS_JS_TEST.test(f)),py=files.filter(f=>IS_PY_TEST.test(f));
- let ok=true,out='';
- if(js.length){
-  const r=run(['node','--test',...(name?['--test-name-pattern',String(name)]:[]),...js]);
-  ok=ok&&r.ok;out+=r.out;
- }
- if(py.length){
-  const args=['python3','-m','unittest',...(name?['-k',String(name)]:[]),...py];
-  const r=run(args);
-  ok=ok&&r.ok;out+=(out?'\n':'')+r.out;
- }
- return {ok,out};
+ const js=files.filter(f=>IS_JS_TEST.test(f)),unit=files.filter(f=>IS_PY_TEST(f)&&!IS_PYTEST.test(f)),py=files.filter(f=>IS_PYTEST.test(f));
+ const named=flag=>name?[flag,String(name)]:[],runs=[
+  js.length&&['node','--test',...named('--test-name-pattern'),...js],
+  unit.length&&['python3','-m','unittest',...named('-k'),...unit],
+  py.length&&[...PYTEST,...named('-k'),...py],
+ ].filter(Boolean).map(cmd=>run(cmd));
+ return {ok:runs.every(r=>r.ok),out:runs.map(r=>r.out).join('\n')};
 }
 
 class Desk {
@@ -156,7 +155,7 @@ class Desk {
    }
    if(name==='run_tests'){
     const files=(a.files||[]).map(f=>this.rel(this.path(f)));
-    if(!files.length||files.some(f=>!IS_JS_TEST.test(f)&&!IS_PY_TEST.test(f)))return 'give JavaScript test files in test/ or Python unittest files (test/test_*.py or core/kol_sourcing/test_*.py)';
+    if(!files.length||files.some(f=>!IS_JS_TEST.test(f)&&!IS_PY_TEST(f)))return 'give JavaScript test files in test/ or Python test files (test/test_*.py, core/unified_collect/test_*.py, core/kol_analysis/test_*.py)';
     const go=()=>runTestFiles(this.run,files,a.name||null),r=a.old_code===true?onOldCode(this.tree,go):go();
     return `${r.ok?'passed':'FAILED'}${a.old_code===true?' on the old code':''}\n`+r.out.slice(-5000);
    }
@@ -288,12 +287,12 @@ async function write({ask,desk,tree,run,facts,request,log=()=>{},now=Date.now,re
 // Code decides whether this is a draft worth a reviewer's time.
 function judge(tree,run,{mayChange=MAY_CHANGE,runSuite=suite}={}){
  const stat=git(tree,'diff','--numstat').split('\n').filter(Boolean).map(l=>{const [added,removed,file]=l.split('\t');return {file,added:+added,removed:+removed};});
- const files=stat.map(s=>s.file),code=files.filter(f=>!IS_TEST.test(f)),tests=files.filter(f=>IS_JS_TEST.test(f)||IS_PY_TEST.test(f)),no=reason=>({status:'rejected',reason,files});
+ const files=stat.map(s=>s.file),code=files.filter(f=>!IS_TEST(f)),tests=files.filter(f=>IS_JS_TEST.test(f)||IS_PY_TEST(f)),no=reason=>({status:'rejected',reason,files});
  if(files.some(f=>!mayChange.test(f)))return no('changed a file it may not change');
  if(files.some(f=>!plain(tree,f)))return no('a changed file is not a plain file');
  if(!code.length)return no('changed no code');
  if(!tests.length)return no('added no test');
- if(stat.some(s=>IS_TEST.test(s.file)&&s.removed))return no('changed an existing test');
+ if(stat.some(s=>IS_TEST(s.file)&&s.removed))return no('changed an existing test');
  const all=runSuite(run);if(!all.ok)return no('the test suite fails: '+(all.failed.slice(0,4).join('; ')||'no details'));
  // Its own test must fail on the old code, or it proves nothing.
  if(onOldCode(tree,()=>runTestFiles(run,tests)).ok)return no('its test also passes without the change');
@@ -326,16 +325,16 @@ function nextRequest(lines,state,now){
  })||null;
 }
 // base/now/out replay a past failure on the code of that day.
-async function draft({repo,xhsAnalysisRepo=null,db,inputs=null,request,out,ask,base='HEAD',now=Date.now(),served=null,serviceLog=readServiceLogTail}){
+async function draft({repo,xhsAnalysisRepo=null,db,inputs=null,request,out,ask,base='HEAD',now=Date.now(),served=null,serviceLog=readServiceLogTail,box=sandbox}){
  fs.mkdirSync(out,{recursive:true,mode:0o700});
  const repoKind=request?.repo==='xhs-analysis'?'xhs-analysis':'ultimate-crawler';
  const targetRepo=repoKind==='xhs-analysis'?(xhsAnalysisRepo||process.env.XHS_ANALYSIS_REPO||path.resolve(repo,'..','xhs-analysis')):repo;
  const mayChange=repoKind==='xhs-analysis'?XHS_ANALYSIS_MAY_CHANGE:MAY_CHANGE;
- const runSuite=repoKind==='xhs-analysis'?(r=>pythonSuite(r,'core/kol_sourcing')):suite;
+ const runSuite=repoKind==='xhs-analysis'?pythonSuite:suite;
  const tree=fs.mkdtempSync(path.join(os.tmpdir(),'crawler-fix-')),commit=git(targetRepo,'rev-parse',base).trim(),log=l=>fs.appendFileSync(path.join(out,'log.txt'),l+'\n',{mode:0o600});
  try{
   copyRepo(targetRepo,commit,tree);
-  const run=sandbox(targetRepo,tree),before=runSuite(run);
+  const run=box(targetRepo,tree),before=runSuite(run);
   const facts=repoKind==='xhs-analysis'
    ?sourcingEvidence({unit:request.unit,failure:request.failure,op:request.op,now,logTail:request.log_tail||''})
    :evidence(db,{...request,now,inputs,serviceLog});
@@ -351,33 +350,29 @@ async function draft({repo,xhsAnalysisRepo=null,db,inputs=null,request,out,ask,b
  }finally{fs.rmSync(tree,{recursive:true,force:true});}
 }
 
-async function main(){
- const repo=path.resolve(__dirname,'..','..'),runtime=path.resolve(process.env.CRAWLER_RUNTIME_DIR||path.join(repo,'runtime')),dir=path.join(runtime,'fix-drafts');
- const file=path.join(dir,'state.json');
- const now=Date.now(),read=p=>{try{return fs.readFileSync(p,'utf8');}catch{return '';}},state=parse(read(file))||{done:{},auto_deploys:{}};
+// One run of the timer: at most one draft, written to runtime/fix-drafts/<id>/.
+async function once({repo,runtime,ask=null,now=Date.now(),box=sandbox}){
+ const dir=path.join(runtime,'fix-drafts'),file=path.join(dir,'state.json');
+ const read=p=>{try{return fs.readFileSync(p,'utf8');}catch{return '';}},state=parse(read(file))||{done:{}};
+ const request=nextRequest(read(path.join(runtime,'watcher','code-requests.jsonl')).split('\n').filter(Boolean),state,now);
+ if(!request)return null;
+ const source=ask?null:config.localModel(config.settings());if(!ask&&!source)return null;
+ const served=parse(read(path.join(runtime,'watcher','status.json')))?.model||{};if(served.up===false)return null;
+ const id=`${stamp(now).slice(0,16).replace(/[-:]/g,'').replace(' ','-')}-${request.failure}`;
  const db=new (require('better-sqlite3'))(path.join(runtime,'queue.db'),{readonly:true,fileMustExist:true});
- try{
-  const canaryCheck=deploy.checkCanary({repo,db,dir,now});
-  if(canaryCheck.status==='promoted'||canaryCheck.status==='canary_reverted')process.stdout.write(`canary: ${canaryCheck.status}\n`);
-  const request=nextRequest(read(path.join(runtime,'watcher','code-requests.jsonl')).split('\n').filter(Boolean),state,now);
-  if(!request)return;
-  const source=config.localModel(config.settings());if(!source)return;
-  const served=parse(read(path.join(runtime,'watcher','status.json')))?.model||{};if(served.up===false)return;
-  const id=`${stamp(now).slice(0,16).replace(/[-:]/g,'').replace(' ','-')}-${request.failure}`;
-  const report=await draft({repo,db,inputs:path.join(runtime,'input-log'),request,out:path.join(dir,id),ask:localAsk(source),served:served.name||null,now});
-  // Our own suite fails in the sandbox: no draft can be judged. The request stays
-  // open and the failed job shows in the three-hourly check.
-  if(report.status==='base_failing'){fs.rmSync(path.join(dir,id),{recursive:true,force:true});throw Error('the test suite fails in the sandbox before any change: '+report.reason);}
-  // Guarded Tier 1 auto-deploy (UCC only, with canary auto-revert on regression).
-  let deployInfo=null;
-  if(report.status==='draft'&&report.tier===1&&report.repo_kind==='ultimate-crawler'){
-   deployInfo=deploy.maybeAutoDeploy({repo,dir,draftId:id,report,state,now});
-   if(deployInfo.deployed){state.auto_deploys={...(state.auto_deploys||{}),[id]:{at:now,commit:deployInfo.commit}};}
-  }
-  // A model that went away did not answer: the request stays open.
-  if(report.status!=='model_unavailable'){state.done={...state.done,[request.at+':'+request.failure]:{at:now,id,status:report.status,repo_kind:report.repo_kind,tier:report.tier,deployed:!!deployInfo?.deployed}};fs.mkdirSync(dir,{recursive:true,mode:0o700});fs.writeFileSync(file+'.tmp',JSON.stringify(state),{mode:0o600});fs.renameSync(file+'.tmp',file);}
-  process.stdout.write(`${id}: ${report.status} (${report.repo_kind}, tier ${report.tier}${deployInfo?.deployed?', auto-deployed '+deployInfo.commit.slice(0,7):''})${report.reason?' ('+report.reason+')':''}\n`);
- }finally{db.close();}
+ let report;
+ try{report=await draft({repo,db,inputs:path.join(runtime,'input-log'),request,out:path.join(dir,id),ask:ask||localAsk(source),served:served.name||null,now,box});}
+ finally{db.close();}
+ // Our own suite fails in the sandbox: no draft can be judged. The request stays
+ // open and the failed job shows in the three-hourly check.
+ if(report.status==='base_failing'){fs.rmSync(path.join(dir,id),{recursive:true,force:true});throw Error('the test suite fails in the sandbox before any change: '+report.reason);}
+ // A model that went away did not answer: the request stays open.
+ if(report.status!=='model_unavailable'){state.done={...state.done,[request.at+':'+request.failure]:{at:now,id,status:report.status,repo_kind:report.repo_kind,tier:report.tier}};fs.writeFileSync(file+'.tmp',JSON.stringify(state),{mode:0o600});fs.renameSync(file+'.tmp',file);}
+ return {id,report};
+}
+async function main(){
+ const repo=path.resolve(__dirname,'..','..'),r=await once({repo,runtime:path.resolve(process.env.CRAWLER_RUNTIME_DIR||path.join(repo,'runtime'))});
+ if(r)process.stdout.write(`${r.id}: ${r.report.status} (${r.report.repo_kind}, tier ${r.report.tier}, for review)${r.report.reason?' ('+r.report.reason+')':''}\n`);
 }
 if(require.main===module)main().catch(error=>{process.stderr.write(String(error.stack||error)+'\n');process.exit(1);});
-module.exports={Desk,evidence,sourcingEvidence,sanitizeRequestMeta,redactLog,readServiceLogTail,write,judge,draft,nextRequest,localAsk,FIXER_MAX_TOKENS,copyRepo,sandbox,suite,pythonSuite,MAY_CHANGE,XHS_ANALYSIS_MAY_CHANGE,PER_DAY,ACTIVITY_UI_FIX_CODES};
+module.exports={Desk,evidence,sourcingEvidence,sanitizeRequestMeta,redactLog,readServiceLogTail,write,judge,draft,once,nextRequest,localAsk,FIXER_MAX_TOKENS,copyRepo,sandbox,suite,pythonSuite,MAY_CHANGE,XHS_ANALYSIS_MAY_CHANGE,PER_DAY,ACTIVITY_UI_FIX_CODES};

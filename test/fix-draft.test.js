@@ -143,3 +143,77 @@ test('localAsk sends X-LLM-Lane: batch and caps max_tokens <= 4096 so fixer neve
  await askSmall([{role:'user',content:'hi'}],[]);
  assert.equal(calls[2].body.max_tokens,2048);
 });
+
+// ---- only a proposal ----
+const {once,pythonSuite,XHS_ANALYSIS_MAY_CHANGE}=require('../tools/fixer/draft');
+const deploy=require('../tools/fixer/deploy');
+test('whatever FIX_AUTO_DEPLOY_TIER1 says, a run leaves a diff to review and touches neither git nor a service',async t=>{
+ for(const flag of [undefined,'0','1']){
+  const f=setup(t),runtime=path.join(f.dir,'runtime'),bin=path.join(f.dir,'bin'),called=path.join(f.dir,'called');
+  const now=Date.UTC(2026,11,20,4),adapter='adapters/bili/adapter.js',git=(...a)=>{const r=spawnSync('git',a,{cwd:f.repo,encoding:'utf8'});assert.equal(r.status,0,a.join(' ')+r.stderr);return r.stdout;};
+  // A tier 1 case: one small change in a read adapter.
+  fs.mkdirSync(path.join(f.repo,'adapters/bili'),{recursive:true});fs.writeFileSync(path.join(f.repo,adapter),"'use strict';\nexports.views=d=>d.stat.view;\n");
+  fs.writeFileSync(path.join(f.repo,'test/bili.test.js'),"const test=require('node:test'),assert=require('node:assert');\nconst {views}=require('../adapters/bili/adapter');\ntest('views',()=>assert.equal(views({stat:{view:3}}),3));\n");
+  fs.writeFileSync(path.join(f.repo,'tools/test.cjs'),"const r=require('node:child_process').spawnSync(process.execPath,['--test'],{stdio:'inherit'});process.exit(r.status);\n");
+  git('add','-A');git('-c','user.name=t','-c','user.email=t@localhost','commit','-q','-m','bili');
+  fs.mkdirSync(path.join(runtime,'watcher'),{recursive:true});new Store(path.join(runtime,'queue.db'),{now:()=>now}).close();
+  fs.writeFileSync(path.join(runtime,'watcher','code-requests.jsonl'),JSON.stringify({at:now-1000,failure:'PARSE_ERROR',op:'post.detail',device:'headless:bili',request:'no stat'})+'\n');
+  // Anything that could restart a service would be found first in this folder.
+  fs.mkdirSync(bin);for(const c of ['systemctl','bash','sh','restart-when-idle.sh'])fs.writeFileSync(path.join(bin,c),`#!/bin/dash\necho ${c} "$@" >> ${called}\n`,{mode:0o755});
+  const state=()=>[git('rev-parse','HEAD'),git('status','--porcelain'),git('for-each-ref'),git('reflog'),git('stash','list'),fs.readFileSync(path.join(f.repo,adapter),'utf8')],before=state();
+  const old={PATH:process.env.PATH,FIX_AUTO_DEPLOY_TIER1:process.env.FIX_AUTO_DEPLOY_TIER1},set=o=>{for(const [k,v] of Object.entries(o))if(v===undefined)delete process.env[k];else process.env[k]=v;};
+  const done=['finish',{cause:'no stat',change:'null instead'}];let r;
+  try{set({PATH:bin+path.delimiter+old.PATH,FIX_AUTO_DEPLOY_TIER1:flag});
+   r=await once({repo:f.repo,runtime,now,box:(_repo,tree)=>direct(tree),ask:script([
+    ['replace',{path:adapter,old:'d.stat.view',new:'d.stat?.view??null'}],
+    ['replace',{path:'test/bili.test.js',old:"test('views',",new:"test('no stat',()=>assert.equal(views({}),null));\ntest('views',"}],done,done])});
+  }finally{set(old);}
+  assert.deepEqual([r.report.status,r.report.tier,r.report.deploy_status],['draft',1,undefined],r.report.reason||String(r.report.tier_reasons));
+  assert.deepEqual(state(),before,'flag '+flag);assert.equal(fs.existsSync(called),false,'no service command');
+  const out=path.join(runtime,'fix-drafts',r.id);assert.deepEqual(fs.readdirSync(out).sort(),['change.diff','evidence.json','log.txt','report.json']);
+  git('apply','--check',path.join(out,'change.diff'));
+  assert.match(fs.readFileSync(path.join(out,'change.diff'),'utf8'),/^\+exports\.views=d=>d\.stat\?\.view\?\?null;$/m);
+  assert.equal(await once({repo:f.repo,runtime,now,ask:async()=>assert.fail('the request is done')}),null);
+ }
+});
+
+test('the fixer has no code left that applies, commits, reverts or restarts',()=>{
+ assert.deepEqual(Object.keys(deploy).sort(),['TIER1_ALLOWED_CODE','TIER1_MAX_CODE_FILES','TIER1_MAX_DIFF_LINES','classifyTier','parseDiffStats']);
+ const read=n=>fs.readFileSync(path.join(__dirname,'..','tools','fixer',n+'.js'),'utf8');
+ assert.doesNotMatch(read('deploy'),/require\(|process\.env/);
+ assert.doesNotMatch(read('draft'),/process\.env\.FIX_|systemctl|restart-when-idle|'(?:apply|revert|reset|checkout|merge|push|stash)'/);
+});
+
+// pytest itself is not a dependency here: this runs the plain test functions of the files it is given.
+const PYTEST=`import sys,glob,importlib,os,traceback
+sys.path.insert(0,'.');bad=0;n=0
+for a in sys.argv[1:]:
+ for f in ([a] if a.endswith('.py') else sorted(glob.glob(a+'/test_*.py'))):
+  m=importlib.import_module(f[:-3].replace('/','.'))
+  for k in dir(m):
+   if k.startswith('test_'):
+    n+=1
+    try: getattr(m,k)()
+    except Exception as e: bad+=1;print('FAILED %s::%s - %r'%(f,k,e))
+sys.exit(bad>0 or (5 if n==0 else 0))`;
+test('xhs-analysis drafts cover the pipelines in use, run their pytest functions, and are always tier 2',t=>{
+ for(const p of ['core/unified_collect/auditor.py','core/unified_collect/test_unified_collect.py','core/kol_analysis/worker.py'])assert.ok(XHS_ANALYSIS_MAY_CHANGE.test(p),p);
+ for(const p of ['core/kol_sourcing/bili_ingest.py','tools/rockhouse_kol_ingest.py','core/llm/local_proxy.py','core/unified_collect/../llm/x.py','core/unified_collect/config.json','run.py'])assert.ok(!XHS_ANALYSIS_MAY_CHANGE.test(p),p);
+ const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'fixdraft-py-')));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const repo=path.join(dir,'repo'),tree=path.join(dir,'tree'),git=(...a)=>assert.equal(spawnSync('git',a,{cwd:repo}).status,0,a.join(' '));
+ const file='core/unified_collect/sample.py',own='core/unified_collect/test_sample.py';
+ for(const [f,s] of Object.entries({[file]:'def fans(d):\n    return d["fans"]\n',[own]:'from core.unified_collect.sample import fans\ndef test_ok():\n    assert fans({"fans": 10}) == 10\n','core/kol_analysis/test_other.py':'def test_other():\n    pass\n','.gitignore':'__pycache__\n'})){fs.mkdirSync(path.dirname(path.join(repo,f)),{recursive:true});fs.writeFileSync(path.join(repo,f),s);}
+ git('init','-q');git('add','-A');git('-c','user.name=t','-c','user.email=t@localhost','commit','-q','-m','x');copyRepo(repo,'HEAD',tree);
+ const seen=[],run=cmd=>{seen.push(cmd);assert.deepEqual(cmd.slice(0,3),['python3','-m','pytest']);const r=spawnSync('python3',['-B','-c',PYTEST,...cmd.filter(a=>a.startsWith('core/'))],{cwd:tree,encoding:'utf8'});return {ok:r.status===0,out:r.stdout+r.stderr};};
+ const desk=new Desk(tree,run,{mayChange:XHS_ANALYSIS_MAY_CHANGE});
+ assert.equal(desk.use('replace',{path:file,old:'d["fans"]',new:'d.get("fans", 0)'}),'changed');
+ assert.equal(desk.use('replace',{path:own,old:'def test_ok():',new:'def test_missing():\n    assert fans({}) == 0\ndef test_ok():'}),'changed');
+ assert.match(desk.use('run_tests',{files:[own]}),/^passed\n/);
+ assert.match(desk.use('run_tests',{files:[own],old_code:true}),/^FAILED on the old code\nFAILED core\/unified_collect\/test_sample\.py::test_missing/);
+ const judged=judge(tree,run,{mayChange:XHS_ANALYSIS_MAY_CHANGE,runSuite:pythonSuite});
+ assert.equal(judged.status,'draft',judged.reason);assert.ok(seen.some(c=>c.slice(-2).join()==='core/unified_collect,core/kol_analysis'),'the whole suite is both folders');
+ const tier=deploy.classifyTier({files:judged.files,diffText:'+return d.get("fans", 0)',reviewed:true,status:'draft',repoKind:'xhs-analysis'});
+ assert.deepEqual([tier.tier,tier.reasons.includes('repo_requires_tier2:xhs-analysis')],[2,true]);
+ fs.writeFileSync(path.join(tree,file),'def fans(d):\n    return None\n');
+ assert.deepEqual(pythonSuite(run).failed,[own+'::test_missing',own+'::test_ok']);
+});
