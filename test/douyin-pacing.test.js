@@ -86,3 +86,62 @@ test('web:douyin:default (02:00-07:00) & web:xhs:default (02:00-06:30) enforce o
 
   store.close();
 });
+
+test('view() exposes read-only op_caps headroom that agrees with excludes() and never moves the pacing state', () => {
+  const HOUR = 3600000, MIN = 60000;
+  const profile = loadProfile('human_v1');
+  let now = Date.parse('2026-12-22T10:00:00+08:00');
+  const store = new Store(':memory:', { now: () => now });
+  const id = 'web:bili:default';
+  store.register({ id, kind: 'web', capabilities: [{ platform: 'bili', operation: 'search.posts' }] });
+  const pacer = new Pacer(store, profile, { now: () => now, random: () => 0.5 });
+  const cap = pacer.settings(id).op_caps['search.posts'];
+  const search = () => pacer.view(id).op_caps['search.posts'];
+
+  assert.deepEqual(search(), {
+    hourly_used: 0, hourly_cap: cap.hourly, hourly_remaining: cap.hourly,
+    daily_used: 0, daily_cap: cap.daily, daily_remaining: cap.daily, next_allowed_at: null,
+  });
+
+  // One search: gap_min holds the next one although quota is left.
+  const first = now;
+  pacer.started(id, 'search.posts');
+  pacer.finished(id, null, now, 'search.posts');
+  let v = search();
+  assert.equal(v.hourly_used, 1);
+  assert.equal(v.hourly_remaining, cap.hourly - 1);
+  assert.equal(v.next_allowed_at, Math.round(first + pacer.between(cap.gap_min) * MIN));
+  assert.equal(pacer.excludes(id, 'search.posts'), true);
+  now = v.next_allowed_at;
+  assert.equal(search().next_allowed_at, null);
+  assert.equal(pacer.excludes(id, 'search.posts'), false);
+
+  // Hourly quota spent: the next slot opens one hour after the oldest run in the window.
+  for (let i = 1; i < cap.hourly; i++) pacer.started(id, 'search.posts');
+  v = search();
+  assert.equal(v.hourly_remaining, 0);
+  assert.equal(v.next_allowed_at, first + HOUR);
+  now = first + HOUR - 1;
+  assert.equal(pacer.excludes(id, 'search.posts'), true);
+  now = first + HOUR;
+  assert.equal(search().next_allowed_at, null);
+  assert.equal(pacer.excludes(id, 'search.posts'), false);
+
+  // Daily quota spent: nothing before local midnight, even with an empty hour.
+  while (search().daily_remaining > 0) { now += 2 * HOUR / cap.daily; pacer.started(id, 'search.posts'); }
+  now += 2 * HOUR;
+  v = search();
+  assert.equal(v.hourly_used, 0);
+  assert.equal(v.daily_remaining, 0);
+  assert.equal(v.next_allowed_at, Date.parse('2026-12-23T00:00:00+08:00'));
+  assert.equal(pacer.excludes(id, 'search.posts'), true);
+
+  const row = () => JSON.stringify(store.db.prepare('SELECT op_times,op_next,count,next_at,break_until FROM device_pacing WHERE device_id=?').get(id));
+  const before = row();
+  pacer.opHeadroom(id);
+  assert.equal(row(), before);
+
+  // A device without op caps reports none.
+  store.register({ id: 'headless:bili', kind: 'headless', capabilities: [{ platform: 'bili', operation: 'profile.get' }] });
+  assert.deepEqual(pacer.view('headless:bili').op_caps, {});
+});

@@ -252,6 +252,25 @@ class Pacer {
   const keep=Math.min(localDay(now),now-HOUR);
   return Object.fromEntries(Object.entries(all).map(([op,times])=>[op,(Array.isArray(times)?times:[]).filter(t=>t>=keep)]));
  }
+ // Read-only headroom of every capped operation, for clients that plan work
+ // (a search submitted with no quota left only waits until its queue deadline).
+ // Same windows as excludes(): a day from local midnight, a rolling hour.
+ opHeadroom(id,now=this.now()){
+  const times=this.opTimes(id,now),next=this.opNext(id),out={};
+  for(const [op,cap] of Object.entries(this.settings(id).op_caps||{})){
+   if(!cap)continue;
+   const runs=[...(times[op]||[])].sort((a,b)=>a-b),hour=runs.filter(t=>t>now-HOUR),day=runs.filter(t=>t>=localDay(now));
+   const h=cap.hourly??null,d=cap.daily??null;
+   const waits=[next[op]||0];
+   if(h!==null&&hour.length>=h)waits.push((h>0?hour[hour.length-h]:now)+HOUR);
+   if(d!==null&&day.length>=d)waits.push(localDay(now)+DAY);
+   const until=Math.max(...waits);
+   out[op]={hourly_used:hour.length,hourly_cap:h,hourly_remaining:h===null?null:Math.max(0,h-hour.length),
+    daily_used:day.length,daily_cap:d,daily_remaining:d===null?null:Math.max(0,d-day.length),
+    next_allowed_at:until>now?until:null};
+  }
+  return out;
+ }
  row(id,now=this.now()){
   const settings=this.settings(id),day=localDay(now);
   let row=this.store.db.prepare('SELECT * FROM device_pacing WHERE device_id=?').get(id);
@@ -488,7 +507,8 @@ class Pacer {
    ...(dc.reason?{rhythm_reason:dc.reason}:{}),
    stopped:row.stopped_day===localDay(now),reason:braked?row.reason:null,
    brake_until:row.brake_until>0?row.brake_until:null,last_brake_at:row.last_brake_at??null,
-   last_brake:row.last_brake_at?{reason:row.reason,at:row.last_brake_at}:null,pace:this.pace(id,now)};
+   last_brake:row.last_brake_at?{reason:row.reason,at:row.last_brake_at}:null,pace:this.pace(id,now),
+   op_caps:this.opHeadroom(id,now)};
  }
  // Today's rhythm for one device, for the console and the activity scheduler.
  plan(id,now=this.now()){
