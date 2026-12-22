@@ -11,6 +11,7 @@ function wbiQuery(params, mixinKey, nowSec) {
   return `${query}&w_rid=${crypto.createHash('md5').update(query + mixinKey).digest('hex')}`;
 }
 const stripTags = v => typeof v === 'string' ? v.replace(/<[^>]+>/g, '').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&') : null;
+const textOrNull = v => typeof v === 'string' && v.trim() ? v.trim() : null;
 const https = v => typeof v === 'string' ? (v.startsWith('//') ? `https:${v}` : v.replace(/^http:/, 'https:')) : null;
 
 function fail(code, scope = 'device') {
@@ -70,6 +71,8 @@ function mapHttpError(status) {
   return fail('UPSTREAM_ERROR', 'device');
 }
 
+// `raw` is externalized to raw_ref before a consumer reads the result, so any field a
+// consumer needs must sit at the top level here (same for normalizeProfile).
 function normalizeVideo(data, raw) {
   const stat = data?.stat || {};
   const bvid = data?.bvid || null;
@@ -88,6 +91,10 @@ function normalizeVideo(data, raw) {
     aid: data?.aid != null ? String(data.aid) : null,
     title: typeof data?.title === 'string' ? data.title : null,
     description: typeof data?.desc === 'string' ? data.desc : null,
+    dynamic: textOrNull(data?.dynamic),
+    tname: textOrNull(data?.tname),
+    tname_v2: textOrNull(data?.tname_v2),
+    pub_location: textOrNull(data?.pub_location),
     cover_url: typeof data?.pic === 'string' ? data.pic : null,
     published_at,
     duration_seconds: numOrNull(data?.duration),
@@ -121,6 +128,8 @@ function normalizeProfile(data, raw) {
     following: numOrNull(card.attention),
     post_count: numOrNull(data?.archive_count),
     likes_total: numOrNull(data?.like_num),
+    official_role: numOrNull(card.Official?.role),
+    official_title: textOrNull(card.Official?.title),
     url: mid ? `https://space.bilibili.com/${mid}` : null,
     raw,
   };

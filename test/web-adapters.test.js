@@ -101,3 +101,21 @@ test('XhsWebAdapter removes its xhs-session-* temp dir on startup failure and un
  assert.equal(a2.session,null);
  assert.deepEqual(fs.readdirSync(root).filter(n=>n.startsWith('xhs-session-')),[]);
 });
+test('Bilibili fields consumers need stay on the persisted result after raw becomes raw_ref',t=>{
+ const {normalizeVideo,normalizeProfile}=require('../adapters/bili/adapter'),{persistResult}=require('../service/result_evidence');
+ const persist=(operation,target,data)=>persistResult({capture:()=>({schema:'raw_ref.v1'})},{request_id:'r',target,payload:{platform:'bili',operation}},{data,observed_at:'2026-12-22T00:00:00Z'}).data;
+ const view={bvid:'BV1xx411c7mD',title:'t',desc:'-',dynamic:' 今日探店 ',tname:'美食侦探',tname_v2:'探店',pub_location:'上海',stat:{view:9,like:8,coin:7,favorite:6,reply:5,share:4,danmaku:3}};
+ const video=persist('post.metrics',{post_id:view.bvid},normalizeVideo(view,{code:0,data:view}));
+ assert.equal(video.raw,undefined);assert.ok(video.raw_ref);
+ assert.deepEqual([video.dynamic,video.tname,video.tname_v2,video.pub_location],['今日探店','美食侦探','探店','上海']);
+ assert.deepEqual(video.metrics,{plays:9,likes:8,coins:7,collects:6,comments:5,shares:4,danmaku:3});
+ const card={card:{mid:'1',name:'n',attention:0,Official:{role:1,title:'bilibili 知名美食UP主',type:0}},follower:10};
+ const profile=persist('profile.get',{user_id:'1'},normalizeProfile(card,{code:0,data:card}));
+ assert.equal(profile.raw,undefined);
+ assert.deepEqual([profile.following,profile.official_role,profile.official_title],[0,1,'bilibili 知名美食UP主']);
+ // Live responses currently send '' for tname/tname_v2 and omit pub_location: that is absent, not a value.
+ const blank=normalizeVideo({bvid:view.bvid,tname:'',tname_v2:'',dynamic:''});
+ assert.deepEqual([blank.dynamic,blank.tname,blank.tname_v2,blank.pub_location],[null,null,null,null]);
+ const plain=normalizeProfile({card:{mid:'2',Official:{role:0,title:'',type:-1}}});
+ assert.deepEqual([plain.following,plain.official_role,plain.official_title],[null,0,null]);
+});
