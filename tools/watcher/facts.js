@@ -49,6 +49,8 @@ const GLOSSARY={
  ACCOUNT_LOGIN_EXPIRED:'The logged-in platform account session expired; human re-login required.',
  DOUYIN_WORKER_PROTOCOL:'The Douyin web worker wrote unexpected output on its protocol stream; transient worker glitch, auto-recoverable.',
  DOUYIN_READ_FAILED:'The Douyin web worker failed a read cleanly without a platform verification/login wall; transient worker glitch, auto-recoverable.',
+ IP_COLLISION:'Two or more fleet phones share the same exit IP, proxy relay endpoint, or direct-Wi-Fi egress group: high cross-account correlation risk.',
+ ASN_COLLISION:'Two or more active fleet phones share the same carrier ASN: moderate carrier correlation warning.',
 };
 const meaningOf=(code,device)=>SITE_MEANING[code]?.(deviceContext(device).site)??GLOSSARY[code]??null;
 const PLATFORM_SIGNALS=new Set(['VERIFICATION_REQUIRED','CRAWLER_VERIFICATION_REQUIRED','LOGIN_OR_VERIFICATION_REQUIRED',
@@ -74,6 +76,7 @@ const REVIEW={
  dm_crawl_overlap:'config/activity.json (dm_crawl_cooldown_min & daily DM cap)',
  recent_fast_input:'adapters/xhs-phone/navigation.js (swipe/overshoot waits triggered guard FAST_INPUT)',
  target_profile_restricted:'adapters/xhs-phone/social.js restriction check (tell a restricted target profile from our own account)',
+ shared_exit_ip:'config/phone-proxies.json (dedicate a unique exit IP/relay/ASN per phone)',
  session_expiry:null,notice_only:null,our_ui_miss:null,
 };
 const RESTRICTED=new Set(['XHS_ACCESS_RESTRICTED','CRAWLER_ACCESS_RESTRICTED','ACCESS_RESTRICTED']);
@@ -146,6 +149,8 @@ function incidentFacts(incident,seq,inputs,ctx={}){
   open_links_6h:ctx.openLinks6h??0,
   dm_sent_2h:ctx.dmSent2h??0,
   fast_input_12h:ctx.fastInput12h??0,
+  proxy_ip_collision:Boolean(ctx.proxyCollision?.ip_collision),
+  proxy_asn_collision:Boolean(ctx.proxyCollision?.asn_collision),
   activity:incident.activity||null,input_tail:incident.input_tail||[],vision:incident.vision||null,
  };
  const candidates=[];
@@ -191,6 +196,10 @@ function incidentFacts(incident,seq,inputs,ctx={}){
   add('dm_crawl_overlap',`${facts.dm_sent_2h} cold DM(s) sent within 2 h while crawling (${facts.profile_posts_6h} profile.posts in 6 h, ${facts.items_today??0} items today)`);
  if(facts.platform_signal&&facts.fast_input_12h>=1)
   add('recent_fast_input',`${facts.fast_input_12h} guard FAST_INPUT gesture warning(s) on this device in the last 12 h`);
+ if(facts.platform_signal&&facts.proxy_ip_collision){
+  const peers=Array.isArray(ctx.proxyCollision?.peers)&&ctx.proxyCollision.peers.length?` with ${ctx.proxyCollision.peers.join(', ')}`:'';
+  add('shared_exit_ip',`device shares an exit IP/endpoint${peers} in fleet proxy audit`);
+ }
  // Confidence by rule, not by the model: one behavioural cause stands out, or
  // several compete, or nothing in the evidence explains a platform signal.
  const behavioural=candidates.filter(c=>REVIEW[c.id]);

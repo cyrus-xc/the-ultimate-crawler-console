@@ -607,6 +607,22 @@
         60,
         120
       ]
+    },
+    "fleet_roles": {
+      "why": "5-phone fleet role defaults: active (normal), hot_standby (zero idle traffic, auto-failover when active peer brakes/unavailable), warm_in (2h smooth ramp from 25% to 100%, search.posts excluded during ramp)",
+      "default_role": "active",
+      "warm_in_ramp_hours": 2,
+      "warm_in_start_factor": 0.25,
+      "warm_in_curve": "linear",
+      "warm_in_exclude_ops": [
+        "search.posts"
+      ],
+      "standby_allow_idle_priorities": [],
+      "standby_promoted_priorities": [
+        "campaign",
+        "normal",
+        "background"
+      ]
     }
   }
 }

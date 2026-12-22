@@ -10,6 +10,7 @@ const { assertDirective } = require('./red_lines');
 const { assertWritable } = require('./live_guard');
 const { localDay, BAD_ACCOUNT_AUTH } = require('../watcher/common');
 const { has, deviceById, sameFailureSince } = require('./playbook_phone');
+const { detectProxyCollisions } = require('../watcher/phone_proxy');
 
 const MIN = 60000;
 const HOUR = 60 * MIN;
@@ -99,12 +100,26 @@ const softRest = {
   },
 };
 
+function standbyProxySafe(ctx, standbyId, excludeDeviceId = null) {
+  if (!ctx?.proxyAudit && !ctx?.proxyConfig) return true;
+  const audit = ctx.proxyAudit || detectProxyCollisions(ctx.proxyConfig);
+  const hard = audit?.hard_collisions || [];
+  if (!hard.length) return true;
+  const readyPhones = new Set(
+    ctx.db.prepare("SELECT * FROM devices WHERE kind='android'").all()
+      .filter((d) => d.id !== standbyId && d.id !== excludeDeviceId && !notReady(ctx, d))
+      .map((d) => d.id),
+  );
+  return !hard.some((c) => c.devices.includes(standbyId) && c.devices.some((id) => id !== standbyId && readyPhones.has(id)));
+}
+
 const promoted = (ctx) => readDirective(ctx, 'standby', 'promoted');
 const promote = {
   params: { standby_id: 'phone', for_device_id: 'phone', reason: 'code' }, device: (a) => a.for_device_id, max: 4, per_ms: DAY,
   check({ standby_id, for_device_id }, ctx) {
     if (standby_id === for_device_id || !ctx.standbys().includes(standby_id)) return 'NOT_A_STANDBY';
     if (notReady(ctx, deviceById(ctx, standby_id))) return 'STANDBY_NOT_READY';
+    if (!standbyProxySafe(ctx, standby_id, for_device_id)) return 'PROXY_IP_COLLISION';
     return outReason(ctx, deviceById(ctx, for_device_id)) ? null : 'COVER_NOT_NEEDED';
   },
   async run({ standby_id, for_device_id, reason }, ctx) {
@@ -170,5 +185,5 @@ module.exports = {
     'fleet.reroute_or_park_activities': reroute,
     'fleet.apply_collector_backpressure': backpressure,
   },
-  readDirective, outReason, notReady, devicesFor, serves, XHS,
+  readDirective, outReason, notReady, devicesFor, serves, standbyProxySafe, XHS,
 };

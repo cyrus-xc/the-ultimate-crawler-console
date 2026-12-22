@@ -16,6 +16,7 @@ const {readDirective,outReason,notReady,devicesFor,serves,XHS}=require('../brain
 const {inspectPhoneFaultVision,dismissPhonePopupWithVision}=require('./vision_triage');
 const {probePhoneProxy,loadPhoneProxies}=require('./phone_proxy');
 const {OFFLINE_MS}=require('../../service/usb_power');
+const {listConfiguredStandbys}=require('../../service/fleet_roles');
 const {MIN,HOUR}=require('./common');
 
 const RECHECK_MS=15*MIN,PROXY_RETRY_MS=HOUR,THERMAL_EVERY_MS=20*MIN,TELEMETRY_STALE_MS=15*MIN,BACKPRESSURE_MIN=30;
@@ -23,7 +24,7 @@ const ON_SCREEN=new Set(['device.dismiss_harmless_popup','phone.frida_recycle'])
 
 // Phones that wait to cover for another: "hot_standby" in config/pacing.json (android section).
 function configuredStandbys(profile=process.env.CRAWLER_PACING_PROFILE||'human_v1'){
- try{const ids=JSON.parse(fs.readFileSync(path.join(__dirname,'..','..','config','pacing.json'),'utf8'))[profile].android.hot_standby;return Array.isArray(ids)?ids:[];}catch{return [];}
+ try{const cfg=JSON.parse(fs.readFileSync(path.join(__dirname,'..','..','config','pacing.json'),'utf8'))[profile];return listConfiguredStandbys(cfg,'android');}catch{return [];}
 }
 // Everything a playbook may touch, in one place. `extra` replaces parts of it in tests.
 function createHealer(w,extra={}){
@@ -37,6 +38,7 @@ function createHealer(w,extra={}){
   inspect:fault=>inspectPhoneFaultVision({...fault,llm:w.llmSource(),logFile:w.visionLog(),now:w.now()}),
   dismiss:options=>dismissPhonePopupWithVision({...options,logFile:w.visionLog(),now:w.now()}),
   proxyProbe:id=>(w.proxyProbe||probePhoneProxy)(id),proxySpec:id=>loadPhoneProxies()[id]||null,
+  get proxyConfig(){return w.proxyConfig!==undefined?w.proxyConfig:(process.env.NODE_TEST_CONTEXT?null:loadPhoneProxies());},
   setProxyClosed:(id,reason)=>w.setProxyClosed(id,reason),
   offlineSince:id=>w.state.disconnected?.[id]??null,standbys:()=>configuredStandbys(),findUhubctl,
   ...extra,

@@ -18,6 +18,7 @@ const fs=require('node:fs');
 const {uiCode}=require('../../service/store');
 const {meaningOf,PLATFORM_SIGNALS}=require('./facts');
 const {collectFleetShare}=require('./behavior_planner');
+const {loadPhoneProxies,detectProxyCollisions}=require('./phone_proxy');
 const units=require('./checkup_units');
 const {parse,dayBucket,unitFindings,orchestratorFinding,classifyJobJournal,readUnits,readJobJournal,restartSystemdUnit,SOURCING_JOBS,ORCHESTRATOR_UNIT}=units;
 
@@ -176,7 +177,38 @@ const readAuditFile=file=>{
  try{const st=fs.statSync(file);const j=JSON.parse(fs.readFileSync(file,'utf8'));if(j&&typeof j==='object')j._mtimeMs=st.mtimeMs;return j;}catch{return null;}
 };
 
-function gather(db,{now,from,units=null,orchestratorJournal=null,audit=null}){
+function proxyIsolationFindings(db,{proxyConfig=undefined,proxyAudit=null}={}){
+ let audit=proxyAudit;
+ if(!audit){
+  const cfg=proxyConfig!==undefined?proxyConfig:(process.env.NODE_TEST_CONTEXT?null:loadPhoneProxies());
+  if(!cfg||typeof cfg!=='object')return {findings:[],summary:null};
+  let registered=[];
+  try{registered=db.prepare("SELECT id FROM devices WHERE kind='android' ORDER BY id").all().map(r=>r.id);}catch{}
+  if(!registered.length&&!Object.keys(cfg).some(k=>!k.startsWith('_')))return {findings:[],summary:null};
+  audit=detectProxyCollisions(cfg,{registeredDevices:registered});
+ }
+ const findings=[];
+ for(const c of audit.hard_collisions||[]){
+  findings.push({
+   key:`proxy_ip_collision:${c.subtype}:${c.key}`,
+   must:true,lasting:true,kind:'proxy_ip_collision',code:'IP_COLLISION',
+   what:`Fleet phone proxy IP/endpoint collision (${c.subtype}=${c.key}): ${c.devices.map(nameOf).join(', ')} share egress — assign dedicated proxies immediately`,
+   numbers:{subtype:c.subtype,key:c.key,devices:c.devices},
+  });
+ }
+ for(const c of audit.asn_collisions||[]){
+  const isErr=c.severity==='error';
+  findings.push({
+   key:`proxy_asn_collision:${c.key}`,
+   must:isErr,lasting:true,...(isErr?{}:{tier:'infra'}),kind:'proxy_asn_collision',code:'ASN_COLLISION',
+   what:`Fleet phone proxy ASN overlap (${c.key}): ${c.devices.map(nameOf).join(', ')} share the same carrier ASN`,
+   numbers:{asn:c.key,severity:c.severity,devices:c.devices},
+  });
+ }
+ return {findings,summary:audit.summary||null};
+}
+
+function gather(db,{now,from,units=null,orchestratorJournal=null,audit=null,proxyConfig=undefined,proxyAudit=null}){
  const rows=db.prepare(`SELECT a.device_id device,a.state,a.error,a.finished at,json_extract(r.payload,'$.operation') op FROM attempts a
   JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.finished>? AND a.finished<=? ORDER BY a.rowid`).all(now-14*DAY,now)
   .map(r=>{const e=parse(r.error);return {...r,code:r.state==='succeeded'?null:e?uiCode(e):'UNKNOWN'};});
@@ -184,7 +216,8 @@ function gather(db,{now,from,units=null,orchestratorJournal=null,audit=null}){
  const findings=[...unitFindings(units,from,now)],devices={};
  const orchBreak=orchestratorFinding(orchestratorJournal,windowHours);
  if(orchBreak)findings.push(orchBreak);
- findings.push(...queueDeadlineFindings(db,now),...stuckExternalLeaseFindings(db,now),...auditFindings(audit,now));
+ const proxyIso=proxyIsolationFindings(db,{proxyConfig,proxyAudit});
+ findings.push(...queueDeadlineFindings(db,now),...stuckExternalLeaseFindings(db,now),...auditFindings(audit,now),...proxyIso.findings);
  const all=db.prepare('SELECT id,kind,health,quarantined,faults FROM devices').all();
  const faultedDevices=new Set();
  for(const d of all){
@@ -258,7 +291,7 @@ function gather(db,{now,from,units=null,orchestratorJournal=null,audit=null}){
    if(web_recoveries_24h.details.length<10)web_recoveries_24h.details.push({device:pl.device_id,type:e.type,code:pl.code||pl.reason||null});
   }
  }
- return {window_hours:windowHours,devices,...(Object.keys(accounts).length?{accounts}:{}),fleet_share,web_recoveries_24h,waiting:waiting.n,findings};
+ return {window_hours:windowHours,devices,...(Object.keys(accounts).length?{accounts}:{}),fleet_share,web_recoveries_24h,...(proxyIso.summary?{proxy_isolation:proxyIso.summary}:{}),waiting:waiting.n,findings};
 }
 
 function prompt(facts,playbook=''){
@@ -437,4 +470,4 @@ class Checkup {
  // What the model kept for the daily summary instead of telling at once.
  notes(since){return Object.values(this.state.notes).filter(n=>n.at>=since).map(n=>n.what);}
 }
-module.exports={...units,Checkup,gather,prompt,parseDecision,queueDeadlineFindings,stuckExternalLeaseFindings,EXTERNAL_LEASE_STUCK_MS,auditFindings,readAuditFile,deviceOfKey,isCoveredByWatcherAlert,EVERY};
+module.exports={...units,Checkup,gather,prompt,parseDecision,queueDeadlineFindings,stuckExternalLeaseFindings,EXTERNAL_LEASE_STUCK_MS,auditFindings,proxyIsolationFindings,readAuditFile,deviceOfKey,isCoveredByWatcherAlert,EVERY};

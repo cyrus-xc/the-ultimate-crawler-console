@@ -4,6 +4,8 @@
     "host": "smart10.ip3366.net",
     "port": 20581,
     "process": "sing-box",
-    "label": "OPPO Shanghai Unicom (QiyunIP #202612132329229925)"
+    "label": "OPPO Shanghai Unicom (QiyunIP #202612132329229925)",
+    "asn": "AS17621",
+    "isp": "China Unicom Shanghai"
   }
 }

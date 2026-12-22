@@ -5,6 +5,7 @@
 // restart cannot reset caps or brakes. The queue still owns ordering/leases;
 // the pacer only decides which devices may receive their next item now.
 const fs=require('node:fs'),path=require('node:path');
+const {configuredRoleConfig,resolveRoleStatus,scaleCap,defaultStandbyFile}=require('./fleet_roles');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const localDay=now=>Math.floor((now+OFFSET)/DAY)*DAY-OFFSET;
@@ -28,8 +29,9 @@ function loadProfile(name,file=path.join(__dirname,'..','config','pacing.json'))
 const PHONE_GAP_FLOOR_S=[8,15];
 const HEADLESS_DEFAULT={gap_s:{median:1,sigma:0.3,min:0.5,max:3},burst:[50,100],break_s:[5,15],daily_cap:5000,start_stagger_s:[0,1]};
 class Pacer {
- constructor(store,profile,{random=Math.random,now=()=>store.now(),rhythmPlanFile=null}={}){
-  Object.assign(this,{store,profile,random,now,rhythmPlanFile:rhythmPlanFile===undefined?null:rhythmPlanFile,_rhythmCache:{at:0,data:null}});
+ constructor(store,profile,{random=Math.random,now=()=>store.now(),rhythmPlanFile=null,standbyFile=undefined}={}){
+  Object.assign(this,{store,profile,random,now,rhythmPlanFile:rhythmPlanFile===undefined?null:rhythmPlanFile,
+   standbyFile:standbyFile===undefined?defaultStandbyFile(store):standbyFile,_rhythmCache:{at:0,data:null}});
   this.brakeCodes=new Set(profile.brake.codes);
   this.rateLimitCodes=new Set(profile.rate_limit_backoff?.codes||['RATE_LIMITED']);
   store.db.exec(`CREATE TABLE IF NOT EXISTS device_pacing (
@@ -39,8 +41,19 @@ class Pacer {
     brake_until INTEGER NOT NULL DEFAULT 0, slow_until INTEGER NOT NULL DEFAULT 0,
     last_brake_at INTEGER, stopped_day INTEGER, reason TEXT)`);
   for(const [name,type] of [['run_op','TEXT'],['run_left','INTEGER'],['session_end','INTEGER'],['rest_until','INTEGER'],['hour_start','INTEGER'],['hour_count','INTEGER'],
-   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT'],['op_times','TEXT'],['op_next','TEXT'],['hour_times','TEXT'],['last_rate_limit_at','INTEGER']])
+   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT'],['op_times','TEXT'],['op_next','TEXT'],['hour_times','TEXT'],['last_rate_limit_at','INTEGER'],['warm_in_started_at','INTEGER']])
    if(!store.db.pragma('table_info(device_pacing)').some(c=>c.name===name))store.db.exec(`ALTER TABLE device_pacing ADD COLUMN ${name} ${type}`);
+ }
+ roleStatus(id,now=this.now()){
+  const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
+  const cfg=configuredRoleConfig(this.profile,kind,id);
+  let pRow=this.store.db.prepare('SELECT last_brake_at,brake_until,warm_in_started_at FROM device_pacing WHERE device_id=?').get(id)||null;
+  if(cfg.role==='warm_in'&&!cfg.warm_in_started_at&&!pRow?.warm_in_started_at){
+   this.row(id,now);
+   this.store.db.prepare('UPDATE device_pacing SET warm_in_started_at=? WHERE device_id=?').run(now,id);
+   pRow={...(pRow||{}),warm_in_started_at:now};
+  }
+  return resolveRoleStatus({db:this.store.db,profile:this.profile,deviceId:id,kind,pacingRow:pRow,now,standbyFile:this.standbyFile});
  }
  // Optional per-operation runs: e.g. at most 10-16 profile visits in a row,
  // then a short break (filled by warm-up browsing on phones).
@@ -62,7 +75,7 @@ class Pacer {
   else try{times=JSON.parse(row.hour_times)||[];}catch{}
   return times.filter(t=>t>now-HOUR);
  }
- rateCap(id,now){const r=this.settings(id).rate;return r?Math.max(1,Math.floor(r.per_hour*this.pace(id,now))):null;}
+ rateCap(id,now=this.now()){const r=this.settings(id,now).rate;if(!r)return null;const rs=this.roleStatus(id,now);const f=rs.effective_role==='warm_in'?rs.ramp_factor:1;return Math.max(1,Math.floor(r.per_hour*this.pace(id,now)*f));}
  between([min,max]){return min+this.random()*(max-min);}
  gap(settings){
   // Log-normal around the median, bounded; Box-Muller from the random source.
@@ -121,34 +134,50 @@ class Pacer {
  effectiveDailyCap(id,now=this.now()){
   const s=this.settings(id,now);
   const range=Array.isArray(s.daily_cap_range)&&s.daily_cap_range.length===2?s.daily_cap_range:null;
-  if(!range)return {cap:s.daily_cap,source:'fixed',tier:s._tier||'steady',reason:null};
-  const lo=Math.min(range[0],range[1]),hi=Math.max(range[0],range[1]);
-  const day=localDay(now);
-  const q=this.deviceRhythm(id,now);
-  if(q&&Number.isFinite(q.daily_cap)){
-   const clamped=Math.max(lo,Math.min(hi,Math.round(q.daily_cap)));
-   return {cap:clamped,source:'qwen',tier:s._tier||'steady',reason:q.reason||null};
+  let base;
+  if(!range)base={cap:s.daily_cap,source:'fixed',tier:s._tier||'steady',reason:null};
+  else{
+   const lo=Math.min(range[0],range[1]),hi=Math.max(range[0],range[1]);
+   const day=localDay(now);
+   const q=this.deviceRhythm(id,now);
+   if(q&&Number.isFinite(q.daily_cap)){
+    const clamped=Math.max(lo,Math.min(hi,Math.round(q.daily_cap)));
+    base={cap:clamped,source:'qwen',tier:s._tier||'steady',reason:q.reason||null};
+   }else{
+    // Seeded triangular distribution centered inside [lo, hi] so every calendar day gets a distinct human cap.
+    const u=(seeded(id+':dcap:'+day)+seeded(id+':dcap:'+day+':b'))/2;
+    base={cap:Math.max(lo,Math.min(hi,Math.round(lo+u*(hi-lo)))),source:'rng',tier:s._tier||'steady',reason:null};
+   }
   }
-  // Seeded triangular distribution centered inside [lo, hi] so every calendar day gets a distinct human cap.
-  const u=(seeded(id+':dcap:'+day)+seeded(id+':dcap:'+day+':b'))/2;
-  return {cap:Math.max(lo,Math.min(hi,Math.round(lo+u*(hi-lo)))),source:'rng',tier:s._tier||'steady',reason:null};
+  const rs=this.roleStatus(id,now);
+  if(rs.effective_role==='warm_in'&&rs.ramp_factor<1){
+   return {...base,cap:scaleCap(base.cap,rs.ramp_factor,{min:1}),steady_cap:base.cap,tier:'warm_in',ramp_factor:rs.ramp_factor};
+  }
+  return base;
  }
  effectiveHourlyCap(id,now=this.now()){
   const s=this.settings(id,now);
   const range=Array.isArray(s.hourly_cap_range)&&s.hourly_cap_range.length===2?s.hourly_cap_range:null;
-  if(!range)return s.hourly_cap||0;
-  const lo=Math.min(range[0],range[1]),hi=Math.max(range[0],range[1]);
-  const day=localDay(now),hour=Math.floor((now-day)/HOUR)%24;
-  const q=this.deviceRhythm(id,now);
-  if(q&&Array.isArray(q.hourly_weights)&&q.hourly_weights.length===24&&Number.isFinite(q.hourly_weights[hour])){
-   // Map weight ~[0.5..1.4] smoothly across [lo..hi] + tiny seeded jitter so no two hours look identical.
-   const w=Math.max(0.5,Math.min(1.4,q.hourly_weights[hour]));
-   const norm=(w-0.5)/0.9;
-   const jitter=(seeded(id+':hcap:'+day+':'+hour)-0.5)*2;
-   return Math.max(lo,Math.min(hi,Math.round(lo+norm*(hi-lo)+jitter)));
+  let base;
+  if(!range)base=s.hourly_cap||0;
+  else{
+   const lo=Math.min(range[0],range[1]),hi=Math.max(range[0],range[1]);
+   const day=localDay(now),hour=Math.floor((now-day)/HOUR)%24;
+   const q=this.deviceRhythm(id,now);
+   if(q&&Array.isArray(q.hourly_weights)&&q.hourly_weights.length===24&&Number.isFinite(q.hourly_weights[hour])){
+    // Map weight ~[0.5..1.4] smoothly across [lo..hi] + tiny seeded jitter so no two hours look identical.
+    const w=Math.max(0.5,Math.min(1.4,q.hourly_weights[hour]));
+    const norm=(w-0.5)/0.9;
+    const jitter=(seeded(id+':hcap:'+day+':'+hour)-0.5)*2;
+    base=Math.max(lo,Math.min(hi,Math.round(lo+norm*(hi-lo)+jitter)));
+   }else{
+    const u=seeded(id+':hcap:'+day+':'+hour);
+    base=Math.max(lo,Math.min(hi,Math.round(lo+u*(hi-lo))));
+   }
   }
-  const u=seeded(id+':hcap:'+day+':'+hour);
-  return Math.max(lo,Math.min(hi,Math.round(lo+u*(hi-lo))));
+  if(!base)return 0;
+  const rs=this.roleStatus(id,now);
+  return rs.effective_role==='warm_in'&&rs.ramp_factor<1?scaleCap(base,rs.ramp_factor,{min:1}):base;
  }
  effectiveGapMultiplier(id,now=this.now()){
   const q=this.deviceRhythm(id,now);
@@ -184,15 +213,18 @@ class Pacer {
  // room late in the day (12-06). 12-06 pm: the night's and morning's
  // background reads had the web at 90 of 100 by 14:46, and the food session's
  // search waited 6 h for a phone.
- kept(id,priority='normal'){
+ kept(id,priority='normal',now=this.now()){
   if(priority==='campaign')return 0;
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
   const prof=kind==='android'?this.profile.android:this.profile.web;
   const r=prof?.devices?.[id]?.reserve||prof?.reserve||{};
   const daily=v=>Number.isFinite(v)?v:(Number.isFinite(v?.daily)?v.daily:0);
-  return daily(r.campaign)+(priority==='background'?daily(r.normal):0);
+  const base=daily(r.campaign)+(priority==='background'?daily(r.normal):0);
+  if(!base)return 0;
+  const rs=this.roleStatus(id,now);
+  return rs.effective_role==='warm_in'&&rs.ramp_factor<1?Math.floor(base*rs.ramp_factor):base;
  }
- reserved(id,now=this.now(),priority='normal'){const n=this.kept(id,priority);return n>0&&this.row(id,now).count>=this.effectiveDailyCap(id,now).cap-n;}
+ reserved(id,now=this.now(),priority='normal'){const n=this.kept(id,priority,now);return n>0&&this.row(id,now).count>=this.effectiveDailyCap(id,now).cap-n;}
  probation(id,now=this.now()){
   const kind=this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind;
   const p=(kind==='android'?this.profile.android:this.profile.web)?.probation?.[id];
@@ -203,6 +235,12 @@ class Pacer {
  // A request routed to this one device (an operator's test of the fix) is
  // not held back by the device's exclude_ops; probation still applies.
  excludes(id,op,now=this.now(),{pinned=false,priority='normal'}={}){
+  const rs=this.roleStatus(id,now);
+  if(rs.role==='hot_standby'){
+   const allowed=rs.standby_promoted?rs.standby_promoted_priorities:rs.standby_allow_idle_priorities;
+   if(!allowed.includes(priority))return true;
+  }
+  if(rs.effective_role==='warm_in'&&rs.warm_in_exclude_ops.includes(op))return true;
   if(this.reserved(id,now,priority))return true;
   // Stagger phone campaign reads 45s after a web campaign read to avoid same-IP burst correlation.
   if(priority==='campaign'&&String(id).startsWith('android:')){
@@ -226,7 +264,7 @@ class Pacer {
   }
   if(this.nightExcludes(id,op,now))return true;
   if(this.probation(id,now)?.exclude_ops?.includes(op)||(!pinned&&this.deviceExcludes(id,op)))return true;
-  const cap=this.opCap(id,op);if(!cap)return false;
+  const cap=this.opCap(id,op,now);if(!cap)return false;
   if(now<(this.opNext(id)[op]||0))return true;
   const times=this.opTimes(id,now)[op]||[];
   return (cap.daily!=null&&times.filter(t=>t>=localDay(now)).length>=cap.daily)||(cap.hourly!=null&&times.filter(t=>t>now-HOUR).length>=cap.hourly);
@@ -238,12 +276,20 @@ class Pacer {
  // work meanwhile); rest_after rests it longer after a listed failure. Phone
  // search, 12-02 and 12-05: after 2-3 deep searches back to back the next
  // search's page 2 never came, and the next search went out 4-13 s later.
- opCap(id,op){return op?this.settings(id).op_caps?.[op]||null:null;}
+ opCap(id,op,now=this.now()){
+  const cap=op?this.settings(id,now).op_caps?.[op]||null:null;
+  if(!cap)return null;
+  const rs=this.roleStatus(id,now);
+  if(rs.effective_role!=='warm_in')return cap;
+  if(rs.warm_in_exclude_ops.includes(op))return {...cap,daily:0,hourly:0,excluded_by_role:'warm_in'};
+  if(rs.ramp_factor>=1)return cap;
+  return {...cap,...(cap.daily!=null?{daily:scaleCap(cap.daily,rs.ramp_factor,{min:1})}:{}),...(cap.hourly!=null?{hourly:scaleCap(cap.hourly,rs.ramp_factor,{min:1})}:{})};
+ }
  opNext(id){
   try{return JSON.parse(this.store.db.prepare('SELECT op_next FROM device_pacing WHERE device_id=?').get(id)?.op_next||'{}')||{};}catch{return {};}
  }
  spaceOp(id,op,code,now){
-  const cap=this.opCap(id,op);if(!cap)return;
+  const cap=this.opCap(id,op,now);if(!cap)return;
   const rest=!!(code&&cap.rest_after?.codes?.includes(code)),span=rest?cap.rest_after.min:cap.gap_min;
   if(!Array.isArray(span))return;
   const next=this.opNext(id),until=Math.round(now+this.between(span)*MIN);
@@ -261,7 +307,8 @@ class Pacer {
  // Same windows as excludes(): a day from local midnight, a rolling hour.
  opHeadroom(id,now=this.now()){
   const times=this.opTimes(id,now),next=this.opNext(id),out={};
-  for(const [op,cap] of Object.entries(this.settings(id).op_caps||{})){
+  for(const op of Object.keys(this.settings(id,now).op_caps||{})){
+   const cap=this.opCap(id,op,now);
    if(!cap)continue;
    const runs=[...(times[op]||[])].sort((a,b)=>a-b),hour=runs.filter(t=>t>now-HOUR),day=runs.filter(t=>t>=localDay(now));
    const h=cap.hourly??null,d=cap.daily??null;
@@ -271,7 +318,7 @@ class Pacer {
    const until=Math.max(...waits);
    out[op]={hourly_used:hour.length,hourly_cap:h,hourly_remaining:h===null?null:Math.max(0,h-hour.length),
     daily_used:day.length,daily_cap:d,daily_remaining:d===null?null:Math.max(0,d-day.length),
-    next_allowed_at:until>now?until:null};
+    next_allowed_at:until>now?until:null,...(cap.excluded_by_role?{excluded_by_role:cap.excluded_by_role}:{})};
   }
   return out;
  }
@@ -383,6 +430,8 @@ class Pacer {
   if(row.stopped_day===localDay(now)||now<row.brake_until)return {state:'brake',until:row.brake_until,reason:row.reason};
   const sleep=this.sleepWindow(id,now);
   if(sleep)return {state:'sleep',until:sleep[1]};
+  const rs=this.roleStatus(id,now);
+  if(rs.effective_role==='hot_standby'&&!rs.standby_promoted&&!rs.standby_allow_idle_priorities.length)return {state:'standby',until:null};
   // Outside today's usage blocks the phone is put down.
   const use=this.usage(id,now);
   if(use){
@@ -418,7 +467,7 @@ class Pacer {
   else this.store.db.prepare('UPDATE device_pacing SET hour_count=hour_count+1 WHERE device_id=?').run(id);
   this.store.db.prepare('UPDATE device_pacing SET hour_times=? WHERE device_id=?').run(JSON.stringify([...this.hourTimes(id,now),now]),id);
   if(this.rateFor(id,op))this.store.db.prepare('UPDATE device_pacing SET rate_times=? WHERE device_id=?').run(JSON.stringify([...this.rateTimes(id,now),now]),id);
-  if(this.opCap(id,op)){const times=this.opTimes(id,now);times[op]=[...(times[op]||[]),now];this.store.db.prepare('UPDATE device_pacing SET op_times=? WHERE device_id=?').run(JSON.stringify(times),id);}
+  if(this.opCap(id,op,now)){const times=this.opTimes(id,now);times[op]=[...(times[op]||[]),now];this.store.db.prepare('UPDATE device_pacing SET op_times=? WHERE device_id=?').run(JSON.stringify(times),id);}
   // A usage session starts with the first item; an old one that ended while
   // the device was idle anyway is simply replaced.
   const {session_min:session,session_off_min:off=[0,0]}=this.settings(id);
@@ -437,7 +486,9 @@ class Pacer {
   // Profile reads are spread over the hour (rate x speed level), unevenly:
   // never a burst of profiles even when the hourly allowance is unused.
   const rate=this.rateFor(id,op);
-  if(rate)gap=Math.max(gap,Math.round(speed(HOUR/rate.per_hour*this.between(rate.spread||[0.4,1.6]))*gMul));
+  const rs=this.roleStatus(id,now);
+  const rateFactor=rs.effective_role==='warm_in'&&rs.ramp_factor>0?rs.ramp_factor:1;
+  if(rate)gap=Math.max(gap,Math.round(speed(HOUR/(rate.per_hour*rateFactor)*this.between(rate.spread||[0.4,1.6]))*gMul));
   if(this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind==='android')gap=Math.max(gap,Math.round(this.between(PHONE_GAP_FLOOR_S)*1000));
   const bf=this.effectiveBurstFactors(id,now);
   const update={next_at:Math.round(now+gap),burst_left:row.burst_left,break_until:row.break_until};
@@ -506,9 +557,13 @@ class Pacer {
   this.paceBrake(id,now);
  }
  view(id,now=this.now()){
-  const row=this.row(id,now),state=this.state(id,now),dc=this.effectiveDailyCap(id,now),hc=this.effectiveHourlyCap(id,now);
+  const row=this.row(id,now),state=this.state(id,now),dc=this.effectiveDailyCap(id,now),hc=this.effectiveHourlyCap(id,now),rs=this.roleStatus(id,now);
   const braked=state.state==='brake';
   return {...state,count:row.count,cap:dc.cap,cap_source:dc.source,tier:dc.tier,hourly_cap:hc,
+   role:rs.role,effective_role:rs.effective_role,warm_in_progress:rs.warm_in_progress,
+   ramp_factor:rs.ramp_factor,standby_promoted:rs.standby_promoted,promoted_reason:rs.promoted_reason,
+   ...(rs.promoted_for?{promoted_for:rs.promoted_for}:{}),
+   ...(rs.warm_in_brake_reset?{warm_in_brake_reset:true}:{}),
    ...(dc.reason?{rhythm_reason:dc.reason}:{}),
    stopped:row.stopped_day===localDay(now),reason:braked?row.reason:null,
    brake_until:row.brake_until>0?row.brake_until:null,last_brake_at:row.last_brake_at??null,

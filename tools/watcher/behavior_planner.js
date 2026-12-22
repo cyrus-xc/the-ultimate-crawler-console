@@ -5,6 +5,7 @@
 // across all 5 active devices (65% XHS / 25% Douyin / 10% Bilibili fleet target).
 const fs = require('node:fs');
 const path = require('node:path');
+const { configuredRoleConfig, computeWarmIn, scaleCap, readStandbyDirective } = require('../../service/fleet_roles');
 
 const HOUR = 3600000, DAY = 24 * HOUR, OFFSET = 8 * HOUR;
 const localDay = ms => Math.floor((ms + OFFSET) / DAY) * DAY - OFFSET;
@@ -359,15 +360,41 @@ function collectDeviceTelemetry(db, deviceId, now) {
   };
 }
 
-function boundsForDevice(pacingCfg, deviceId, hoursSinceBrake) {
+function boundsForDevice(pacingCfg, deviceId, hoursSinceBrake, { now = Date.now(), brakeUntil = 0, lastBrakeAt = 0, warmInStartedAt = null } = {}) {
   const isAndroid = deviceId.startsWith('android:');
+  const kind = isAndroid ? 'android' : 'web';
   const sec = isAndroid ? pacingCfg?.human_v1?.android : pacingCfg?.human_v1?.web;
   const dev = sec?.devices?.[deviceId] || {};
   const rec = dev.recovery_tier;
   const inRec = Boolean(rec && rec.clean_hours && hoursSinceBrake !== null && hoursSinceBrake < rec.clean_hours);
   const src = inRec ? rec : dev;
   const range = Array.isArray(src.daily_cap_range) ? src.daily_cap_range : [src.daily_cap || 80, src.daily_cap || 80];
-  return { daily_min: Math.min(range[0], range[1]), daily_max: Math.max(range[0], range[1]), tier: inRec ? 'recovery' : 'steady' };
+  const lo = Math.min(range[0], range[1]), hi = Math.max(range[0], range[1]);
+  const roleCfg = configuredRoleConfig(pacingCfg?.human_v1, kind, deviceId);
+  if (roleCfg.role === 'warm_in') {
+    const warm = computeWarmIn({
+      startedAt: roleCfg.warm_in_started_at ?? warmInStartedAt ?? now,
+      rampHours: roleCfg.warm_in_ramp_hours,
+      startFactor: roleCfg.warm_in_start_factor,
+      curve: roleCfg.warm_in_curve,
+      steps: roleCfg.warm_in_steps,
+      brakeRef: Math.max(Number(lastBrakeAt) || 0, Number(brakeUntil) || 0),
+      brakeUntil: Number(brakeUntil) || 0,
+      now,
+    });
+    if (!warm.completed) {
+      return {
+        daily_min: scaleCap(lo, warm.ramp_factor, { min: 1 }),
+        daily_max: scaleCap(hi, warm.ramp_factor, { min: 1 }),
+        tier: 'warm_in',
+        role: 'warm_in',
+        effective_role: 'warm_in',
+        ramp_factor: warm.ramp_factor,
+        warm_in_progress: warm.progress,
+      };
+    }
+  }
+  return { daily_min: lo, daily_max: hi, tier: inRec ? 'recovery' : 'steady', ...(roleCfg.role !== 'active' ? { role: roleCfg.role } : {}) };
 }
 
 const BATCH_SYSTEM = `You are an anti-bot human behavior architect coordinating a 5-device Xiaohongshu / Douyin / Bilibili crawler fleet targeting 65% XHS / 25% Douyin / 10% Bilibili share.
@@ -446,7 +473,22 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
   for (const id of deviceIds) {
     const prev = updated.devices[id];
     const tel = collectDeviceTelemetry(db, id, now);
-    const bounds = boundsForDevice(pacingCfg, id, tel.hours_since_brake);
+    let pRow = {};
+    try {
+      pRow = db.prepare('SELECT last_brake_at, brake_until, warm_in_started_at FROM device_pacing WHERE device_id=?').get(id) || {};
+    } catch {
+      try { pRow = db.prepare('SELECT last_brake_at, brake_until FROM device_pacing WHERE device_id=?').get(id) || {}; } catch {}
+    }
+    const bounds = boundsForDevice(pacingCfg, id, tel.hours_since_brake, {
+      now,
+      brakeUntil: pRow.brake_until || 0,
+      lastBrakeAt: pRow.last_brake_at || 0,
+      warmInStartedAt: pRow.warm_in_started_at ?? null,
+    });
+    if (bounds.role === 'hot_standby') {
+      const standbyFile = outFile ? path.join(path.dirname(outFile), '..', 'brain', 'standby.json') : null;
+      if (!readStandbyDirective(standbyFile, now)[id]) continue;
+    }
     const needsFrictionRefresh = tel.friction_24h >= 2 && prev && prev.day === day && !prev.friction_prebrake;
     // A brake after today's plan was written (or misread by it) must not wait for tomorrow's plan.
     const needsBrakeRefresh = prev && !prev.friction_prebrake && needsBrakeProtection(tel.brake_active, tel.hours_since_brake);

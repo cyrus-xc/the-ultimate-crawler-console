@@ -28,7 +28,7 @@ const operator=require('./operator');
 const playbook=require('./playbook');
 const {runWebAuthHealthCheck}=require('./auth-health');
 const {runWeeklyReflection}=require('./reflection');
-const {probePhoneProxy,NETWORK_SUSPECT_CODES}=require('./phone_proxy');
+const {probePhoneProxy,auditFleetProxyIsolation,NETWORK_SUSPECT_CODES}=require('./phone_proxy');
 const {planDailyRhythm}=require('./behavior_planner');
 const {isQuietHours,resolveChatId,formatFeishuText,recordOvernightHeld,healOvernightHeld,defaultHoldKey}=require('./feishu_policy');
 const {MIN,HOUR,DAY,OFFSET,localDay,stamp,nameOf,BAD_ACCOUNT_AUTH,DETECTION}=require('./common');
@@ -53,7 +53,8 @@ function explainAlert(code){
   DEVICE_DOWN:`unavailable/quarantined (${detail||'unknown'}) for 15+ minutes.`,
   ACCOUNT_AUTH:`account auth state is ${detail||'invalid'}; human login/verification check needed.`,
   PHONE_PROXY_UNREACHABLE:`isolated phone proxy is down/unreachable (${detail||'unknown'}); XHS is blocked by Fail-Closed Kill-Switch. Check QiyunIP node/renewal or /data/adb/xhs-proxy/start.sh — skipped app restart.`,
-  PROXY_FAIL_CLOSED:`kept offline on purpose: the phone proxy was restarted but its exit could not be proven (${detail||'unknown'}). The phone's firewall keeps XHS blocked and the phone rests; check the proxy node or its renewal, and the expected exit in config/phone-proxies.json.`}[kind])||code;
+  PROXY_FAIL_CLOSED:`kept offline on purpose: the phone proxy was restarted but its exit could not be proven (${detail||'unknown'}). The phone's firewall keeps XHS blocked and the phone rests; check the proxy node or its renewal, and the expected exit in config/phone-proxies.json.`,
+  PROXY_IP_COLLISION:`fleet phone proxy IP/endpoint collision (${detail||'unknown'}): two phones share an exit IP, relay, or direct-Wi-Fi group. Isolate each phone on its own residential IP before resuming.`}[kind])||code;
 }
 const SELF_FIX=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBSERVED','UI_BLOCKED_BY_OVERLAY',
  'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','OBSERVER_START_TIMEOUT','OBSERVER_ATTACH_FAILED','QUICK_FILTER_RESET_UNAVAILABLE',
@@ -242,6 +243,7 @@ class Watcher {
   return {fix:{seq:last.seq,code,fixes}};
  }
  // The model's decision for one stopped phone, or null when it gives none.
+ async auditProxyIsolation({config=null,resolveExit=null,asnSeverity=undefined}={}){return auditFleetProxyIsolation(config,{db:this.db,resolveExit,asnSeverity,now:this.now()});}
  async checkPhoneProxy(d,now,{code=null,force=false}={}){
   if(!force&&!this.proxyProbe&&process.env.NODE_TEST_CONTEXT)return null;
   if(force&&code&&!NETWORK_SUSPECT_CODES.has(code))return null;
