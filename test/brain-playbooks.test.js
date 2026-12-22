@@ -167,6 +167,21 @@ test('without an expected exit in the config nothing is proven, and a slow or si
   assert.equal(await run(), 'RATE_LIMIT');
 });
 
+test('the expected exit is found where config/phone-proxies.json keeps it: exit_ip and asn beside host', async (t) => {
+  const f = await world(t);
+  const run = async (spec) => { f.w.healer.ctx.proxySpec = () => spec; return f.run('phone.proxy_restart_and_verify', { serial: 'c7dee0b3' }, 'CASE_' + Math.random().toString(36).slice(2).toUpperCase()); };
+  const live = require('../config/phone-proxies.json')[OPPO];
+  f.phones.c7dee0b3.exit = { ip: '198.51.100.7', asn: live.asn };
+  assert.equal((await run(live)).ok, true, 'the OPPO entry as committed proves its exit');
+  f.phones.c7dee0b3.exit = { ip: '198.51.100.7', asn: 'AS64501' };
+  assert.equal((await run(live)).code, 'EXIT_ASN_MISMATCH');
+  assert.equal((await run({ exit_ip: '198.51.100.8', asn: 'AS64501' })).code, 'EXIT_IP_MISMATCH');
+  const { expectedExit } = require('../tools/watcher/phone_proxy');
+  assert.deepEqual(expectedExit({ exit: { ip: '1.2.3.4', asn: 'AS1', max_rtt_ms: 500 } }), { ip: '1.2.3.4', asn: 'AS1', max_rtt_ms: 500 });
+  assert.equal(expectedExit({ asn: 17621 }).asn, 'AS17621');
+  assert.equal(expectedExit({ exit_ip: 'typo', asn: 'AS1' }).ip, 'typo', 'a wrong entry is a mismatch, never a missing check');
+});
+
 test('a Redmi brake brings in the standby, moves its follows, and holds collectors only when nobody is ready', async (t) => {
   const f = await world(t);
   const activity = new WebActivity(f.store, new Map([OPPO, REDMI, SPARE].map((id) => [id, { activity: async () => ({}) }])), { pacer: f.pacer, plan: { devices: {} }, phoneActivity: true });

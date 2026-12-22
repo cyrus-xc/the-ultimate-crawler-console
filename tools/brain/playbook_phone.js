@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { SHELL, exitCommand, assertTap, refuse } = require('./red_lines');
 const { assertWritable } = require('./live_guard');
+const { expectedExit } = require('../watcher/phone_proxy');
 const { loadPortMap, findUhubctl, OFFLINE_MS, EVENT: USB_EVENT } = require('../../service/usb_power');
 
 const MIN = 60000;
@@ -148,9 +149,9 @@ const fridaRecycle = {
 };
 
 // What the app's traffic looks like from outside, against the exit written in config/phone-proxies.json:
-// "exit":{"ip":"…","asn":"AS…","max_rtt_ms":8000}. Without it nothing is proven, so nothing passes.
+// exit_ip and/or asn (or "exit":{"ip","asn","max_rtt_ms"}). Without them nothing is proven, so nothing passes.
 async function readExit(ctx, serial, expected) {
-  if (!expected || !(expected.ip || expected.asn)) return fail('EXIT_EXPECTATION_MISSING');
+  if (!(expected.ip || expected.asn)) return fail('EXIT_EXPECTATION_MISSING');
   const uid = /\buid:(1\d{4})\b/.exec(await ctx.adb(serial, ['shell', SHELL.appUid]).catch(() => ''))?.[1];
   if (!uid) return fail('EXIT_UID_UNKNOWN');
   const out = (await ctx.adb(serial, ['shell', exitCommand(uid)], { timeoutMs: 20000 }).catch(() => '')).trim();
@@ -169,7 +170,7 @@ async function proxyHealthy(ctx, serial) {
   const { id } = phoneBySerial(ctx, serial);
   const probe = await ctx.proxyProbe(id);
   if (!probe?.configured) return fail('PROXY_NOT_CONFIGURED');
-  return probe.ok ? readExit(ctx, serial, ctx.proxySpec(id)?.exit) : fail(probe.reason || 'PROXY_DOWN');
+  return probe.ok ? readExit(ctx, serial, expectedExit(ctx.proxySpec(id))) : fail(probe.reason || 'PROXY_DOWN');
 }
 const proxyRestart = {
   params: { serial: 'serial' }, device: (a, ctx) => phoneBySerial(ctx, a.serial).id, max: 3, per_ms: DAY,

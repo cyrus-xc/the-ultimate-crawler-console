@@ -100,6 +100,13 @@ function normalizeAsn(raw) {
   return null;
 }
 
+// The exit a phone must show after its proxy restarts. Written as exit_ip/asn beside host, or as "exit":{ip,asn,max_rtt_ms}.
+// A malformed value is kept as written, so it fails as a mismatch instead of dropping the check.
+function expectedExit(spec) {
+  const asn = spec?.asn ?? spec?.exit?.asn;
+  return { ...spec?.exit, ip: spec?.exit_ip ?? spec?.exit?.ip, asn: normalizeAsn(asn) ?? asn };
+}
+
 function normalizeProxyEntry(deviceId, spec = null, live = null, { active = undefined } = {}) {
   const s = spec && typeof spec === 'object' ? spec : null;
   const host = typeof s?.host === 'string' && s.host.trim() ? s.host.trim().toLowerCase() : null;
@@ -444,6 +451,7 @@ module.exports = {
   probePhoneProxy,
   normalizeIp,
   normalizeAsn,
+  expectedExit,
   normalizeProxyEntry,
   resolveLiveExit,
   detectProxyCollisions,
