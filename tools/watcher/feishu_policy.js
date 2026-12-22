@@ -6,6 +6,7 @@
 //  - Deduplicated atomic overnight-held.json buffer (schema: overnight_held_v1)
 const fs = require('node:fs');
 const path = require('node:path');
+const { MAX_SKEW_MS, assertWritable, storedNow } = require('../brain/live_guard');
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
@@ -75,6 +76,42 @@ function defaultHoldKey(source, text) {
   return `${source || 'crawler-watcher'}:${firstLine.slice(0, 80)}`;
 }
 
+// The morning digest marks an alert as reported. A mark dated before the alert itself, or in the
+// future, came from a test clock (12-22: 2026-12-11T01:35Z on an alert of that morning), so the
+// alert was never reported and still counts.
+function falselyReported(item, nowMs) {
+  if (!item?.reported_at) return false;
+  const reported = Date.parse(item.reported_at);
+  return !Number.isFinite(reported) || reported < Date.parse(item.first_at) || reported > nowMs + MAX_SKEW_MS;
+}
+
+function restoreFalselyReported(items, nowMs) {
+  let restored = 0;
+  for (const item of items) {
+    if (!falselyReported(item, nowMs)) continue;
+    item.rejected_reported_at = item.reported_at;
+    item.reported_at = null;
+    restored++;
+  }
+  return restored;
+}
+
+function writeOvernightHeld(filePath, items, nowMs) {
+  assertWritable(filePath);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify({ schema: OVERNIGHT_SCHEMA, updated_at: new Date(nowMs).toISOString(), items }, null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+}
+
+function healOvernightHeld(filePath, nowMs = Date.now()) {
+  const now = storedNow(nowMs);
+  const { items } = readOvernightHeld(filePath);
+  const restored = restoreFalselyReported(items, now);
+  if (restored) writeOvernightHeld(filePath, items, now);
+  return restored;
+}
+
 function readOvernightHeld(filePath) {
   const empty = { schema: OVERNIGHT_SCHEMA, updated_at: null, items: [], unreported: [] };
   if (!filePath) return empty;
@@ -93,7 +130,8 @@ function readOvernightHeld(filePath) {
   }
 }
 
-function recordOvernightHeld(filePath, entry, nowMs = Date.now()) {
+function recordOvernightHeld(filePath, entry, callerNow = Date.now()) {
+  const nowMs = storedNow(callerNow);
   const iso = new Date(nowMs).toISOString();
   const normTier = entry?.tier === 'infra' ? 'infra' : 'action';
   const source = String(entry?.source || 'crawler-watcher');
@@ -101,6 +139,7 @@ function recordOvernightHeld(filePath, entry, nowMs = Date.now()) {
   const holdKey = String(entry?.key || defaultHoldKey(source, text));
 
   const existing = readOvernightHeld(filePath);
+  restoreFalselyReported(existing.items, nowMs);
   const items = existing.items.filter(item => {
     if (!item || typeof item !== 'object') return false;
     const refTs = Date.parse(item.reported_at || item.last_at || item.first_at || '');
@@ -132,15 +171,7 @@ function recordOvernightHeld(filePath, entry, nowMs = Date.now()) {
     added = true;
   }
 
-  const doc = {
-    schema: OVERNIGHT_SCHEMA,
-    updated_at: iso,
-    items,
-  };
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, filePath);
+  writeOvernightHeld(filePath, items, nowMs);
 
   const totalUnreported = items.filter(i => !i.reported_at).length;
   return { added, item, totalUnreported };
@@ -155,5 +186,6 @@ module.exports = {
   formatFeishuText,
   defaultHoldKey,
   readOvernightHeld,
+  healOvernightHeld,
   recordOvernightHeld,
 };

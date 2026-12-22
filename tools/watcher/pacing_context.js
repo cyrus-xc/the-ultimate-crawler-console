@@ -1,0 +1,65 @@
+'use strict';
+// Watcher part: the pacing rules and recent load of one device, for the facts of an incident.
+const fs=require('node:fs'),path=require('node:path');
+const {loadProfile}=require('../../service/pacer');
+const {HOUR,DETECTION}=require('./common');
+
+const methods={
+ // Spacing rule and day cap of the device, for the facts.
+ pacingContext(device,seq,at=this.now()){
+  let profile=null;try{profile=loadProfile(process.env.CRAWLER_PACING_PROFILE||'human_v1');}catch{}
+  const kind=device.startsWith('web:')?'web':'android',p=profile?.[kind]||{};
+  const prob=p.probation?.[device]&&at<Date.parse(p.probation[device].until)?p.probation[device]:null;
+  const searchGapMin=prob?.op_caps?.['search.posts']?.gap_min?.[0]??p.devices?.[device]?.op_caps?.['search.posts']?.gap_min?.[0]??p.op_caps?.['search.posts']?.gap_min?.[0]??null;
+  const rec=p.devices?.[device]?.recovery_tier;
+  let inRec=false;
+  if(rec?.clean_hours&&this.has('device_pacing')){
+   const pr=this.db.prepare('SELECT last_brake_at,brake_until FROM device_pacing WHERE device_id=?').get(device);
+   const ref=Math.max(pr?.last_brake_at||0,pr?.brake_until||0);
+   if(ref>0&&at-ref<rec.clean_hours*HOUR)inRec=true;
+  }
+  const dailyCap=(inRec?rec?.daily_cap:null)??prob?.daily_cap??p.devices?.[device]?.daily_cap??p.daily_cap??null;
+  const ctx={searchGapMin,dailyCap,countToday:seq.pacing?.count_today??null};
+  try{
+   const since48=at-48*3600000,since7d=at-7*86400000,since3d=at-3*86400000;
+   let discTrust=0,trust48=0,bypass48=0;
+   if(this.has('events')){
+    const evs=this.db.prepare("SELECT type,created,payload FROM events WHERE created BETWEEN ? AND ? AND type IN ('discovery.failed','device.incident','lease.acquired')").all(since48,at+60000);
+    const sleepSpec=p.sleep?.[device];
+    const inSleep=ts=>{if(!sleepSpec)return false;const d=new Date(ts+8*3600000);const m=d.getUTCHours()*60+d.getUTCMinutes();const toM=t=>{const [h,mi]=t.split(':').map(Number);return h*60+mi;};const a=toM(sleepSpec[0]),b=toM(sleepSpec[1]);return a<b?(m>=a&&m<b):(m>=a||m<b);};
+    for(const r of evs){
+     let pl={};try{pl=JSON.parse(r.payload||'{}');}catch{}
+     if(pl.device_id!==device)continue;
+     if(r.type==='discovery.failed'&&DETECTION.has(pl.code)){discTrust++;trust48++;}
+     else if(r.type==='device.incident'&&pl.kind==='platform_signal'&&DETECTION.has(pl.code))trust48++;
+     else if(r.type==='lease.acquired'&&String(pl.owner||'').startsWith('discovery:')&&inSleep(r.created))bypass48++;
+    }
+   }
+   ctx.discoveryTrustSignals48h=discTrust;ctx.trustSignals48h=trust48;ctx.discoveryBypass48h=bypass48;
+   if(this.has('activities')){
+    const aRow=this.db.prepare("SELECT count(*) n FROM activities WHERE device_id=? AND state='done' AND kind IN ('follow','dm','post') AND done_at>=?").get(device,since7d);
+    ctx.socialActivities7d=Number(aRow?.n??0);
+   }
+   const rRows=this.db.prepare("SELECT json_extract(r.payload,'$.operation') op, count(*) n FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.device_id=? AND a.state='succeeded' AND a.started>=? GROUP BY 1").all(device,since3d);
+   const tot=rRows.reduce((acc,x)=>acc+Number(x.n||0),0);
+   const prof=rRows.filter(x=>x.op==='profile.posts').reduce((acc,x)=>acc+Number(x.n||0),0);
+   ctx.profilePostsShare3d=tot>=5?Math.round((prof/tot)*100)/100:null;
+   const since6h=at-6*3600000,since2h=at-2*3600000,since12h=at-12*3600000;
+   ctx.profilePosts6h=Number(this.db.prepare("SELECT count(*) n FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.device_id=? AND a.started BETWEEN ? AND ? AND json_extract(r.payload,'$.operation')='profile.posts'").get(device,since6h,at)?.n??0);
+   try{ctx.openLinks6h=this.inputs(device,since6h,at).filter(e=>e.kind==='open_link').length;}catch{ctx.openLinks6h=0;}
+   if(this.has('activities')){
+    ctx.dmSent2h=Number(this.db.prepare("SELECT count(*) n FROM activities WHERE device_id=? AND kind='dm' AND state='done' AND done_at BETWEEN ? AND ?").get(device,since2h,at)?.n??0);
+   }
+   let fi=0;
+   try{
+    for(const line of fs.readFileSync(path.join(this.dir,'guard.jsonl'),'utf8').split('\n').filter(Boolean).slice(-120)){
+     const g=JSON.parse(line);
+     if(g.device===device&&g.at>=since12h&&g.at<=at&&Array.isArray(g.hits)&&g.hits.some(h=>h.code==='FAST_INPUT'))fi++;
+    }
+   }catch{}
+   ctx.fastInput12h=fi;
+  }catch{}
+  return ctx;
+ },
+};
+module.exports={methods};

@@ -51,16 +51,19 @@ function caseFacts(db,{device,seq,now,reconnectsToday=0,reconnectLimit}){
  };
 }
 
-function prompt(facts,options,playbook=''){
+// `memory` is text from tools/brain: earlier cases, how each action turned out, and blocked actions.
+// It travels with the facts as data, never as part of the rules.
+function prompt(facts,options,playbook='',memory=null){
  const system='You operate the phones of a multi-platform data crawler (XHS phones). One phone stopped because of something on our side (not a platform signal), and you decide what happens now. '+
   'The facts were computed by code and are correct; use only them and invent nothing.\n'+
+  (memory?'episodic_memory lists earlier cases and whether each action held (healed, still_failing, regressed). Prefer an action that healed the same case; do not repeat one that did not hold. BLOCKED actions are not open to you.\n':'')+
   `Actions open to you now: ${options.map(o=>`"${o}" (${ACTIONS[o]})`).join('; ')}.\n`+
   (options.includes('rest')?'How to decide:\n'+
   '- reconnect: the normal answer. A stop whose previous stop was more than 2 hours earlier is a one-off.\n'+
   '- rest: the previous stop was less than 2 hours before this one and there were fewer than about 10 good reads between them, so returning it at once did not hold.\n':'')+
   'code_change: null when this failure came fewer than twice before (same_failure_before_14_days.times). When same_failure_before_14_days.times >= 2 on an internal failure (e.g. OBSERVER_DETACHED, OBSERVER_START_TIMEOUT, SEARCH_CONTROL_UNAVAILABLE, APP_MAIN_PROCESS_MISMATCH, PROFILE_RESTORE_UNCONFIRMED), you MUST provide one crisp sentence naming the failing adapter/observer step so fix-draft investigates it; null only if times < 2 or the facts truly do not identify any step.\n'+
   'Return only JSON: {"action":"one of the actions","why":"one plain English sentence for partners that cites a number from the facts","code_change":null or "one sentence"}'+ (playbook?'\n\n'+playbook:'');
- return {system,user:JSON.stringify(facts)};
+ return {system,user:JSON.stringify(memory?{...facts,episodic_memory:memory}:facts)};
 }
 // null when the answer is unusable: the caller then follows the fixed rule.
 const CHRONIC_INTERNAL_CODES=new Set(['OBSERVER_DETACHED','OBSERVER_START_TIMEOUT','SEARCH_CONTROL_UNAVAILABLE','APP_MAIN_PROCESS_MISMATCH','PROFILE_RESTORE_UNCONFIRMED','APP_WARNING_CANCEL_UNAVAILABLE','APP_WARNING_DISMISS_FAILED']);

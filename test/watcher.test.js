@@ -131,7 +131,7 @@ test('a transient App crash rests 2-5 minutes, then the guarded repair returns t
  assert.equal(repairs.length,1);assert.equal(repairs[0].url,'http://127.0.0.1:8790/v1/devices/repair-connection');
  assert.equal(repairs[0].auth,'Bearer tok');assert.deepEqual(repairs[0].body,{device_id:'android:p'});
  assert.deepEqual(messages().filter(m=>m.includes("person needed")),[],'a successful self-fix needs no person');
- assert.match(fs.readFileSync(path.join(f.runtime,'watcher','journal.md'),'utf8'),/자가 수정 성공/);
+ assert.match(fs.readFileSync(path.join(f.runtime,'watcher','journal.md'),'utf8'),/Auto-fix succeeded/);
  const status=JSON.parse(fs.readFileSync(path.join(f.runtime,'watcher','status.json'),'utf8'));
  assert.equal(status.agent,'crawler');assert.equal(status.until,null);assert.deepEqual(status.self_fixes_today,{'android:p':1});
 });
@@ -192,9 +192,10 @@ test('a failed repair alerts, and fixes stop at three per phone per day',async t
  failPhone(f,'UI_BLOCKED_BY_OVERLAY');f.at(f.now()+10*60000);await failing.w.cycle();
  assert.equal(failing.repairs.length,1);assert.match(failing.messages().join('\n'),/SELF_FIX_FAILED:UI_BLOCKED_BY_OVERLAY/);
  const f2=setup(t,{envExtra:{FEISHU_INFRA_CHAT_ID:'infra'}});const {w,repairs,messages}=fixWatcher(f2);
- for(let i=0;i<4;i++){
+ // Different failures: the same one twice opens its circuit breaker first (brain-episodes.test.js).
+ for(const [i,code] of ['SEARCH_CONTROL_UNAVAILABLE','QUICK_FILTER_RESET_UNAVAILABLE','UI_CONTROL_NOT_FOUND','PHONE_PAGE_RESPONSE_UNOBSERVED'].entries()){
   f2.store.submit(input({idempotency_key:'ok'+i+key,targets:[{post_id:'ok'+i}]}));f2.store.finish(f2.store.claim(),'succeeded');
-  failPhone(f2,'PHONE_PAGE_RESPONSE_UNOBSERVED');f2.at(f2.now()+10*60000);await w.cycle();
+  failPhone(f2,code);f2.at(f2.now()+10*60000);await w.cycle();
  }
  assert.equal(repairs.length,3);assert.match(messages().at(-1),/SELF_FIX_LIMIT:PHONE_PAGE_RESPONSE_UNOBSERVED/);
  // Readers see who decided (this model's reply is unusable), and why it stopped.
@@ -348,5 +349,5 @@ test('a fix draft that passed its checks is told once to infra and marked not li
  assert.equal(sentMsgs.length,1);assert.equal(sentMsgs[0].body.receive_id,'infra','fix draft routes to infra channel');
  const sent=sentMsgs.map(c=>JSON.parse(c.body.content).text);
  assert.match(sent[0],/^Fix draft by Qwen 3\.8, not live: FILTER_RESET_UNAVAILABLE during search\.posts on OPPO .*9 times[\s\S]*must review it before it is used/);
- assert.match(fs.readFileSync(path.join(f.runtime,'watcher','journal.md'),'utf8'),/수정 초안 gave_up/);
+ assert.match(fs.readFileSync(path.join(f.runtime,'watcher','journal.md'),'utf8'),/Fix draft gave_up/);
 });

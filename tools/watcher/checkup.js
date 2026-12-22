@@ -681,7 +681,7 @@ class Checkup {
   for(const [k,v] of Object.entries(s.notes))if(now-v.at>=DAY)delete s.notes[k];
   Object.assign(s,{slot,at:now,last:{at:now,findings:facts.findings.length,told:told.length,by}});
   this.w.append('checkup.jsonl',JSON.stringify({agent:'crawler',at:now,from,by,...facts,decision,told:told.map(f=>f.key)})+'\n');
-  if(allLines.length)this.w.journal('전체 점검',allLines.join('\n'));
+  if(allLines.length)this.w.journal('Overall check',allLines.join('\n'));
   if(typeof this.w.writeDailySummarySnapshot==='function')this.w.writeDailySummarySnapshot(now,{facts});
  }
  // What the model kept for the daily summary instead of telling at once.

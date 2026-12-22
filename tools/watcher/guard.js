@@ -188,7 +188,7 @@ class Guard {
    :`Crawler guard could not pause ${id} (${result.code}). Please run: fleetctl set ${id} off --hours 2`;
   const text=`${head}\nRule: ${hits.map(h=>h.code+': '+h.text).join('; ')}\nLast 60 min: ${describe(summary)}`+
    (advice?`\nLocal model (explains only): ${advice.why}${advice.suggest?`\nSuggestion: ${advice.suggest}`:''}`:'\n(local model unavailable)');
-  this.w.journal(`가드 일시정지 · ${id}`,text);
+  this.w.journal(`Guard pause · ${id}`,text);
   await this.w.feishu(text,{tier:'action',all:true,key:'guard:pause:'+id,source:'crawler-guard',alreadyJournaled:true});
  }
  async adviseOnly(id,summary,now,limits=this.limits(id)){
@@ -202,7 +202,7 @@ class Guard {
   if(advice?.verdict==='pause'){
    const text=`Crawler guard: the local model suggests pausing ${id} (not applied; the fixed rules did not fire).\nLast 60 min: ${describe(summary)}\nWhy: ${advice.why}`+
     (advice.suggest?`\nSuggestion: ${advice.suggest}`:'');
-   this.w.journal(`모델 일시정지 제안 · ${id}`,text);
+   this.w.journal(`Model suggests a pause · ${id}`,text);
    await this.w.feishu(text,{tier:'infra',key:'guard:advise:'+id,source:'crawler-guard',alreadyJournaled:true});
   }
  }
@@ -221,7 +221,7 @@ class Guard {
    }
    delete this.state.pauses[id];this.state.reviews[id]=now;this.w.save();
    this.record({device:id,resumed:true,restored:restored||(ours?'mixed':'changed by a person')});
-   this.w.journal(`가드 재개 · ${id}`,`- 일시정지 종료, 모드 ${restored||(ours?'mixed':'사람이 변경함(그대로 둠)')}`);
+   this.w.journal(`Guard resume · ${id}`,`- The pause is over, mode ${restored||(ours?'mixed':'changed by a person (left as is)')}`);
   }
  }
 
@@ -283,7 +283,7 @@ class Guard {
    const text=`Crawler pre-flight: job "${key}" (${job.ids.size} new request${job.ids.size>1?'s':''}, ${job.sample.operation}) would push phones past the hourly profile cap.\n${lines.join('\n')}\n`+
     'The service cap holds the extra back, so the job will take longer; nothing was changed.';
    this.record({preflight:key,requests:job.ids.size,lines});
-   this.w.journal(`사전 점검 · ${key}`,text);
+   this.w.journal(`Pre-flight check · ${key}`,text);
    await this.w.feishu(text,{tier:'infra',key:'guard:preflight:'+key,source:'crawler-guard',alreadyJournaled:true});
   }
  }
