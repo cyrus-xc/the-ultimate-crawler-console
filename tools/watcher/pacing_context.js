@@ -2,7 +2,17 @@
 // Watcher part: the pacing rules and recent load of one device, for the facts of an incident.
 const fs=require('node:fs'),path=require('node:path');
 const {loadProfile}=require('../../service/pacer');
-const {HOUR,DETECTION}=require('./common');
+const {detectProxyCollisions,loadPhoneProxies}=require('./phone_proxy');
+const {MIN,HOUR,DETECTION}=require('./common');
+
+// One refusal writes several events (the dialog, the failed read, the failed session) within moments: one signal.
+const signals=times=>times.filter((t,i)=>!i||t-times[i-1]>2*MIN).length;
+// Phones that leave through the same exit as this one, by the proxy settings.
+function sharedExit(device){
+ const audit=detectProxyCollisions(loadPhoneProxies()),mine=list=>list.filter(c=>c.devices.includes(device));
+ const ip=mine(audit.hard_collisions),asn=mine(audit.asn_collisions);
+ return {ip_collision:ip.length>0,asn_collision:asn.length>0,peers:[...new Set([...ip,...asn].flatMap(c=>c.devices))].filter(id=>id!==device)};
+}
 
 const methods={
  // Spacing rule and day cap of the device, for the facts.
@@ -22,20 +32,19 @@ const methods={
   const ctx={searchGapMin,dailyCap,countToday:seq.pacing?.count_today??null};
   try{
    const since48=at-48*3600000,since7d=at-7*86400000,since3d=at-3*86400000;
-   let discTrust=0,trust48=0,bypass48=0;
+   const discTrust=[],trust48=[];let bypass48=0;
    if(this.has('events')){
-    const evs=this.db.prepare("SELECT type,created,payload FROM events WHERE created BETWEEN ? AND ? AND type IN ('discovery.failed','device.incident','lease.acquired')").all(since48,at+60000);
-    const sleepSpec=p.sleep?.[device];
-    const inSleep=ts=>{if(!sleepSpec)return false;const d=new Date(ts+8*3600000);const m=d.getUTCHours()*60+d.getUTCMinutes();const toM=t=>{const [h,mi]=t.split(':').map(Number);return h*60+mi;};const a=toM(sleepSpec[0]),b=toM(sleepSpec[1]);return a<b?(m>=a&&m<b):(m>=a||m<b);};
+    const evs=this.db.prepare("SELECT type,created,payload FROM events WHERE created BETWEEN ? AND ? AND type IN ('discovery.failed','device.incident','lease.acquired') ORDER BY created").all(since48,at+60000);
     for(const r of evs){
      let pl={};try{pl=JSON.parse(r.payload||'{}');}catch{}
      if(pl.device_id!==device)continue;
-     if(r.type==='discovery.failed'&&DETECTION.has(pl.code)){discTrust++;trust48++;}
-     else if(r.type==='device.incident'&&pl.kind==='platform_signal'&&DETECTION.has(pl.code))trust48++;
-     else if(r.type==='lease.acquired'&&String(pl.owner||'').startsWith('discovery:')&&inSleep(r.created))bypass48++;
+     if(r.type==='discovery.failed'&&DETECTION.has(pl.code)){discTrust.push(r.created);trust48.push(r.created);}
+     else if(r.type==='device.incident'&&pl.kind==='platform_signal'&&DETECTION.has(pl.code))trust48.push(r.created);
+     else if(r.type==='lease.acquired'&&String(pl.owner||'').startsWith('discovery:')&&this.guard?.asleep(device,r.created))bypass48++;
     }
    }
-   ctx.discoveryTrustSignals48h=discTrust;ctx.trustSignals48h=trust48;ctx.discoveryBypass48h=bypass48;
+   ctx.discoveryTrustSignals48h=signals(discTrust);ctx.trustSignals48h=signals(trust48);ctx.discoveryBypass48h=bypass48;
+   ctx.proxyCollision=sharedExit(device);
    if(this.has('activities')){
     const aRow=this.db.prepare("SELECT count(*) n FROM activities WHERE device_id=? AND state='done' AND kind IN ('follow','dm','post') AND done_at>=?").get(device,since7d);
     ctx.socialActivities7d=Number(aRow?.n??0);

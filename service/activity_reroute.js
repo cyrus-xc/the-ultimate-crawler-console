@@ -24,7 +24,8 @@ function moveOne(activity,row,targets,from,now){
     store.db.prepare("UPDATE activities SET state='expired',done_at=?,result=? WHERE id=?").run(now,JSON.stringify({code:'REROUTED',to}),row.id);
     const next=activity.propose('follow',to,row.payload,{note:`rerouted from ${from}`});
     // An older follow of this creator elsewhere is no new one: leave everything as it was.
-    if(next.device_id!==to||next.created!==now)throw Object.assign(Error('REROUTE_NOT_NEW'),{code:'REROUTE_NOT_NEW'});
+    // The new one is created a moment after `now`; asked for the very same millisecond, no follow ever moved (12-22, 12-23).
+    if(next.device_id!==to||next.created<now)throw Object.assign(Error('REROUTE_NOT_NEW'),{code:'REROUTE_NOT_NEW'});
     return next.id;
    });
   }catch{/* this device may not take it: try the next one */}
@@ -40,7 +41,7 @@ function applyReroutes(activity,now=activity.now()){
   if(!(e?.expires_at>now)||!Array.isArray(e.to)||!e.to.length||activity.running.has(from)||!stillOut(activity,from,now))continue;
   // Once per directive.
   if(store.db.prepare("SELECT 1 FROM events WHERE type='activity.reroute_applied' AND json_extract(payload,'$.device_id')=? AND json_extract(payload,'$.since')=?").get(from,e.since))continue;
-  const targets=e.to.filter(id=>id!==from&&!stillOut(activity,id,now));
+  const targets=e.to.filter(id=>id!==from&&!stillOut(activity,id,now)&&activity.pacer.state(id,now).state!=='standby');
   if(!targets.length)continue;
   const restricted=new Set(store.db.prepare(`SELECT DISTINCT lower(json_extract(payload,'$.user_id')) uid FROM activities WHERE kind IN ('follow','dm') AND state='failed' AND done_at>?
    AND json_extract(result,'$.code') IN (SELECT value FROM json_each(?))`).all(now-7*DAY,JSON.stringify(BAD_TARGET)).map(r=>r.uid));

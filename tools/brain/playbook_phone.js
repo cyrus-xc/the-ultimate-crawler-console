@@ -3,17 +3,18 @@
 // Each has check (read only: may it run?), run, and verify (did it hold? null = cannot tell).
 const fs = require('node:fs');
 const path = require('node:path');
-const { SHELL, exitCommand, assertTap, refuse } = require('./red_lines');
+const { SHELL, exitCommand, assertTap, TAP_REFUSED, refuse } = require('./red_lines');
 const { assertWritable } = require('./live_guard');
 const { expectedExit } = require('../watcher/phone_proxy');
 const { loadPortMap, findUhubctl, OFFLINE_MS, EVENT: USB_EVENT } = require('../../service/usb_power');
+const { uiCode } = require('../../service/failure_codes');
 
 const MIN = 60000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 const OBSERVER_PORT = 'tcp:27043';
 const OWNER = 'brain-playbook';
-const BATTERY_RULES = { stop_pct: 70, start_pct: 50, pause_c: 42, resume_c: 36, pause_min: 60 };
+const BATTERY_RULES = { stop_pct: 70, start_pct: 50, pause_c: 42, resume_c: 36, pause_min: 60, still_full_pct: 80 };
 const fail = (code, extra = {}) => ({ ok: false, code, ...extra });
 const stop = (code) => { throw Object.assign(new Error(code), { code }); };
 
@@ -27,7 +28,7 @@ function inUse(ctx, id) {
 }
 function sameFailureSince(ctx, id, code, since) {
   return ctx.db.prepare("SELECT error FROM attempts WHERE device_id=? AND state='failed' AND finished>?").all(id, since)
-    .some((r) => { try { return JSON.parse(r.error).code === code; } catch { return false; } });
+    .some((r) => { try { const e = JSON.parse(r.error); return uiCode(e) === code || e.code === code; } catch { return false; } });
 }
 
 // Holds the phone while `work` runs. A phone in service is held with a lease; one out of service
@@ -75,7 +76,7 @@ const dismissPopup = {
         adb, serial: device.serial, code, nodes,
         triage: { class: 'harmless_popup', dismiss_label: Array.isArray(target) ? null : target, dismiss_box: Array.isArray(target) ? target : null, reason: 'playbook' },
       });
-      if (done?.guard_blocked) refuse('RED_LINE_AUTH_SCREEN');
+      if (done?.guard_blocked) refuse(TAP_REFUSED[done.guard_blocked] || 'RED_LINE_AUTH_SCREEN');
       if (!done?.dismissed) return fail(done?.action === 'no_safe_target' ? 'POPUP_TARGET_MISSING' : 'SCREEN_UNCHANGED');
       return { ok: true, tapped_label: done.tapped_label || null };
     });
@@ -123,18 +124,26 @@ const usbCycle = {
   verify: connected,
 };
 
-const observers = async (ctx, serial) => (await ctx.adb(serial, ['shell', SHELL.observerList]).catch(() => '')).split('\n').filter((l) => /\bxhs-lab-frida/.test(l)).length;
+// pgrep answers 1 without a word when nothing runs; anything it says is a list that could not be read.
+const observers = async (ctx, serial) => (await ctx.adb(serial, ['shell', SHELL.observerList]).catch((e) => (e.stderr?.trim() ? stop('OBSERVER_LIST_UNREADABLE') : '')))
+  .split('\n').filter((l) => /\bxhs-lab-frida/.test(l)).length;
 const observerForwards = async (ctx, serial) => (await ctx.adb(serial, ['forward', '--list'])).split('\n').map((l) => l.trim().split(/\s+/))
   .filter(([owner, , remote]) => owner === serial && remote === OBSERVER_PORT).map(([, local]) => local);
 const fridaRecycle = {
   params: { serial: 'serial' }, device: (a, ctx) => phoneBySerial(ctx, a.serial).id, max: 3, per_ms: DAY,
   check: ({ serial }, ctx) => (phoneBySerial(ctx, serial).health === 'disconnected' ? 'PHONE_DISCONNECTED' : null),
-  run: ({ serial }, ctx) => withPhone(ctx, phoneBySerial(ctx, serial), async () => {
+  run: ({ serial }, ctx) => withPhone(ctx, phoneBySerial(ctx, serial), async (lease) => {
     const stopped = await observers(ctx, serial);
+    const forwards = await observerForwards(ctx, serial);
+    // The failed item closes its own observer, so there is mostly none. Stopping the App alone only
+    // made the next attach meet a cold start (Redmi 12-23 11:46 and 11:56 KST).
+    if (!stopped && !forwards.length) return fail('NOTHING_TO_RECYCLE');
+    // Without a lease the service may have returned the phone, or be repairing it, since the first look.
+    const phone = phoneBySerial(ctx, serial);
+    if (!lease && ((phone.health === 'ready' && !phone.quarantined) || inUse(ctx, phone.id))) return fail('DEVICE_BUSY');
     await ctx.adb(serial, ['shell', SHELL.appStop]);
     // pkill answers 1 when nothing matched; the count below decides.
     await ctx.adb(serial, ['shell', SHELL.observerStop]).catch(() => {});
-    const forwards = await observerForwards(ctx, serial);
     for (const local of forwards) await ctx.adb(serial, ['forward', '--remove', local]);
     const file = path.join(ctx.runtime, `phone-runtime-${serial.replace(/[^\w.-]/g, '_')}.json`);
     if (fs.existsSync(file)) {
@@ -144,13 +153,21 @@ const fridaRecycle = {
     }
     return await observers(ctx, serial) ? fail('OBSERVER_STILL_RUNNING') : { ok: true, stopped, forwards_removed: forwards.length };
   }),
-  // The next item starts one observer again; two would be the old fault.
-  verify: async ({ serial }, ctx, { code, since }) => !sameFailureSince(ctx, phoneBySerial(ctx, serial).id, code, since) && await observers(ctx, serial) <= 1,
+  // It held when the phone is back in service without the fault. The next item starts one observer
+  // again; two would be the old fault.
+  async verify({ serial }, ctx, { code, since, last }) {
+    const { id, health } = phoneBySerial(ctx, serial);
+    if (sameFailureSince(ctx, id, code, since)) return false;
+    if (health !== 'ready') return last && health === 'unavailable' ? false : null;
+    return await observers(ctx, serial) <= 1;
+  },
 };
 
 // What the app's traffic looks like from outside, against the exit written in config/phone-proxies.json:
 // exit_ip and/or asn (or "exit":{"ip","asn","max_rtt_ms"}). Without them nothing is proven, so nothing passes.
-async function readExit(ctx, serial, expected) {
+// A residential line changes its address and keeps its operator, so a pinned ASN decides alone; an address pinned
+// without one is exact. The operator may also serve the office, so an address of another phone (`taken`) never passes.
+async function readExit(ctx, serial, expected, taken = []) {
   if (!(expected.ip || expected.asn)) return fail('EXIT_EXPECTATION_MISSING');
   const uid = /\buid:(1\d{4})\b/.exec(await ctx.adb(serial, ['shell', SHELL.appUid]).catch(() => ''))?.[1];
   if (!uid) return fail('EXIT_UID_UNKNOWN');
@@ -161,8 +178,9 @@ async function readExit(ctx, serial, expected) {
   if (!seen?.ip) return fail('EXIT_UNREACHABLE');
   const asn = /^AS\d+/.exec(seen.org || '')?.[0] || null;
   const rtt_ms = Math.round(Number(out.slice(cut + 1)) * 1000);
-  if (expected.ip && seen.ip !== expected.ip) return fail('EXIT_IP_MISMATCH');
   if (expected.asn && asn !== expected.asn) return fail('EXIT_ASN_MISMATCH', { asn });
+  if (!expected.asn && seen.ip !== expected.ip) return fail('EXIT_IP_MISMATCH');
+  if (taken.includes(seen.ip)) return fail('EXIT_SHARED');
   if (!Number.isFinite(rtt_ms) || rtt_ms > (expected.max_rtt_ms || 8000)) return fail('EXIT_TOO_SLOW', { rtt_ms });
   return { ok: true, asn, rtt_ms };
 }
@@ -170,7 +188,8 @@ async function proxyHealthy(ctx, serial) {
   const { id } = phoneBySerial(ctx, serial);
   const probe = await ctx.proxyProbe(id);
   if (!probe?.configured) return fail('PROXY_NOT_CONFIGURED');
-  return probe.ok ? readExit(ctx, serial, expectedExit(ctx.proxySpec(id))) : fail(probe.reason || 'PROXY_DOWN');
+  const others = ctx.db.prepare("SELECT id FROM devices WHERE kind='android' AND id<>?").all(id);
+  return probe.ok ? readExit(ctx, serial, expectedExit(ctx.proxySpec(id)), others.map((d) => expectedExit(ctx.proxySpec(d.id)).ip)) : fail(probe.reason || 'PROXY_DOWN');
 }
 const proxyRestart = {
   params: { serial: 'serial' }, device: (a, ctx) => phoneBySerial(ctx, a.serial).id, max: 3, per_ms: DAY,
@@ -201,9 +220,10 @@ function chargeWanted({ level, temp_c, suspended }) {
   return level <= BATTERY_RULES.start_pct && temp_c <= BATTERY_RULES.resume_c && suspended ? 'start' : null;
 }
 async function readBattery(ctx, serial) {
-  const [level, temp, node] = (await ctx.adb(serial, ['shell', SHELL.batteryRead])).trim().split(/\s+/).map(Number);
+  const lines = (await ctx.adb(serial, ['shell', SHELL.batteryRead])).trim().split('\n').map((l) => l.trim());
+  const [level, temp, node] = lines.slice(0, 3).map(Number);
   if (!Number.isInteger(level) || level < 0 || level > 100 || !Number.isInteger(temp) || ![0, 1].includes(node)) stop('BATTERY_UNREADABLE');
-  return { level, temp_c: temp / 10, suspended: node === 1 };
+  return { level, temp_c: temp / 10, suspended: node === 1, status: lines[3] || null };
 }
 const thermalGuard = {
   params: { serial: 'serial' }, device: (a, ctx) => phoneBySerial(ctx, a.serial).id, max: 24, per_ms: DAY,
@@ -222,7 +242,13 @@ const thermalGuard = {
     if (battery.temp_c >= BATTERY_RULES.pause_c && !work?.ok) return fail(work?.code || 'GUARD_UNAVAILABLE', battery);
     return { ok: true, ...battery, charge, work: work?.changed || null };
   },
-  verify: async ({ serial }, ctx) => chargeWanted(await readBattery(ctx, serial)) === null,
+  // The switch alone proves nothing: with it off the OPPO went on running on USB power and stayed at 100% (12-23).
+  async verify({ serial }, ctx, { last }) {
+    const battery = await readBattery(ctx, serial);
+    if (chargeWanted(battery) !== null) return false;
+    const same = battery.temp_c >= BATTERY_RULES.pause_c || (battery.level >= BATTERY_RULES.still_full_pct && battery.status !== 'Discharging');
+    return !same || (last ? false : null);
+  },
 };
 
 module.exports = {

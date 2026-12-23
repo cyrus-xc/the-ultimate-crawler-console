@@ -38,7 +38,10 @@ async function world(t, { answer = 'x' } = {}) {
   const xhs = [{ platform: 'xiaohongshu', operation: 'profile.posts' }];
   for (const id of [OPPO, REDMI, SPARE]) store.register({ id, kind: 'android', serial: id.split(':')[1], capabilities: xhs });
   store.register({ id: DOUYIN, kind: 'web', capabilities: [{ platform: 'douyin', operation: 'post.detail' }] });
-  const pacer = new Pacer(store, loadProfile('human_v1'), { now: clock });
+  const profile = loadProfile('human_v1');
+  profile.android.devices[SPARE] = {};
+  profile.android.sleep[SPARE] = ['03:00', '08:00'];
+  const pacer = new Pacer(store, profile, { now: clock });
   for (const id of [OPPO, REDMI, SPARE]) pacer.row(id, now);
   const closed = [];
   const token = 'fixture-playbook-credential-0000000';
@@ -68,7 +71,7 @@ async function world(t, { answer = 'x' } = {}) {
     if (line === SHELL.appUid) return 'package:com.xingin.xhs uid:10024\n';
     if (line === SHELL.proxyStart) { assert.equal(phone.app, false, 'the app is stopped before the firewall rules change'); if (!phone.startWorks) return 'FAILED'; phone.proxy = true; return 'STARTED_OK uid=10024 pid=9\n'; }
     if (line === redLines.exitCommand('10024')) { if (!phone.exit) throw new Error('timeout'); return JSON.stringify({ ip: phone.exit.ip, org: `${phone.exit.asn} Example` }) + '\n' + phone.rtt; }
-    if (line === SHELL.batteryRead) return [phone.battery.level, phone.battery.temp, phone.battery.suspended].join('\n') + '\n';
+    if (line === SHELL.batteryRead) return [phone.battery.level, phone.battery.temp, phone.battery.suspended, phone.battery.status || (phone.battery.suspended ? 'Discharging' : 'Charging')].join('\n') + '\n';
     if (line === SHELL.chargeStop || line === SHELL.chargeStart) { if (!phone.stuck) phone.battery.suspended = line === SHELL.chargeStop ? 1 : 0; return ''; }
     throw new Error('unexpected ' + args.join(' '));
   };
@@ -140,7 +143,7 @@ test('a proxy whose exit is not the expected one keeps the phone closed, tells a
   f.phones.c7dee0b3.exit = { ip: '198.51.100.1', asn: 'AS64501' };
   await f.later(0); await f.later(16 * MIN);
   assert.deepEqual(f.statuses('phone.proxy_restart_and_verify'), ['still_failing']);
-  assert.equal(f.w.state.alerts[OPPO], 'PROXY_FAIL_CLOSED:EXIT_IP_MISMATCH');
+  assert.equal(f.w.state.alerts[OPPO], 'PROXY_FAIL_CLOSED:EXIT_ASN_MISMATCH');
   assert.equal(f.mode(OPPO).mode, 'off');
   for (let i = 0; i < 20; i++) await f.later(5 * MIN);
   assert.equal(f.sent.filter((m) => m.includes('PROXY_FAIL_CLOSED')).length, 1);
@@ -152,7 +155,7 @@ test('a proxy whose exit is not the expected one keeps the phone closed, tells a
   assert.equal(f.w.state.alerts[OPPO], undefined);
   await f.later(65 * MIN);
   assert.equal(f.mode(OPPO).mode, 'mixed');
-  assert.match(explainAlert('PROXY_FAIL_CLOSED:EXIT_IP_MISMATCH'), /exit could not be proven/);
+  assert.match(explainAlert('PROXY_FAIL_CLOSED:EXIT_ASN_MISMATCH'), /exit could not be proven/);
 });
 
 test('without an expected exit in the config nothing is proven, and a slow or silent exit is not enough', async (t) => {
@@ -175,11 +178,22 @@ test('the expected exit is found where config/phone-proxies.json keeps it: exit_
   assert.equal((await run(live)).ok, true, 'the OPPO entry as committed proves its exit');
   f.phones.c7dee0b3.exit = { ip: '198.51.100.7', asn: 'AS64501' };
   assert.equal((await run(live)).code, 'EXIT_ASN_MISMATCH');
-  assert.equal((await run({ exit_ip: '198.51.100.8', asn: 'AS64501' })).code, 'EXIT_IP_MISMATCH');
+  assert.equal((await run({ exit_ip: '198.51.100.8' })).code, 'EXIT_IP_MISMATCH', 'an address pinned alone is exact');
   const { expectedExit } = require('../tools/watcher/phone_proxy');
   assert.deepEqual(expectedExit({ exit: { ip: '1.2.3.4', asn: 'AS1', max_rtt_ms: 500 } }), { ip: '1.2.3.4', asn: 'AS1', max_rtt_ms: 500 });
   assert.equal(expectedExit({ asn: 17621 }).asn, 'AS17621');
   assert.equal(expectedExit({ exit_ip: 'typo', asn: 'AS1' }).ip, 'typo', 'a wrong entry is a mismatch, never a missing check');
+});
+
+test('a residential line may change its address within the pinned ASN, but never to the exit of another phone', async (t) => {
+  const f = await world(t);
+  const run = async (specs) => { f.w.healer.ctx.proxySpec = (id) => specs[id] || null; return f.run('phone.proxy_restart_and_verify', { serial: 'c7dee0b3' }, 'CASE_' + Math.random().toString(36).slice(2).toUpperCase()); };
+  const pinned = { exit_ip: '198.51.100.8', asn: 'AS64501' };
+  f.phones.c7dee0b3.exit = { ip: '198.51.100.7', asn: 'AS64501' };
+  assert.equal((await run({ [OPPO]: pinned })).ok, true);
+  assert.equal((await run({ [OPPO]: pinned, [REDMI]: { mode: 'direct_wifi', exit_ip: '198.51.100.7', asn: 'AS64501' } })).code, 'EXIT_SHARED', 'the office line of the same operator is a leak past the proxy');
+  f.phones.c7dee0b3.exit = { ip: '198.51.100.8', asn: undefined };
+  assert.equal((await run({ [OPPO]: pinned })).code, 'EXIT_ASN_MISMATCH', 'an answer without an ASN proves nothing');
 });
 
 test('a Redmi brake brings in the standby, moves its follows, and holds collectors only when nobody is ready', async (t) => {
@@ -245,7 +259,7 @@ test('the breaker is asked first, two strikes close a tool, and without the memo
 test('an episode is pending before the action starts, and one that never started leaves no trace', async (t) => {
   const f = await world(t);
   let seen;
-  f.w.healer.ctx.adb = async () => { seen ??= f.statuses('phone.frida_recycle'); return ''; };
+  f.w.healer.ctx.adb = async () => { seen ??= f.statuses('phone.frida_recycle'); return '1 xhs-lab-frida-1'; };
   await f.run('phone.frida_recycle', { serial: 'spare' });
   assert.deepEqual(seen, ['pending']);
   const lease = f.store.externalLease(REDMI, 'person');
@@ -301,6 +315,7 @@ test('red line: no playbook can write a brake, a cap or a speed', async (t) => {
   for (const key of ['brake_until', 'daily_cap', 'caps', 'pace', 'pacing', 'rate', 'gap_s', 'speed_level', 'hourly_limit', 'sleep', 'approved'])
     assert.throws(() => redLines.assertDirective({ a: [{ [key]: 0 }] }), { code: 'RED_LINE_DIRECTIVE' }, key);
   f.brake(REDMI, f.now() + 10 * HOUR);
+  f.phones['7e9c701e'].observers = [1];
   f.store.db.prepare("UPDATE devices SET faults='{\"xiaohongshu\":\"LOGIN_REQUIRED\"}' WHERE id=?").run(OPPO);
   const before = [f.pacing(), f.store.db.prepare('SELECT id,faults,quarantined FROM devices ORDER BY id').all()];
   for (const [tool, args] of [
@@ -358,6 +373,63 @@ test('the observer recycle touches only that phone\'s observer, its forward and 
   assert.deepEqual((await f.w.healer.verifyDue()).map((v) => v.status), ['still_failing'], 'two observers again: the orphan is back');
 });
 
+// Redmi 12-23 11:46 and 11:56 KST: nothing ran, only the App was stopped, and it was remembered as "healed".
+test('a recycle with nothing to stop leaves the App alone and is neither a strike nor a cure', async (t) => {
+  const f = await world(t);
+  const r = await f.run('phone.frida_recycle', { serial: 'spare' }, 'OBSERVER_START_TIMEOUT');
+  assert.deepEqual([r.ok, r.status, r.code], [false, 'refused', 'NOTHING_TO_RECYCLE']);
+  assert.equal(f.phones.spare.app, true);
+  assert.equal(f.episodes('phone.frida_recycle').length, 0);
+  // A list that cannot be read is not "nothing": the phone is left as it is.
+  f.w.healer.ctx.adb = async () => { throw Object.assign(new Error('exit 1'), { stderr: 'su: permission denied\n' }); };
+  assert.equal((await f.run('phone.frida_recycle', { serial: 'spare' }, 'OBSERVER_START_TIMEOUT')).code, 'OBSERVER_LIST_UNREADABLE');
+});
+
+test('the recycle lets go of a phone the service took back meanwhile', async (t) => {
+  for (const back of ['ready', 'repair']) {
+    const f = await world(t);
+    f.phones.spare.observers = [1];
+    f.store.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(SPARE);
+    const adb = f.w.healer.ctx.adb;
+    f.w.healer.ctx.adb = async (...a) => {
+      const out = await adb(...a);
+      if (back === 'ready') f.store.db.prepare("UPDATE devices SET health='ready' WHERE id=?").run(SPARE);
+      else if (!f.store.devices().find((d) => d.id === SPARE).owner) f.store.externalLease(SPARE, 'local:connection-repair', { connectionRepair: true });
+      return out;
+    };
+    assert.equal((await f.run('phone.frida_recycle', { serial: 'spare' })).code, 'DEVICE_BUSY', back);
+    assert.deepEqual([f.phones.spare.app, f.phones.spare.observers], [true, [1]], back);
+  }
+});
+
+test('a recycle held only when the phone is back in service without the fault', async (t) => {
+  for (const [state, expected] of [['unavailable', 'still_failing'], ['disconnected', 'escalated'], ['ready', 'healed']]) {
+    const f = await world(t);
+    f.phones.spare.observers = [1];
+    f.store.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(SPARE);
+    assert.equal((await f.run('phone.frida_recycle', { serial: 'spare' }, 'OBSERVER_START_TIMEOUT')).ok, true);
+    f.store.db.prepare('UPDATE devices SET health=? WHERE id=?').run(state, SPARE);
+    f.pass(3 * MIN);
+    assert.deepEqual(await f.w.healer.verifyDue(), [], `${state}: too early to say`);
+    f.pass(13 * MIN);
+    assert.deepEqual((await f.w.healer.verifyDue()).map((v) => v.status), [expected], state);
+  }
+});
+
+test('the same failure is recognised under the name it is handled by', async (t) => {
+  const f = await world(t);
+  f.phones.spare.observers = [1];
+  assert.equal((await f.run('phone.frida_recycle', { serial: 'spare' }, 'OBSERVER_START_TIMEOUT')).ok, true);
+  f.pass(MIN);
+  f.store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'again', platform: 'xiaohongshu', operation: 'profile.posts', effort: 'full', targets: [{ user_id: CREATOR(9) }] });
+  const claim = f.store.claim();
+  f.pass(1000);
+  f.store.fail(claim, { code: 'CAPTURE_FAILED', scope: 'device', diagnostics: { stage: 'attachment', exception_type: 'ObserverStartTimeout' } });
+  f.store.db.prepare("UPDATE attempts SET device_id=? WHERE state='failed'").run(SPARE);
+  f.pass(2 * MIN);
+  assert.deepEqual((await f.w.healer.verifyDue()).map((v) => v.status), ['still_failing']);
+});
+
 test('a rest only ever grows, and a person\'s own setting stays', async (t) => {
   const f = await world(t);
   const rest = (minutes, device_id = SPARE) => f.run('device.soft_rest', { device_id, minutes, reason: 'TEST_REST' });
@@ -395,6 +467,27 @@ test('charging stays between 50 and 70 %, a hot phone pauses at 42C and only its
   f.phones.spare.stuck = true;
   battery.level = 40;
   assert.equal((await f.run('phone.thermal_charge_guard', { serial: 'spare' })).code, 'CHARGE_SWITCH_REFUSED');
+});
+
+test('a charge stop is judged by the battery and not by the switch', async (t) => {
+  // The OPPO on 12-23: switch off at 100%, the phone goes on running on USB power, still 100% hours later.
+  for (const [name, battery, verdict] of [
+    ['full, and the phone runs on USB power', { level: 100, temp: 209, status: 'Full' }, 'still_failing'],
+    ['full, and it runs on its battery now', { level: 100, temp: 209 }, 'healed'],
+    ['stays where charging stopped', { level: 71, temp: 300, status: 'Not charging' }, 'healed'],
+    ['no cooler', { level: 60, temp: 430 }, 'still_failing'],
+  ]) {
+    await t.test(name, async (t) => {
+      const f = await world(t);
+      Object.assign(f.phones.spare.battery, battery);
+      assert.ok((await f.run('phone.thermal_charge_guard', { serial: 'spare' }, 'BATTERY_CHARGE_RANGE')).ok);
+      assert.equal(f.phones.spare.battery.suspended, 1);
+      f.pass(3 * MIN); await f.w.verifyPlaybooks(f.now());
+      assert.deepEqual(f.statuses('phone.thermal_charge_guard'), ['pending']);
+      f.pass(13 * MIN); await f.w.verifyPlaybooks(f.now());
+      assert.deepEqual(f.statuses('phone.thermal_charge_guard'), [verdict]);
+    });
+  }
 });
 
 test('the battery is looked after when the 5-minute telemetry asks for it, and stale telemetry is ignored', async (t) => {
@@ -475,6 +568,7 @@ test('Qwen may pick the observer recycle for an observer fault, and the phone re
   f.store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'k1', platform: 'xiaohongshu', operation: 'profile.posts', effort: 'full', targets: [{ user_id: CREATOR(9) }] });
   const claim = f.store.claim();
   assert.ok(claim, 'a phone took the item');
+  for (const phone of Object.values(f.phones)) phone.observers = [1];
   f.pass(5000);
   f.store.fail(claim, { code: 'OBSERVER_DETACHED', scope: 'device' });
   const id = f.w.db.prepare("SELECT id FROM devices WHERE health='unavailable'").get().id;

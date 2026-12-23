@@ -8,13 +8,13 @@ class Scheduler {
     this.store=store;this.worker=new LocalWorker(store,adapters,workerOptions);
     this.pollMs=pollMs;this.onError=onError;this.timer=null;this.closing=false;
   }
-  tick(){if(this.closing)return 0;this.store.expire();return this.worker.dispatch();}
+  tick(){if(this.closing)return 0;this.store.expire();this.store.awake=Date.now();return this.worker.dispatch();}
   start(){
     if(this.closing)throw new Error('SCHEDULER_CLOSED');
     if(this.timer)return this;
     const wake=()=>{try{this.tick();}catch(error){this.lastError=error.code||'SCHEDULER_FAILED';this.onError(error);}};
     this.timer=setInterval(wake,this.pollMs);wake();return this;
   }
-  async close(){this.closing=true;clearInterval(this.timer);this.timer=null;await this.worker.close();}
+  async close(){this.closing=true;clearInterval(this.timer);this.timer=null;this.store.awake=undefined;await this.worker.close();}
 }
 module.exports={Scheduler};

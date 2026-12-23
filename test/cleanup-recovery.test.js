@@ -38,6 +38,26 @@ test('each failure doubles the durable delay to 24 hours, repeated capped attemp
  f.store.quarantine(f.id,'DEVICE_COMMAND_CANCELLED');assert.equal(f.view().next_retry_at,due+5000);
  assert.deepEqual(f.view().history.map(r=>r.type),['device.quarantined']);
 });
+test('a phone that comes back is tried at once, and one that stays and keeps failing is not tried more often',async t=>{
+ let code='PHONE_FORWARD_ACTIVE';
+ const f=fixture(t,{verifyIdle:async()=>{if(code)throw Object.assign(Error(),{code});}});f.store.quarantine(f.id,'ADB_COMMAND_TIMEOUT');
+ for(let n=0;n<10;n++){f.at(f.view().next_retry_at);await f.tick();}
+ const away=f.view().next_retry_at,back=away-3600000;assert.equal(f.view().history[0].attempt,10);
+ f.inventory.snapshot.set('TEST',{serial:'TEST',state:'device'});f.at(back);await f.tick();
+ assert.equal(f.view().next_retry_at,back+5000);
+ f.at(back+5000);await f.tick();assert.equal(f.view().history[0].attempt,1);assert.equal(f.view().next_retry_at,back+15000);
+ f.at(back+15000);await f.tick();assert.equal(f.view().next_retry_at,back+35000,'it waits longer again');
+ code=null;f.at(back+35000);await f.tick();assert.equal(f.device().quarantined,0);
+ f.at(back+90000);f.store.quarantine(f.id,'ADB_COMMAND_TIMEOUT');assert.equal(f.view().next_retry_at,back+95000,'a new isolation later has its own five seconds');
+});
+test('the adapter clears up under the lease of the repair, only for an isolated phone, and the idle proof has the last word',async t=>{
+ const f=fixture(t),seen=[];f.inventory.snapshot.set('TEST',{serial:'TEST',state:'device'});
+ f.recovery.finishCleanup=async(id,lease)=>{seen.push([id,f.store.assertLease(lease).owner]);throw Object.assign(Error(),{code:'RUNTIME_CLEANUP_FAILED'});};
+ f.recovery.verifyIdle=async()=>{seen.push('idle?');};
+ await f.recovery.repair(f.id);assert.deepEqual(seen,[],'a phone in service is not touched');
+ f.store.quarantine(f.id,'RUNTIME_CLEANUP_FAILED');f.at(6000);await f.tick();
+ assert.deepEqual(seen,[[f.id,'local:connection-repair'],'idle?']);assert.equal(f.device().quarantined,0);
+});
 test('restart preserves the pending retry, and a new isolation resets it to five seconds',async t=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'phone-retry-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
  const file=path.join(root,'queue.db'),f=fixture(t,{file});f.store.quarantine(f.id,'ADB_COMMAND_TIMEOUT');f.at(6000);await f.tick();
@@ -119,4 +139,30 @@ test('service startup schedules persisted cleanup recovery and shutdown releases
  assert.equal(service.store.devices()[0].quarantined,0);
  assert.equal(service.store.events(null).filter(e=>e.type==='device.connection_verified').length,1);
  await service.close();assert.equal(fs.existsSync(path.join(locks,'.worker.lock')),false);
+});
+
+// 12-23 11:46 and 11:56 KST: the watcher's own root command had just ended, Magisk's log helper still quoted
+// it, and the repair refused the free Redmi. Lines as both phones print them.
+const MAGISK=(provider,command)=>`app_process                 app_process /system/bin com.android.commands.content.Content call --uri content://${provider} --user 0 --method log --extra from.uid:i:2000 --extra to.uid:i:0 --extra pid:i:21957 --extra policy:i:2 --extra command:s:${command} --extra notify:b:true`;
+const SERVER='xhs-lab-frida-16.7.19       xhs-lab-frida-16.7.19 -l 127.0.0.1:27043 -P --policy-softener=internal';
+const idleCode=async lines=>verifyPhoneIdle('PHONE',{run:async(_exe,args)=>({stdout:args[2]==='get-state'?'device':args[2]==='forward'?'':['NAME                        ARGS',...lines].join('\n')})}).then(()=>null,e=>e.code);
+test('a process is judged by what it runs, never by words it only quotes',async()=>{
+ for(const line of [
+  MAGISK('io.github.vvb2060.magisk.provider','/system/bin/sh -c pgrep -l ^xhs-lab-frida- --extra legacy_cmd:b:false'),
+  MAGISK('com.topjohnwu.magisk.provider','pgrep -l ^xhs-lab-frida-'),
+  MAGISK('com.topjohnwu.magisk.provider','input tap 100 200'),
+  "sh                          sh -c su -c 'ps -A -o NAME,ARGS'",'su                          su --mount-master','su                          su -c ps -A -o NAME,ARGS',
+  'busybox                     busybox sh /data/adb/modules/xiaocaiye/service.sh','sh                          sh /data/adb/modules/zygisk_lsposed/daemon --force',
+  'sing-box                    sing-box run -c /data/adb/xhs-proxy/config.json','logcat                      logcat -s frida-server input','[kworker/0:1-input]         [kworker/0:1-input]',
+  'com.sohu.inputmethod.sogou  com.sohu.inputmethod.sogou','system_server               system_server','app_process                 app_process',
+ ])assert.equal(await idleCode([line]),null,line);
+ for(const line of [SERVER,'frida-server                frida-server -D','sh                          sh -c /data/local/tmp/xhs-lab-frida-16.7.19 -l 127.0.0.1:27043 &'])
+  assert.equal(await idleCode([line]),'PHONE_OBSERVER_ACTIVE',line);
+ for(const line of [
+  'app_process                 app_process /system/bin com.android.commands.input.Input tap 1 1','app_process64               app_process64 -Xnoimage-dex2oat /system/bin com.android.commands.uiautomator.Launcher dump',
+  'sh                          sh /system/bin/input swipe 1 2 3 4 300','cmd                         cmd input tap 1 1','input                       input keyevent 4',
+  "sh                          sh -c input tap 1 1",'su                          su -c input tap 1 1',"sh                          sh -c sleep 1; input keyevent 4",'toybox                      toybox nohup input tap 1 1',
+ ])assert.equal(await idleCode([line]),'PHONE_INPUT_ACTIVE',line);
+ // A quoted command hides nothing real that runs next to it.
+ assert.equal(await idleCode([MAGISK('com.topjohnwu.magisk.provider','pgrep -l ^xhs-lab-frida-'),SERVER]),'PHONE_OBSERVER_ACTIVE');
 });

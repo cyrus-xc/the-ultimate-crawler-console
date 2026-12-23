@@ -201,6 +201,21 @@ test('live probe overrides static config, falls back cleanly on probe failure, a
   assert.equal(normalizeAsn('17621'), 'AS17621');
 });
 
+test('a new address in the pinned ASN is no drift, a pinned address alone is exact, and an answer without an ASN proves no pin', async () => {
+  const audit = (spec, live) => auditFleetProxyIsolation({ 'android:p1': { serial: 'p1', host: 'n1.example.net', port: 10001, ...spec } }, { resolveExit: async () => ({ ok: true, ...live }) });
+  const codes = async (spec, live) => (await audit(spec, live)).warnings.map((w) => w.code);
+  const both = { exit_ip: '203.0.113.1', asn: 'AS100' };
+  assert.deepEqual(await codes(both, { ip: '203.0.113.9', org: 'AS100 Operator' }), []);
+  assert.deepEqual(await codes(both, { ip: '203.0.113.9', org: 'AS200 Other' }), ['PROXY_EXIT_DRIFT']);
+  assert.deepEqual(await codes(both, { ip: '203.0.113.9' }), ['PROXY_EXIT_DRIFT']);
+  assert.deepEqual(await codes(both, { ip: '203.0.113.1' }), []);
+  assert.deepEqual(await codes({ exit_ip: '203.0.113.1' }, { ip: '203.0.113.9', org: 'AS100 Operator' }), ['PROXY_EXIT_DRIFT']);
+  assert.deepEqual(await codes({ asn: 'AS100' }, { ip: '203.0.113.9', org: 'AS100 Operator' }), []);
+  assert.deepEqual(await codes({ asn: 'AS100' }, { ip: '203.0.113.9' }), ['PROXY_EXIT_UNVERIFIED']);
+  const rotated = await auditFleetProxyIsolation({ 'android:p1': { serial: 'p1', host: 'a.example.net', port: 1, asn: 'AS100' }, 'android:p2': { serial: 'p2', host: 'b.example.net', port: 1, asn: 'AS100' } }, { resolveExit: async () => ({ ok: true, ip: '203.0.113.9', org: 'AS100 Operator' }) });
+  assert.deepEqual(rotated.hard_collisions.map((c) => [c.subtype, c.devices]), [['exit_ip', ['android:p1', 'android:p2']]], 'two lines that rotated onto one address collide');
+});
+
 test('existing config/phone-proxies.json OPPO entry stays backward compatible with zero secrets', async () => {
   const realFile = path.join(__dirname, '..', 'config', 'phone-proxies.json');
   const raw = fs.readFileSync(realFile, 'utf8');

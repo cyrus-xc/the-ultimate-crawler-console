@@ -46,8 +46,9 @@ const SAVE_STATUS=new Set(['wechat_saved','wechat_saved_pending']);
 const NO_RESPONSE_MS=3*DAY;
 // A creator whose follow or DM ended on one of these is left alone by that device
 // for a week: follow #185 failed on OPPO and 89 min later #188 was approved for the
-// same creator on the same phone (12-22).
-const TARGET_QUARANTINE_MS=7*DAY,TARGET_QUARANTINE_CODES=['TARGET_ACCOUNT_RESTRICTED','XHS_ACCESS_RESTRICTED'];
+// same creator on the same phone (12-22). One that got our account restricted is left
+// alone by every account: it could take the phones out one after another.
+const TARGET_QUARANTINE_MS=7*DAY;
 // An approved activity that still has not run after this long is reported once.
 const STALE_APPROVED_MS=72*HOUR,STALE_CHECK_MS=10*MIN;
 // A phone that was out (brake, restriction) had no chance to do its approved work:
@@ -101,8 +102,8 @@ class WebActivity {
  }
  // Creators this device leaves alone (see TARGET_QUARANTINE_MS), by user_id.
  quarantinedTargets(deviceId,now=this.now()){
-  return new Set(this.store.db.prepare(`SELECT DISTINCT lower(json_extract(payload,'$.user_id')) uid FROM activities WHERE device_id=? AND kind IN ('follow','dm') AND state='failed'
-   AND done_at>? AND json_extract(result,'$.code') IN (SELECT value FROM json_each(?))`).all(deviceId,now-TARGET_QUARANTINE_MS,JSON.stringify(TARGET_QUARANTINE_CODES)).map(r=>r.uid));
+  return new Set(this.store.db.prepare(`SELECT DISTINCT lower(json_extract(payload,'$.user_id')) uid FROM activities WHERE kind IN ('follow','dm') AND state='failed' AND done_at>?
+   AND (json_extract(result,'$.code')='XHS_ACCESS_RESTRICTED' OR device_id=? AND json_extract(result,'$.code')='TARGET_ACCOUNT_RESTRICTED')`).all(now-TARGET_QUARANTINE_MS,deviceId).map(r=>r.uid));
  }
  // When this device was last let back in after `since`: the end of its brake, or
  // the recovery that cleared its XHS fault. 0: it was not out.
@@ -214,8 +215,11 @@ class WebActivity {
    if(!payload.reply)barred();
    // A creator who stayed silent after our last message gets nothing more.
    if(this.silent(payload.user_id))throw problem('DM_NO_RESPONSE',409);
-   // One opening message per creator, ever; replies come through reply().
-   const seen=!payload.reply&&this.store.db.prepare(`SELECT id FROM activities WHERE kind='dm' AND json_extract(payload,'$.user_id')=? AND json_extract(payload,'$.reply') IS NULL AND state NOT IN ('failed','expired','rejected')`).get(payload.user_id);
+   // One opening message per creator, ever; replies come through reply(). One that may
+   // have gone out counts for the other accounts: only its own phone finds it in the chat.
+   const seen=!payload.reply&&this.store.db.prepare(`SELECT id,state FROM activities WHERE kind='dm' AND json_extract(payload,'$.user_id')=? AND json_extract(payload,'$.reply') IS NULL
+    AND (state NOT IN ('failed','expired','rejected') OR state='failed' AND device_id<>? AND json_extract(result,'$.code')='DM_SEND_UNCONFIRMED') ORDER BY state='failed' LIMIT 1`).get(payload.user_id,deviceId);
+   if(seen?.state==='failed')throw problem('DM_MAYBE_SENT',409);
    if(seen)return this.get(seen.id);
   }
   if(kind==='follow'){

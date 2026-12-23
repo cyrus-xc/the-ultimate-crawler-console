@@ -108,3 +108,30 @@ test('an opened comment composer is closed without typing and recorded',async()=
  assert.equal(await nav.comments(),false);
  assert.deepEqual(commands,[['tap','评论 3'],['input','keyevent','4']]);assert.deepEqual(incidents,['comment_composer_closed']);
 });
+
+// Two observers on one App at a time crash XHS (hooks removed and installed again while it runs).
+function slowExit(start){
+ const live=[],starts=[];
+ const spawnProcess=()=>{
+  assert.equal(live.length,0,'no second observer while the first is still there');
+  const child=new EventEmitter();child.stdout=new PassThrough();live.push(child);starts.push(child);
+  child.stdin=new Writable({write(_d,_e,done){done();}});
+  child.kill=signal=>{if(signal==='SIGTERM')setTimeout(()=>{live.length=0;child.emit('close',null);},40);return true;};
+  const message=start(starts.length);if(message)setImmediate(()=>child.stdout.write(JSON.stringify(message)+'\n'));
+  return child;
+ };
+ return {live,starts,host:new ObserverHost({python:'py',contractPath:'c.json',spawnProcess,startTimeoutMs:60})};
+}
+test('a hung or refused start is reported once that observer is gone, and the next start waits for it',async()=>{
+ const hung=slowExit(n=>n===1?null:{event:'host_ready'});
+ await assert.rejects(hung.host.start('127.0.0.1:1',1),e=>e.code==='CAPTURE_FAILED'&&e.diagnostics.exception_type==='ObserverStartTimeout');
+ assert.equal(hung.live.length,0,'its process had ended');
+ await hung.host.start('127.0.0.1:1',2);assert.equal(hung.starts.length,2);await hung.host.close();
+ const refused=slowExit(()=>({event:'error',code:'CAPTURE_FAILED',diagnostics:{stage:'attachment',exception_type:'TransportError'}}));
+ await assert.rejects(refused.host.start('127.0.0.1:1',1),{code:'CAPTURE_FAILED'});assert.equal(refused.live.length,0);
+});
+test('closing an observer that someone else is already ending waits for the same exit',async()=>{
+ const f=slowExit(()=>({event:'host_ready'}));await f.host.start('127.0.0.1:1',1);
+ f.host.kill();await f.host.close();
+ assert.equal(f.live.length,0);
+});

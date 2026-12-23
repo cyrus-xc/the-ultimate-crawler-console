@@ -6,7 +6,7 @@
 //   3 no database schema change and no deploy (nothing below can reach either)
 //   4 no message or post, and no activity approval
 //   5 no `adb kill-server`; one phone at a time, by serial
-const { SAFE_DISMISS_RE, isSafeDismissLabel, hasAuthOrRiskNode, parseDismissBox } = require('../watcher/vision_triage');
+const { isSafeDismissLabel, tapBlock, parseDismissBox } = require('../watcher/vision_triage');
 
 const refuse = (code, detail = '') => { throw Object.assign(new Error(detail ? `${code}: ${detail}` : code), { code, redLine: true }); };
 
@@ -19,7 +19,7 @@ const SHELL = Object.freeze({
   appStop: 'am force-stop com.xingin.xhs',
   appUid: 'pm list packages -U com.xingin.xhs',
   proxyStart: "su -c /data/adb/xhs-proxy/start.sh",
-  batteryRead: `su -c 'cat ${BATTERY}/capacity ${BATTERY}/temp ${BATTERY}/input_suspend'`,
+  batteryRead: `su -c 'cat ${BATTERY}/capacity ${BATTERY}/temp ${BATTERY}/input_suspend ${BATTERY}/status'`,
   chargeStop: `su -c 'echo 1 > ${BATTERY}/input_suspend'`,
   chargeStart: `su -c 'echo 0 > ${BATTERY}/input_suspend'`,
 });
@@ -63,12 +63,13 @@ function assertDirective(value) {
   }
 }
 
-const safeLabel = (label) => typeof label === 'string' && isSafeDismissLabel(label) && SAFE_DISMISS_RE.test(label.trim());
+const safeLabel = (label) => typeof label === 'string' && isSafeDismissLabel(label);
+const TAP_REFUSED = { screen_unreadable: 'RED_LINE_SCREEN_UNREADABLE', auth_or_risk_node: 'RED_LINE_AUTH_SCREEN' };
 // A tap needs a readable screen with no login or risk text on it, and a known close label or a point.
 function assertTap(nodes, target) {
-  if (!Array.isArray(nodes) || !nodes.length) refuse('RED_LINE_SCREEN_UNREADABLE');
-  if (hasAuthOrRiskNode(nodes)) refuse('RED_LINE_AUTH_SCREEN');
+  const barred = tapBlock(nodes);
+  if (barred) refuse(TAP_REFUSED[barred]);
   if (!(Array.isArray(target) ? parseDismissBox(target) : safeLabel(target))) refuse('RED_LINE_TAP_TARGET');
 }
 
-module.exports = { SHELL, exitCommand, SERIAL, assertAdb, assertServiceCall, assertDirective, assertTap, safeLabel, refuse };
+module.exports = { SHELL, exitCommand, SERIAL, assertAdb, assertServiceCall, assertDirective, assertTap, safeLabel, TAP_REFUSED, refuse };

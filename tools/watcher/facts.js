@@ -42,6 +42,7 @@ const GLOSSARY={
  OBSERVER_START_TIMEOUT:'The local Frida observer host timed out during attachment: our side, not a platform signal.',
  OBSERVER_ATTACH_FAILED:'The local Frida observer failed to attach to the XHS App process: our side, not a platform signal.',
  OBSERVER_DETACHED:'Our screen observer stopped: our side.',
+ OBSERVER_LINK_LOST:'The link to our screen observer was cut (USB, or our own process on this computer) while the App kept running: our side, not a platform signal.',
  CLIPBOARD_PORT_BUSY:'The host clipboard helper port was temporarily busy: our side, not a platform signal.',
  RATE_LIMITED:'The platform rate-limited requests on this device; back off instead of retrying immediately.',
  PLATFORM_RATE_LIMITED:'The platform rate-limited requests on this device; back off instead of retrying immediately.',

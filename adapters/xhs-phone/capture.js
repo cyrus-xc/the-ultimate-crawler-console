@@ -52,14 +52,19 @@ async function captureResponse({python,contractPath,endpoint,pid,operation,value
 class ObserverHost {
  constructor({python,contractPath,spawnProcess=spawn,startTimeoutMs=20000}={}){
   this.python=python;this.contractPath=contractPath;this.spawnProcess=spawnProcess;this.startTimeoutMs=startTimeoutMs;
-  this.child=null;this.key=null;this.handler=null;this.busy=false;
+  this.child=null;this.key=null;this.handler=null;this.busy=false;this.leaving=null;
  }
  alive(endpoint,pid){return !!this.child&&!this.child.exited&&this.key===`${endpoint}#${pid}`;}
+ // Resolves when the observer process is gone, also for a caller that comes after
+ // the one that ended it: two of them on one App at a time is the overlap of
+ // removing and installing hooks that crashed XHS.
  kill(){
   const child=this.child;this.child=null;this.key=null;this.handler=null;
-  if(!child||child.exited)return child?.closed||Promise.resolve();
-  child.kill('SIGTERM');const timer=setTimeout(()=>child.kill('SIGKILL'),2000);
-  return child.closed.finally(()=>clearTimeout(timer));
+  if(child&&!child.exited){
+   child.kill('SIGTERM');const timer=setTimeout(()=>child.kill('SIGKILL'),2000);
+   const gone=this.leaving=child.closed.finally(()=>{clearTimeout(timer);if(this.leaving===gone)this.leaving=null;});
+  }
+  return this.leaving||Promise.resolve();
  }
  async close(){await this.kill();}
  async start(endpoint,pid){
@@ -80,13 +85,13 @@ class ObserverHost {
   child.closed.then(()=>{if(this.child===child)this.handler?.({event:'__closed__'});});
   this.child=child;this.key=`${endpoint}#${pid}`;
   await new Promise((resolve,reject)=>{
-   const timer=setTimeout(()=>{this.handler=null;this.kill();reject(Object.assign(error('CAPTURE_FAILED'),{diagnostics:{exception_type:'ObserverStartTimeout',stage:'attachment'}}));},this.startTimeoutMs);
+   const timer=setTimeout(()=>{this.kill().then(()=>reject(Object.assign(error('CAPTURE_FAILED'),{diagnostics:{exception_type:'ObserverStartTimeout',stage:'attachment'}})));},this.startTimeoutMs);
    this.handler=message=>{
     clearTimeout(timer);this.handler=null;
     if(message.event==='host_ready')return resolve();
     const failure=error(message.event==='error'&&/^[A-Z][A-Z0-9_]{1,100}$/.test(message.code||'')?message.code:'CAPTURE_FAILED');
     failure.diagnostics=message.diagnostics||{exception_type:'ObserverStartFailed',stage:'attachment'};
-    this.kill();reject(failure);
+    this.kill().then(()=>reject(failure));
    };
   });
  }

@@ -81,7 +81,7 @@ test('3. vision_triage actively taps safe dismiss_label node, supports icon-X bo
     serial: '7e9c701e',
     ui: async () => screen,
     tap: async n => { taps.push(n.text); screen = after; },
-    shell: async (...args) => { taps.push(args.join(' ')); screen = after; },
+    shell: async (...args) => { if (args[0] === 'wm') return 'Physical size: 1080x2340\n'; taps.push(args.join(' ')); screen = after; },
     wait: async () => {},
   };
   const r1 = await vt.dismissPhonePopupWithVision({
@@ -111,7 +111,7 @@ test('3. vision_triage actively taps safe dismiss_label node, supports icon-X bo
   });
   assert.equal(r2.dismissed, true);
   assert.equal(r2.action, 'tap_box');
-  assert.match(taps[0], /^input tap \d+ \d+$/);
+  assert.deepEqual(taps, ['input tap 918 468'], 'on the scale of the screen: the only node ends at 940x1400');
 
   let visionCalled = false;
   taps.length = 0;
@@ -130,6 +130,35 @@ test('3. vision_triage actively taps safe dismiss_label node, supports icon-X bo
   assert.equal(visionCalled, false);
   assert.equal(taps.length, 0);
   fs.rmSync(tmpLog, { force: true });
+});
+
+// The model proposes, these guards decide. Each case ends without a tap, whatever the model answered.
+test('3b. no tap by a model answer on risk wording, on a screen that cannot be read, on one that changed, or on a button that is no close button', async () => {
+  const answer = { class: 'harmless_popup', dismiss_label: 'Got it', dismiss_box: [0.5, 0.5], reason: 'popup' };
+  const button = mkNode('Got it', { center: [540, 1500] });
+  const run = async (screens, over = {}, size = 'Physical size: 1080x2340') => {
+    const taps = [], list = [...screens];
+    const adb = { serial: 's', ui: async () => (list.length > 1 ? list.shift() : list[0]), tap: async (n) => taps.push(n.text), shell: async (...a) => (a[0] === 'wm' ? size : taps.push(a.join(' '))), wait: async () => {} };
+    const done = await vt.dismissPhonePopupWithVision({ adb, code: 'UI_BLOCKED_BY_OVERLAY', pngBuffer: Buffer.alloc(2048, 1), waitMs: 0, askVision: async () => JSON.stringify({ ...answer, ...over }) });
+    assert.deepEqual([taps, done.dismissed], [[], false], JSON.stringify(screens).slice(0, 200));
+    return done;
+  };
+  // What XHS shows when it refuses us stops the phone as well: the model is not even asked.
+  for (const text of ['操作过于频繁，请稍后再试', '你的账号存在异常', '访问已被限制', '检测到异常访问', '请拖动下方滑块完成拼图', 'Verification required',
+    'Your account has been restricted', 'Security verification', 'Unusual access detected', 'Access restricted'])
+    assert.equal((await run([[mkNode(text, { clickable: 'false' }), button]])).class, 'security_captcha', text);
+  // Said about the account on screen, or inside a long text: no tap, but no stop of the phone either.
+  for (const text of ['该账号存在异常', '该账号因违反社区规范被禁言', '你发布的笔记违反社区规范', 'x'.repeat(130) + ' 请先登录后再试'])
+    assert.deepEqual(Object.values(await run([[mkNode(text, { clickable: 'false' }), button]])).filter((x) => ['harmless_popup', 'auth_or_risk_node'].includes(x)).length, 2, text);
+  assert.equal((await run([[]])).guard_blocked, 'screen_unreadable');
+  assert.equal((await run([[mkNode('Promo', { clickable: 'false' }), button], [mkNode('安全验证', { clickable: 'false' }), button]])).guard_blocked, 'auth_or_risk_node', 'it changed while the model was thinking');
+  for (const label of ['确定', '删除', '发送', '关注', 'Confirm', 'Send', 'Follow']) {
+    const screen = [mkNode('Notice', { clickable: 'false', center: [540, 900] }), mkNode(label)];
+    await run([screen], { dismiss_label: label, dismiss_box: null });
+    await run([screen], { dismiss_label: null, dismiss_box: [0.5, 0.513] });
+  }
+  assert.equal((await run([[mkNode('Notice', { clickable: 'false' })]], { dismiss_label: null, dismiss_box: [0.85, 0.2] }, 'error')).action, 'no_safe_target', 'the size of the screen is not known');
+  assert.ok(vt.isSafeDismissLabel("Don't show again.") && vt.isSafeDismissLabel('以后再说'));
 });
 
 test('4. social.js follow() invokes Vision fallback when an unknown popup blocks FOLLOW_UNCONFIRMED', async () => {

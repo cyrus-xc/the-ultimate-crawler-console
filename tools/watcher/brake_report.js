@@ -2,6 +2,7 @@
 // Read-only daily-summary facts about work that is waiting: devices inside an
 // active platform brake, and approved activities (follow/DM/post) that cannot
 // run or have waited over a day. Counts only; no payloads or account names.
+const {heldUntil}=require('../../service/charge_hold');
 const HOUR=3600000,STALE_AFTER=24*HOUR;
 const has=(db,table)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
 
@@ -32,8 +33,9 @@ function stalledActivities(db,now,blockedBy=new Map()){
 
 function brakeReport(db,now,{devices=[],faulted=new Set(),nameOf}={}){
  const braked=brakedDevices(db,now,nameOf),blocked=new Map();
- for(const d of devices)if(d.quarantined)blocked.set(d.id,'quarantined');else if(faulted.has(d.id))blocked.set(d.id,'fault');else if(d.health!=='ready')blocked.set(d.id,'unavailable');
- for(const b of braked)blocked.set(b.device_id,'brake');
+ for(const d of devices)if(d.quarantined)blocked.set(d.id,'quarantined');else if(faulted.has(d.id))blocked.set(d.id,'fault');else if(d.health!=='ready')blocked.set(d.id,heldUntil(db,d.id,now)?'charge_hold':'unavailable');
+ // A brake ends by itself. What needs a person is named first.
+ for(const b of braked)if(!blocked.has(b.device_id))blocked.set(b.device_id,'brake');
  return {braked_devices:braked,stalled_approved_activities:stalledActivities(db,now,blocked)};
 }
 module.exports={brakedDevices,stalledActivities,brakeReport};

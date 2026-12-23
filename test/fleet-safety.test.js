@@ -68,6 +68,21 @@ test('a real restriction of our account: the phone takes no proposals, then stil
  assert.equal(f.activity.propose('follow',OPPO,{user_id:OTHER}).state,'approved');
  assert.throws(()=>f.activity.propose('follow',OPPO,{user_id:TERRY}),{code:'ACTIVITY_TARGET_QUARANTINED'});
 });
+test('one creator never takes two accounts out, and never gets the opening message from two',async t=>{
+ const f=fixture(t,{fail:{code:'XHS_ACCESS_RESTRICTED',scope:'platform'}});
+ f.activity.propose('follow',OPPO,{user_id:TERRY});f.activity.tick();await f.settle();
+ assert.throws(()=>f.activity.propose('follow',REDMI,{user_id:TERRY}),{code:'ACTIVITY_TARGET_QUARANTINED'});
+ assert.equal(f.activity.propose('follow',REDMI,{user_id:OTHER}).state,'approved');
+ clearPhone(f,OPPO);
+ const dm=id=>f.activity.propose('dm',id,{user_id:OTHER,message:'你好'});
+ const failed=code=>f.store.db.prepare("UPDATE activities SET state='failed',done_at=?,result=? WHERE kind='dm' AND state='proposed'").run(f.now(),JSON.stringify({code}));
+ dm(OPPO);failed('USER_AMBIGUOUS');
+ assert.equal(dm(REDMI).device_id,REDMI,'it was never sent: another account may');
+ failed('DM_SEND_UNCONFIRMED');
+ assert.throws(()=>dm(OPPO),{code:'DM_MAYBE_SENT',status:409});
+ const again=dm(REDMI);assert.equal(again.state,'proposed','the phone that may have sent it looks in the chat first');
+ assert.equal(dm(OPPO).id,again.id,'and while that waits there is one message, as before');
+});
 test('a row approved before this fix (#188) is never picked once the phone is back; the next creator is',async t=>{
  const f=fixture(t,{fail:{code:'XHS_ACCESS_RESTRICTED',scope:'platform'}});
  f.activity.propose('follow',OPPO,{user_id:TERRY});f.activity.tick();await f.settle();

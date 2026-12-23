@@ -51,6 +51,18 @@ test('cleanup retains ownership and reports genuine ADB read failures',async t=>
  assert.ok(runtime.ownedServer);
 });
 
+test('a forward counts as removed when adb no longer lists it, and only then',async t=>{
+ for(const [listed,removed] of [['',true],['CLEANUP_PHONE tcp:41000 tcp:27043',false],[null,false]]){
+  const runtime=new PhoneRuntime({serial:'CLEANUP_PHONE',command:async args=>{
+   if(args[1]==='--remove')throw Object.assign(Error(),{code:'ADB_COMMAND_FAILED'});
+   assert.deepEqual(args,['forward','--list']);if(listed===null)throw Object.assign(Error(),{code:'ADB_COMMAND_FAILED'});return listed;
+  }},{binary:__filename,sha256:'0'.repeat(64),contract:{package:'com.xingin.xhs',version:'9.51.0'}});
+  runtime.forward=41000;
+  if(removed){await runtime.close();assert.equal(runtime.forward,null);}
+  else{await assert.rejects(runtime.close(),{code:'RUNTIME_CLEANUP_FAILED'});assert.equal(runtime.forward,41000);}
+ }
+});
+
 test('cleanup accepts a failed kill only after confirming the owned process exited',async t=>{
  const {runtime}=fixture(t,{exitAfterKill:true,killFails:true});
  await runtime.close();assert.equal(runtime.ownedServer,null);

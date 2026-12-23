@@ -146,6 +146,8 @@ test('daily summary lists braked devices and stalled approved activities; the mo
   assert.deepEqual(snap.braked_devices, [{ device_id: REDMI, name: 'Redmi', reason: 'XHS_NOTE_IDS_ALTERED', brake_until: new Date(until).toISOString(), repeat: true, hours_remaining: 10.5 }]);
   assert.deepEqual(snap.stalled_approved_activities, { total: 3, by_device: { [REDMI]: { total: 3, blocked_by: 'brake', by_kind: { dm: 2, follow: 1 }, oldest_wait_hours: 50 } } }, 'a fresh approval on a working device is not stalled');
   assert.doesNotMatch(JSON.stringify(snap), /private-name/);
+  const isolated = require('../tools/watcher/brake_report').brakeReport(f.store.db, NOW, { devices: [{ id: REDMI, health: 'ready', quarantined: 1 }] });
+  assert.equal(isolated.stalled_approved_activities.by_device[REDMI].blocked_by, 'quarantined', 'the brake ends by itself, this does not');
   assert.equal(await w.ask('s', 'u'), 'ok');
   assert.equal(calls[0].headers['X-LLM-Lane'], 'batch');
 });

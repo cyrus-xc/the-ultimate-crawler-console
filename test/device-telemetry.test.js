@@ -1,15 +1,16 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path');
-const {collect,parseProbe,parseThermal,writeAtomic}=require('../tools/watcher/device_telemetry');
+const {collect,parseProbe,parseThermal,warningsOf,writeAtomic}=require('../tools/watcher/device_telemetry');
 const {readTelemetry,STALE_MS}=require('../service/device_telemetry_view');
 const {Store}=require('../service/store'),{createServer}=require('../service/server');
 const NOW=Date.parse('2026-12-22T03:00:00Z');
 const temp=t=>{const dir=fs.mkdtempSync(path.join(os.tmpdir(),'telemetry-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));return dir;};
-const probe=({level=63,tempTenths=312,mv=4050}={})=>`Current Battery Service state:
+const probe=({level=63,tempTenths=312,mv=4050,status=2}={})=>`Current Battery Service state:
   AC powered: false
   USB powered: true
+  Max charging current: 500000
   Max charging voltage: 5000000
-  status: 2
+  status: ${status}
   health: 2
   level: ${level}
   voltage: ${mv}
@@ -36,11 +37,18 @@ MemAvailable:    2000000 kB
 `;
 test('one probe is parsed into battery, temperature, storage and memory',()=>{
  const got=parseProbe(probe());
- assert.deepEqual(got.battery,{level_pct:63,temp_c:31.2,voltage_mv:4050,status:'charging',health:'good',powered:true});
+ assert.deepEqual(got.battery,{level_pct:63,temp_c:31.2,voltage_mv:4050,input_max_ma:500,status:'charging',health:'good',powered:true});
  assert.deepEqual(got.thermal,{status:1,cpu_c:44,skin_c:33.2});
  assert.equal(got.uptime_s,86400);assert.equal(got.data_free_pct,5);assert.equal(got.mem_available_pct,25);
  assert.deepEqual(parseThermal(''),{status:null,cpu_c:null,skin_c:null});
  assert.equal(parseProbe('').battery.level_pct,null);
+});
+test('a phone on USB that does not charge is named only when it has little left',()=>{
+ const of=options=>warningsOf({connection:'device',...parseProbe(probe(options)),data_free_pct:50});
+ assert.deepEqual(of({level:25,status:4}),['BATTERY_NOT_CHARGING'],'the Redmi on 12-23');
+ assert.deepEqual(of({level:12,status:3}),['BATTERY_LOW','BATTERY_NOT_CHARGING']);
+ assert.deepEqual(of({level:25,status:2}),[]);
+ assert.deepEqual(of({level:60,status:4}),[],'our own range keeps it from charging');
 });
 test('a pass covers healthy, hot, offline, failing and absent phones',async t=>{
  const sysfs=temp(t);

@@ -229,3 +229,24 @@ test('Q2 weekly reflection distills 7-day watcher logs into curated lessons with
   assert.match(md2, /wait for the port to clear/);
 });
 
+
+test('Q4 a restriction outlives an expired cookie, and the store takes every state the check sends', async (t) => {
+  const runtime = fs.mkdtempSync(path.join(os.tmpdir(), 'ucc-auth-states-'));
+  t.after(() => fs.rmSync(runtime, { recursive: true, force: true }));
+  const nowMs = Date.parse('2026-12-23T05:00:00Z');
+  const store = new Store(':memory:', { now: () => nowMs });
+  t.after(() => store.close());
+  const state = (p) => store.account(`account:${p}:web:${p}:default`).auth_state;
+  for (const [p, name, auth_state] of [['douyin', 'sessionid', 'valid'], ['bili', 'SESSDATA', 'restricted'], ['youtube', 'SID', 'banned']]) {
+    fs.mkdirSync(path.join(runtime, p, 'profile', 'Default'), { recursive: true });
+    const db = new Database(path.join(runtime, p, 'profile', 'Default', 'Cookies'));
+    db.exec('CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, expires_utc INTEGER)');
+    db.prepare('INSERT INTO cookies VALUES (?,?,?,?)').run({ douyin: '.douyin.com', bili: '.bilibili.com', youtube: '.youtube.com' }[p], name, 'x', msToWebkitUs(nowMs - DAY));
+    db.close();
+    store.createAccount({ id: `account:${p}:web:${p}:default`, platform: p, auth_state });
+  }
+  const fetchImpl = async (url, o) => { store.updateAccount(decodeURIComponent(url.split('/').at(-1)), JSON.parse(o.body)); return { ok: true, status: 200, json: async () => ({}) }; };
+  const done = await runWebAuthHealthCheck({ runtime, service: { url: 'http://svc', token: 'tok' }, db: store.db, nowMs, fetchImpl });
+  assert.deepEqual(['douyin', 'bili', 'youtube'].map(state), ['expired', 'restricted', 'banned']);
+  assert.equal(done.updatedCount, 1);
+});

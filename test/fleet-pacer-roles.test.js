@@ -368,7 +368,7 @@ test('warm_in respects brake resets, combines safely with recovery_tier, and per
   const warmId = 'android:newphone2';
   store.register({ id: warmId, kind: 'android', serial: 'newphone2', capabilities: XHS_CAPS });
 
-  // Omitted warm_in_started_at persists in SQLite across Pacer restarts
+  // Without warm_in_started_at in the config the first item starts the ramp, and SQLite keeps it across restarts
   const profile = baseProfile({
     [warmId]: {
       role: 'warm_in',
@@ -378,7 +378,9 @@ test('warm_in respects brake resets, combines safely with recovery_tier, and per
     },
   });
   const pacer1 = new Pacer(store, profile, { now: () => now, random: () => 0.5 });
-  assert.equal(pacer1.view(warmId, T0).warm_in_progress, 0);
+  assert.equal(pacer1.view(warmId, T0 - HOUR).warm_in_progress, 0);
+  pacer1.started(warmId, 'profile.get', T0);
+  assert.equal(pacer1.view(warmId, T0).warm_in_progress, 0, 'the hour before the first item does not count');
 
   // Simulate process restart 60m later -> progress continues at 0.5 (not reset!)
   now = T0 + 60 * MIN;
@@ -491,6 +493,7 @@ test('behavior_planner respects warm_in ramped bounds and skips unpromoted hot_s
     }),
   };
   const pacerDb = new Pacer(store, dbPacingCfg.human_v1, { now: () => T0, random: () => 0.5 });
+  pacerDb.started(warmDbId, 'profile.get', T0);
   assert.equal(pacerDb.view(warmDbId, T0).warm_in_progress, 0, 'persists warm_in_started_at=T0 in SQLite');
 
   const resMid = await planDailyRhythm({

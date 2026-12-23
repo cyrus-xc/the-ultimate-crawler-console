@@ -99,8 +99,8 @@ class Guard {
   if(s.requestCursor===undefined)s.requestCursor=this.w.db.prepare("SELECT coalesce(max(created),0) n FROM requests WHERE scope='pipeline'").get().n;
   try{
    const p=profile||loadProfile(process.env.CRAWLER_PACING_PROFILE||'human_v1');
-   // Only the sleep calculation of the pacer is used: it reads settings, never the DB.
-   this.pacer=Object.assign(Object.create(Pacer.prototype),{profile:p,settings:()=>p.android});
+   // Only the sleep calculation of the pacer is used: it reads the phone section, never the DB.
+   this.pacer=Object.assign(Object.create(Pacer.prototype),{profile:p,section:()=>p.android});
   }catch{this.pacer=null;}
  }
  get state(){return this.w.state.guard;}

@@ -208,8 +208,11 @@ Douyin 地点采集通过 `locator.known_ids`（最多10,000个真实帖子ID）
 | 角色 | 行为 |
 | --- | --- |
 | `active` | 默认常规调度与限速行为。 |
-| `hot_standby` | 同平台活跃设备健康且未触发 brake 时抑制背景/常规流量；当同平台活跃同伴触发 brake 或不可用时自动故障转移接管，并在状态中标明提升原因。 |
-| `warm_in` | 新入网设备从 `warm_in_started_at` 起按默认 2 小时（`warm_in_ramp_hours: 2`）由保守系数平滑爬坡至 `1.0` 后自动转入 `active`；期间遵守稳态上限与 brake 重置，并可叠加保守操作限制（如排除 `search.posts`）。 |
+| `hot_standby` | 同平台活跃设备健康且未触发 brake 时抑制背景/常规流量；当同平台活跃同伴触发 brake 或不可用时自动故障转移接管，并在状态中标明提升原因。活跃设备掉线不足 3 分钟不接管；正在睡眠的备机不接管；共用同一中继的两台备机不会同时工作。 |
+| `warm_in` | 新入网设备从第一条任务（或显式的 `warm_in_started_at`）起按默认 2 小时（`warm_in_ramp_hours: 2`）由保守系数平滑爬坡至 `1.0` 后自动转入 `active`；中途跨过一晚则重新爬坡；期间遵守稳态上限与 brake 重置，并可叠加保守操作限制（如排除 `search.posts`）。 |
+| 未登记 | `devices` 里没有条目（`PACING_ENTRY_MISSING`）或 `sleep` 里没有作息时间（`PACING_SLEEP_MISSING`）的手机不接任务，状态为 `standby`。 |
+
+全部可用手机同时掉线（集线器抖动）时，请求以 `DEVICE_DISCONNECTED` 等待手机回来，直到自身的 `queue_timeout`；已被隔离的手机对应 `DEVICE_QUARANTINED`。
 
 ### 4. 手机出口 IP / ASN 碰撞检查（`tools/watcher/phone_proxy.js` / `config/phone-proxies.json`）
 
@@ -217,3 +220,28 @@ Douyin 地点采集通过 `locator.known_ids`（最多10,000个真实帖子ID）
 - `tools/watcher/phone_proxy.js` 在既有进程存活与中继 TCP 探活基础上，提供只读舰队碰撞审计并接入 watcher / checkup：
   - **`IP_COLLISION`（硬冲突）**：检测到两台及以上设备共用同一 `exit_ip`、同一代理 `host:port` 中继或同一 `direct_wifi_group` 直连 Wi-Fi 出口时立即告警。
   - **`ASN_COLLISION`（运营商/ASN 重叠告警）**：检测到同平台多台活跃手机落在同一 `asn` 时输出告警，确保 5 机舰队维持独立出口 IP 并及时暴露同运营商聚合风险。
+- 重新启用代理手机前的出口核对（`tools/brain/playbook_phone.js`）：
+  - 登记了 `asn`（动态住宅 IP）：只看 ASN，地址可变；不符为 `EXIT_ASN_MISMATCH`，查询结果没有 ASN 视为未验证。
+  - 只登记了 `exit_ip`：地址必须完全一致，否则 `EXIT_IP_MISMATCH`。
+  - 出口等于另一台手机登记的 `exit_ip`：`EXIT_SHARED`（流量绕过了代理）。
+
+### 5. 电池保护与单口断电（`tools/watcher/battery_care.js` / `service/charge_hold.js` / `service/usb_power.js`）
+
+watcher 每轮读取遥测，英文告警走 action 通道并遵守静默时段（23:00–08:30 CST）：满电高压 60 分钟、42°C 以上、电量低、插着电却充不进、电池健康异常。每个原因每台手机 24 小时最多一次，多台手机合并为一条。
+
+单口断电默认关闭。需要支持单口切换（PPPS）的集线器、`uhubctl`、以及服务用户对端口 `disable` 文件的写权限（uhubctl 自带的 `udev/rules.d/52-usb.rules`；Arch 没有 `dialout` 组，要改成 `uucp`）。Arch 官方仓库没有 `uhubctl`，从 AUR 或源码安装。`.env`：
+
+```
+UHUBCTL_MAP_FILE=<映射文件路径>
+UHUBCTL_CHARGE_HOLD=1
+```
+
+映射文件示例（位置以 `uhubctl` 的输出为准）：
+
+```json
+{"<serial>": {"location": "3-2", "port": 1}}
+```
+
+- `full`：电量 ≥75% 时，在手机睡眠时段内断电一次，起床前 15 分钟恢复；按每小时 15% 估算，结束时仍 ≥50%。
+- `heat`：≥42°C 且仍在用 USB 供电时断电 20 分钟。
+- 断电期间手机显示为掉线，watcher、修复和备机接管都会跳过它。服务停止时恢复供电；崩溃后在下次启动时恢复。端口切换失败或手机没有回来，则 7 天内不再尝试。

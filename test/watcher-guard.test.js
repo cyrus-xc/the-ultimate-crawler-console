@@ -239,3 +239,13 @@ test('the watcher runs the guard each cycle and shows active pauses in status.js
  assert.deepEqual(Object.keys(status.guard.pauses),[PHONE]);
  assert.deepEqual(status.guard.pauses[PHONE].codes,['OPEN_LINK_BURST']);
 });
+
+test('the guard takes the hours of sleep from the settings the service uses',t=>{
+ const f=setup(t),w=f.watcher(),guard=new Guard(w),id='android:c7dee0b3';
+ const {Pacer,loadProfile}=require('../service/pacer');
+ f.store.register({id,kind:'android',serial:'c7dee0b3',capabilities:caps});
+ const pacer=new Pacer(f.store,loadProfile('human_v1'),{now:f.now});
+ const hours=asleep=>Array.from({length:48},(_,h)=>asleep(START+h*HOUR)?'z':'.').join('');
+ assert.equal(hours(at=>guard.asleep(id,at)),hours(at=>!!pacer.sleepWindow(id,at)));
+ assert.match(hours(at=>guard.asleep(id,at)),/zzz/);
+});

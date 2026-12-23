@@ -185,6 +185,19 @@ test('T1: worker preserves bounded redacted ui_labels/ui_packages/http_status/bi
   assert.ok(req.id);
 });
 
+test('T1b: a device shows its last error until it succeeds again, not until somebody recovers it', async (t) => {
+  const f = makeServer(t, { withPacer: false });
+  f.store.register({ id: REDMI, kind: 'android', serial: '7e9c701e', capabilities: [{ platform: 'xiaohongshu', operation: 'post.detail' }] });
+  const read = (n) => { f.store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'last-error-' + n, platform: 'xiaohongshu', operation: 'post.detail', targets: [{ post_id: 'n' + n }] }, 'pipeline'); f.advance(1000); return f.store.claim(); };
+  const shown = async () => { const d = (await f.get('/v1/devices')).body.devices[0]; return [d.last_error, d.last_incident?.code ?? null]; };
+  f.store.commit(read(1), { done: true });
+  f.advance(1000);
+  f.store.fail(read(2), { code: 'POST_UNAVAILABLE', scope: 'item' });
+  assert.deepEqual(await shown(), ['POST_UNAVAILABLE', 'POST_UNAVAILABLE']);
+  f.store.commit(read(3), { done: true });
+  assert.deepEqual(await shown(), [null, null]);
+});
+
 test('T2: device-resume and desktop/resume sync accounts.auth_state=valid while preserving brake_until', async (t) => {
   const webAdapter = { resume: async () => ({ authenticated: true }) };
   const f = makeServer(t, { scheduler: { worker: { adapters: new Map([[WEB_XHS, webAdapter]]) } } });

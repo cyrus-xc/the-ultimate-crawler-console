@@ -76,6 +76,7 @@ const LEGACY_JOB_TO_TIMER={
 const AUX_JOBS={
  'campaign-posts-check.service':{timer:'campaign-posts-check.timer',what:'the campaign post check',must:true},
  'post-cover-sweep.service':{timer:'post-cover-sweep.timer',what:'the post cover sweep',must:true},
+ 'crawler-device-telemetry.service':{timer:'crawler-device-telemetry.timer',what:'the phone battery and heat readings',must:true},
  'qs-watchdog.service':{timer:'qs-watchdog.timer',what:'the quickshell watchdog',must:false},
 };
 const AUX_TIMERS=Object.fromEntries(Object.values(AUX_JOBS).map(j=>[j.timer,j]));

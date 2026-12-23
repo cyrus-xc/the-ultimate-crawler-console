@@ -13,7 +13,7 @@ async function setup(t){
  const server=createServer({store,token,gateway});await new Promise(r=>server.listen(0,'127.0.0.1',r));const url='http://127.0.0.1:'+server.address().port;
  t.after(async()=>{await gateway.close();server.closeAllConnections();await new Promise(r=>server.close(r));store.close();fs.rmSync(root,{recursive:true,force:true});});
  const post=async(route,payload,headers={})=>{const response=await fetch(url+route,{method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json',...headers},body:JSON.stringify(payload)});return {status:response.status,body:await response.json()};};
- return {store,gateway,url,post,maxBySerial,getMax:()=>maxActive};
+ return {store,gateway,server,url,post,maxBySerial,getMax:()=>maxActive};
 }
 test('HTTP leases run two phones concurrently while serializing one physical phone',async t=>{
  const {post,getMax,maxBySerial}=await setup(t);
@@ -54,4 +54,49 @@ test('a person can preempt a busy phone: automation stops, the item finishes, th
  assert.equal((await post('/v1/device-leases/release',{lease:taken.body.lease})).status,200);
  const back=store.modes.get('android:s1');
  assert.equal(back.mode,'crawl');assert.deepEqual(back.projects,['kol-food']);
+});
+
+test('a taken phone gets its own mode back however the taking ends: two people, a closed browser, a lease that ran out',async t=>{
+ const {store,post,url,server}=await setup(t);
+ store.modes=new (require('../service/device_modes').DeviceModes)(store);
+ const mine={mode:'crawl',projects:['kol-food']},mode=()=>{const {mode,projects}=store.modes.get('android:s1');return {mode,projects};};
+ store.modes.set('android:s1',mine);
+ const take=(owner,signal)=>fetch(url+'/v1/device-leases',{method:'POST',signal,headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify({device_id:'android:s1',owner,preempt:true})});
+ const until=async check=>{for(const end=Date.now()+5000;Date.now()<end&&!check();)await new Promise(r=>setTimeout(r,20));};
+
+ const first=(await (await take('console:one')).json()).lease,second=take('console:two');
+ await new Promise(r=>setTimeout(r,100));
+ assert.equal((await post('/v1/device-leases/release',{lease:first})).status,200);
+ const lease=(await (await second).json()).lease;
+ assert.equal(mode().mode,'off','the second one has it now');
+ assert.equal((await post('/v1/device-leases/release',{lease})).status,200);
+ assert.deepEqual(mode(),mine);
+
+ const busy=store.externalLease('android:s1','local:fake-collection'),browser=new AbortController(),gone=take('console:three',browser.signal);
+ await until(()=>mode().mode==='off');
+ browser.abort();await assert.rejects(gone);
+ await until(()=>mode().mode==='crawl');
+ assert.deepEqual(mode(),mine);
+ store.releaseExternal(busy);
+ await new Promise(r=>setTimeout(r,600));
+ assert.equal(store.devices().find(d=>d.id==='android:s1').owner,null,'no lease for someone who left');
+
+ const held=(await (await take('console:four')).json()).lease;assert.equal(mode().mode,'off');
+ const real=store.now;store.now=()=>held.expires+1;
+ store.expire();server.sweepIdleExternalLeases();
+ assert.deepEqual(mode(),mine);
+ store.now=real;
+});
+
+test('the plan of a phone counts the evening it has just worked, also after midnight',async t=>{
+ const store=new Store(),now=Date.parse('2026-12-23T02:00:00+08:00');store.now=()=>now;
+ store.register({id:'android:s1',serial:'s1',kind:'android',capabilities:[]});
+ const {WebActivity}=require('../service/web_activity'),{Pacer,loadProfile}=require('../service/pacer');
+ const pacer=new Pacer(store,loadProfile('human_v1'),{now:()=>now}),webActivity=new WebActivity(store,new Map(),{pacer,plan:{devices:{}}});
+ const server=createServer({store,token,pacer,webActivity});await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ t.after(async()=>{await webActivity.close();server.closeAllConnections();await new Promise(r=>server.close(r));store.close();});
+ for(const [at,state] of [['2026-12-22T23:00:00+08:00','done'],['2026-12-22T03:00:00+08:00','done']])
+  store.db.prepare("INSERT INTO activities(kind,device_id,payload,state,created,done_at) VALUES('follow','android:s1','{}',?,?,?)").run(state,Date.parse(at),Date.parse(at));
+ const plan=await (await fetch(`http://127.0.0.1:${server.address().port}/v1/devices/android%3As1/plan`,{headers:{authorization:'Bearer '+token}})).json();
+ assert.equal(plan.counts.follow.done,1,'the day of the activities ends at 04:00');
 });

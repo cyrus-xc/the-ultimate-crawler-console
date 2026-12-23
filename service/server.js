@@ -39,7 +39,13 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
   const probeRunner=postControlProbe||new PostControlProbe({store,gateway,scheduler,pacer,androidProbe,webProbe});
   const devicePacing=id=>pacer?pacer.view(id):store.devicePacingSummary(id);
   const discovery=new (require('./discovery_sessions').DiscoverySessions)({store,adapters:scheduler?.worker?.adapters||new Map(),gateway,pacer,yieldWarmup:warmup?id=>warmup.yieldDevice(id):null});
-  const restoreMode=(id,before)=>{try{restoreModeIn(store,id,before);}catch{}};
+  // Phones a person took from automation: `off` meanwhile, then the mode they had before. Kept once per phone, however many
+  // ask for it: the second one saved the `off` of the first, which then stayed until its hour ran out (13 times).
+  const takenOver=new Map();
+  const takeOver=id=>{settleTaken();const t=takenOver.get(id)||{before:store.modes.get(id),people:0};t.people++;takenOver.set(id,t);store.modes.set(id,{mode:'off',hours:1});};
+  const giveBack=id=>{const t=takenOver.get(id);if(!t||--t.people)return;takenOver.delete(id);try{restoreModeIn(store,id,t.before);}catch{}};
+  // A lease that ran out (a closed laptop) is never released.
+  const settleTaken=()=>{for(const [token,id] of preempted)if(!store.db.prepare('SELECT 1 FROM leases WHERE token=?').get(token)){preempted.delete(token);giveBack(id);}};
   const desktopActions=new Map(),loginUploads=new Map(),phoneActions=new Map(),loginQrs=new Map(),preempted=new Map(),releasingLeases=new Map();
   const touchActivity=(lease,{userInput=true}={})=>{try{store.recordExternalActivity(lease,{userInput});}catch{}server?.touchDesktopControl?.(lease,{userInput});};
   const releaseExternalLease=(lease,{reason=null,idleMs=null,hadUserInput=null}={})=>{
@@ -53,7 +59,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
       try{released=store.releaseExternal(lease,{reason,idleMs,hadUserInput});}
       catch(err){if(reason==='IDLE_TIMEOUT'&&err?.code==='LEASE_LOST')released={released:true,reason,had_user_input:hadUserInput===true||Boolean(priorAct?.had_user_input),generation:lease.generation};else throw err;}
       gateway?.forgetReleased?.(lease);
-      const held=preempted.get(lease.token);if(held){preempted.delete(lease.token);restoreMode(held.device_id,held.before);}
+      if(preempted.delete(lease.token))giveBack(lease.device_id);
       const hadInput=hadUserInput===true||Boolean(released?.had_user_input)||Boolean(priorAct?.had_user_input);
       if(hadInput){
         const dev=store.devices().find(d=>d.id===lease.device_id);
@@ -133,7 +139,9 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         if(accId&&req.method==='PATCH')return send(200,{account:store.updateAccount(accId,await body(req))});
         throw problem('METHOD_NOT_ALLOWED',405);
       }
-      if(url.pathname==='/v1/devices'&&req.method==='GET'){const telemetry=telemetryFile?readTelemetry(telemetryFile,{now:store.now()}):{};return send(200,{devices:store.devices().map(d=>{const lastError=store.db.prepare("SELECT coalesce(json_extract(payload,'$.code'),json_extract(payload,'$.reason')) code FROM events WHERE type IN ('unit.failed','device.quarantined') AND json_extract(payload,'$.device_id')=? AND seq>coalesce((SELECT max(seq) FROM events WHERE (type='device.recovered' OR (type='device.connection_verified' AND json_extract(payload,'$.healthy')=1)) AND json_extract(payload,'$.device_id')=?),0) ORDER BY seq DESC LIMIT 1").get(d.id,d.id)?.code||null;
+      if(url.pathname==='/v1/devices'&&req.method==='GET'){const telemetry=telemetryFile?readTelemetry(telemetryFile,{now:store.now()}):{};return send(200,{devices:store.devices().map(d=>{const failed=store.db.prepare("SELECT created,coalesce(json_extract(payload,'$.code'),json_extract(payload,'$.reason')) code FROM events WHERE type IN ('unit.failed','device.quarantined') AND json_extract(payload,'$.device_id')=? AND seq>coalesce((SELECT max(seq) FROM events WHERE (type='device.recovered' OR (type='device.connection_verified' AND json_extract(payload,'$.healthy')=1)) AND json_extract(payload,'$.device_id')=?),0) ORDER BY seq DESC LIMIT 1").get(d.id,d.id);
+        // One deleted post is no trouble of its device: a later success closes it (web:bili:default showed one for six days and 340 reads).
+        const lastError=failed&&!store.db.prepare("SELECT 1 FROM attempts WHERE started>=? AND device_id=? AND state='succeeded'").get(failed.created,d.id)?failed.code:null;
         const hasOpenIssue=Boolean(d.quarantined||d.health!=='ready'||Object.keys(d.faults||{}).length||lastError);
         const pacing=devicePacing(d.id);
         const roleView=pacing&&pacing.role?{role:pacing.role,effective_role:pacing.effective_role,warm_in_progress:pacing.warm_in_progress??null,ramp_factor:pacing.ramp_factor??1,standby_promoted:Boolean(pacing.standby_promoted),promoted_reason:pacing.promoted_reason??null}:{role:'active',effective_role:'active',warm_in_progress:null,ramp_factor:1,standby_promoted:false,promoted_reason:null};
@@ -181,7 +189,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         const id=decodeURIComponent(planRoute[1]);
         const device=store.devices().find(d=>d.id===id);
         if(!device)throw problem('DEVICE_NOT_FOUND',404);
-        const plan=pacer.plan(id),now=plan.now,day=Math.floor((now+8*3600000)/86400000)*86400000-8*3600000;
+        const plan=pacer.plan(id),now=plan.now,day=require('./web_activity').activityDay(now);
         const counts={};
         if(webActivity)for(const kind of ['follow','dm','post'])counts[kind]={done:store.db.prepare("SELECT count(*) n FROM activities WHERE kind=? AND device_id=? AND state='done' AND done_at>=? AND coalesce(json_extract(payload,'$.dry_run'),0)=0").get(kind,id,day).n,
           target:kind==='post'?null:webActivity.target(id,kind,day)};
@@ -351,21 +359,22 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
           if(device.owner===PROBE_OWNER)await probeRunner.cancel(device.id);
           // A person taking a busy phone: hold automation off, let the running
           // item finish (bounded), and restore the previous mode on release.
-          let before=null;
-          if(input.preempt&&store.modes&&device.kind==='android'){
-           before=store.modes.get(device.id);store.modes.set(device.id,{mode:'off',hours:1});
-           for(const end=Date.now()+120000;Date.now()<end;){
+          const taking=Boolean(input.preempt&&store.modes&&device.kind==='android');
+          let lease;
+          if(taking)takeOver(device.id);
+          try{
+           if(taking)for(const end=Date.now()+120000;Date.now()<end&&!res.destroyed;){
             const owner=store.devices().find(d=>d.id===device.id)?.owner;
             if(!owner||owner==='local:phone-warmup'||owner===PROBE_OWNER)break;
             await new Promise(r=>setTimeout(r,500));
            }
-          }
-          if(store.devices().find(d=>d.id===device.id)?.owner===PROBE_OWNER)await probeRunner.cancel(device.id);
-          if(warmup&&device.kind==='android')await warmup.yieldDevice(device.id);
-          let lease;
-          try{lease=store.externalLease(device.id,'external:'+scope+':'+input.owner,{control:device.kind==='web'});}
-          catch(error){if(before)restoreMode(device.id,before);throw error;}
-          if(before)preempted.set(lease.token,{device_id:device.id,before});
+           // Whoever asked is gone: nobody would keep the lease alive or give the phone back.
+           if(res.destroyed)throw problem('CLIENT_DISCONNECTED',409);
+           if(store.devices().find(d=>d.id===device.id)?.owner===PROBE_OWNER)await probeRunner.cancel(device.id);
+           if(warmup&&device.kind==='android')await warmup.yieldDevice(device.id);
+           lease=store.externalLease(device.id,'external:'+scope+':'+input.owner,{control:device.kind==='web'});
+          }catch(error){if(taking)giveBack(device.id);throw error;}
+          if(taking)preempted.set(lease.token,device.id);
           return send(201,{lease,device:{id:device.id,serial:device.serial,clipboard_port:device.clipboard_port},heartbeat_ms:Math.max(1,Math.floor(store.leaseMs/3))});
         }
         const lease=input.lease;
@@ -441,6 +450,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
     }
   });
   const sweepIdleExternalLeases=()=>{
+    settleTaken();
     let idle=[];try{idle=store.idleExternalLeases();}catch{return;}
     for(const row of idle){
       if(phoneActions.has(row.token)||desktopActions.has(row.token)||releasingLeases.has(row.token)||store.hasActiveCommand(row.device_id))continue;

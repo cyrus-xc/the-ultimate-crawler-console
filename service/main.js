@@ -12,13 +12,15 @@ async function start({env=process.env,listen=true}={}){
  const barrier=new LegacyBarrier(deviceControl?env.CRAWLER_LEGACY_ANDROID_LOCK_DIR:root,root);
  await barrier.acquire();
  require('../adapters/xhs-web/adapter').cleanupStaleSessionDirs(root);
- let store,gateway,inventory,scheduler,server,closing,displays,desktop,registrationTimer,provisioner,connectionRecovery,warmup,webActivity,pacer=null;
+ let store,gateway,inventory,scheduler,server,closing,displays,desktop,registrationTimer,provisioner,connectionRecovery,chargeHold,warmup,webActivity,pacer=null;
+ const telemetryFile=path.join(root,'watcher','device-telemetry.json');
  const close=()=>{
   if(closing)return closing;
   closing=(async()=>{
    clearInterval(registrationTimer);const errors=[];const attempt=async fn=>{try{await fn();}catch(e){errors.push(e);}};
    // Stop accepting work and drain writers before returning their allocations.
    const stopped=server?.listening?new Promise(resolve=>server.close(resolve)):Promise.resolve();
+   await attempt(()=>chargeHold?.close());
    await attempt(()=>connectionRecovery?.close());
    await attempt(()=>warmup?.close());
    await attempt(()=>webActivity?.close());
@@ -71,16 +73,22 @@ async function start({env=process.env,listen=true}={}){
     adapters.set(device.id,{phoneMultiplex:true,version:xhs.version+'+douyin-poi',execute:ctx=>(ctx.claim.payload.operation==='place.search'||ctx.claim.payload.params.native_request?.representation==='ui_identity'||ctx.claim.payload.params.native_request?.kind==='location_page'?utility:ctx.claim.payload.platform==='douyin'?douyin:xhs).execute(ctx),// Follow/DM/publish on phones stay off until PHONE_ACTIVITY=1 (supervised smoke first).
       // No clipboard helper (Redmi: no Chrome) = no Chinese text: no DM, post or topic read.
       textInput:xhs.textInput!==false,
-      activity:phoneActivityEnabled(phoneActivity,device.id)&&typeof xhs.activity==='function'?(...args)=>xhs.activity(...args):undefined,close:async()=>{await xhs.close?.();await douyin.close?.();}});
+      activity:phoneActivityEnabled(phoneActivity,device.id)&&typeof xhs.activity==='function'?(...args)=>xhs.activity(...args):undefined,finishCleanup:lease=>xhs.finishCleanup(lease),close:async()=>{await xhs.close?.();await douyin.close?.();}});
    }
   });
   registerPhones();if(phoneSettings){registrationTimer=setInterval(()=>{try{registerPhones();}catch{}},5000);registrationTimer.unref();}
   if(gateway){
-   const {ConnectionRecovery}=require('./connection_recovery');
-   connectionRecovery=new ConnectionRecovery(store,gateway,inventory,{hasDisplay:id=>displays.usesDevice(id)}).start();
+   const {ConnectionRecovery}=require('./connection_recovery'),{UsbPower}=require('./usb_power');
+   connectionRecovery=new ConnectionRecovery(store,gateway,inventory,{hasDisplay:id=>displays.usesDevice(id),finishCleanup:(id,lease)=>adapters.get(id)?.finishCleanup?.(lease),usbPower:new UsbPower(store,{env})}).start();
   }
   // CRAWLER_PACING_PROFILE (config/pacing.json) enables per-device pacing.
   if(env.CRAWLER_PACING_PROFILE){const {Pacer,loadProfile,applyWebAccountPacing}=require('./pacer');const {loadXhsWebAccounts}=require('./web_adapters');pacer=new Pacer(store,applyWebAccountPacing(loadProfile(env.CRAWLER_PACING_PROFILE),loadXhsWebAccounts({env})),{rhythmPlanFile:path.join(root,'watcher','rhythm-plan.json'),standbyFile:path.join(root,'brain','standby.json'),sharedExits:()=>require('../tools/watcher/phone_proxy').sharedExits()});store.pacer=pacer;}
+  // Also without UHUBCTL_CHARGE_HOLD=1: a port that an earlier run left off comes back on.
+  if(gateway){
+   const {ChargeHold}=require('./charge_hold'),{readTelemetry}=require('./device_telemetry_view');
+   chargeHold=new ChargeHold(store,{usbPower:connectionRecovery.usbPower,inventory,pacer,telemetry:()=>readTelemetry(telemetryFile,{now:store.now()}),
+    hasDisplay:id=>displays.usesDevice(id),before:()=>gateway.beforeCommand(),onError:error=>process.stderr.write((error.code||'CHARGE_HOLD_FAILED')+'\n')}).start();
+  }
   scheduler=new Scheduler(store,adapters,{pacer});scheduler.start();
   if(gateway){
    const {PhoneWarmup}=require('./phone_warmup');
@@ -110,7 +118,7 @@ async function start({env=process.env,listen=true}={}){
     // PHONE_ACTIVITY=1 for every phone, or a comma list of phone ids.
     phoneActivity,onError:error=>process.stderr.write((error.code||'WEB_ACTIVITY_FAILED')+String.fromCharCode(10))}).start();
   }
-  server=createServer({store,token,gateway,inventory,scheduler,barrier,displays,provisioner,connectionRecovery,warmup,pacer,webActivity,telemetryFile:path.join(root,'watcher','device-telemetry.json')});
+  server=createServer({store,token,gateway,inventory,scheduler,barrier,displays,provisioner,connectionRecovery,warmup,pacer,webActivity,telemetryFile});
   const {DesktopControl}=require('./desktop_control');desktop=new DesktopControl(store,{token,port:Number(env.CRAWLER_VNC_PORT||15910)});desktop.attach(server);
   const port=Number(env.CRAWLER_PORT||18323);if(!Number.isInteger(port)||port<1||port>65535)throw Object.assign(Error('INVALID_PORT'),{code:'INVALID_PORT'});
   if(listen)await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'127.0.0.1',resolve);});

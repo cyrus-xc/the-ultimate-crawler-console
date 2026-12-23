@@ -159,3 +159,32 @@ test('phone comments keep capped coverage incomplete and preserve page evidence'
  const adapter=sessions.adapters.get('web:xhs:default'),execute=adapter.execute;adapter.execute=ctx=>ctx.claim.payload.operation==='post.comments'?ctx.commit({items:[{value:{phase:'result',data:{raw:{comments:{list:[{id:'one',content:'real'}]}},end_observed:false,stop_reason:'native_page_limit',native_evidence:[{operation:'comments'}]}}}]}):execute(ctx);
  const r=await sessions.open(request),done=await sessions.complete(r.session_id,{selected_ids:[id(1)],comments:true});assert.equal(store.rawEvidence.readJson(done.details[0].data.comment_evidence[0].raw_ref).comments.list[0].content,'real');assert.equal(done.details[0].data.comments_complete,false);assert.equal(done.details[0].data.stop_reason,'native_page_limit');assert.equal(done.details[0].data.end_observed,false);assert.equal(done.details[0].data.comment_evidence.length,1);
 });
+
+test('a device switched off opens no discovery session',async t=>{
+ const {store,sessions}=setup(t);store.modes=new (require('../service/device_modes').DeviceModes)(store);
+ store.modes.set('web:xhs:default',{mode:'off'});
+ await assert.rejects(sessions.open(request),{code:'NO_AVAILABLE_DISCOVERY_DEVICE'});
+ store.modes.set('web:xhs:default',{mode:'crawl'});
+ const r=await sessions.open(request);assert.equal((await sessions.complete(r.session_id,{selected_ids:[]})).released,true);
+});
+
+// 11-20 18:41: the limit cut an adb command in the middle, and that quarantines the phone.
+test('the time for phone comments is a budget: the read stops after its page, and the way back still runs',async t=>{
+ const {sessions,store}=setup(t,{kind:'android'});store.register({id:'web:xhs:default',kind:'android',serial:'fixture',capabilities:['profile.posts','post.detail','post.comments'].map(operation=>({platform:'xiaohongshu',operation}))});
+ let now=Date.now();sessions.now=()=>now;const seen=[];
+ const adapter=sessions.adapters.get('web:xhs:default'),execute=adapter.execute;
+ adapter.execute=async ctx=>{
+  if(ctx.claim.payload.operation!=='post.comments')return execute(ctx);
+  for(let page=1;page<=3;page++){
+   now+=40000;
+   ctx.commit({items:[{value:{phase:'result',data:{raw:{comments:{list:[{id:'c'+page,content:'real'}]}},end_observed:false,stop_reason:'native_page'}}}]});
+   seen.push(await ctx.waitForDecision());
+   if(seen.at(-1)==='stop')break;
+  }
+  ctx.guard();seen.push(ctx.signal.aborted?'cut':'profile restored');
+ };
+ const r=await sessions.open(request),done=await sessions.complete(r.session_id,{selected_ids:[id(1)],comments:true,comment_seconds:60,comment_lazy_load_limit:5});
+ assert.deepEqual(seen,['continue','stop','profile restored']);
+ assert.equal(done.details[0].data.comment_evidence.length,2);assert.equal(done.details[0].data.comments_complete,false);
+ assert.equal(store.devices()[0].quarantined,0);
+});

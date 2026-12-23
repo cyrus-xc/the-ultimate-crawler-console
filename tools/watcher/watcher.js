@@ -22,8 +22,10 @@
 const fs=require('node:fs'),path=require('node:path');
 const Database=require('better-sqlite3');
 const {incidentFacts,enrichIncident,prompt:factPrompt,parseAnswer,fallback,factLine,codeScreen,reviewOf}=require('./facts');
-const {appEnds,uiCode,APP_ENDED_CODES}=require('../../service/store');
+// The watcher returns by itself exactly the phone failures the service can repair.
+const {REPAIRABLE_UI_CODES:SELF_FIX,APP_ENDED_CODES,uiCode,appEnds}=require('../../service/failure_codes');
 const {APP_ENDS_PER_DAY,phoneDay}=require('../../service/connection_recovery');
+const {heldUntil}=require('../../service/charge_hold');
 const operator=require('./operator');
 const playbook=require('./playbook');
 const {runWebAuthHealthCheck}=require('./auth-health');
@@ -39,9 +41,9 @@ const WEB_SELF_FIX=new Set(['ECONNRESET','ETIMEDOUT','ECONNREFUSED','CRAWLER_TIM
 // Feishu readers must see who decided: the local model, or the fixed rule
 // while it gives no usable answer.
 function explainAlert(code){
- const [kind,detail='']=code.split(':');
+ const [kind,detail='',result]=code.split(':');
  return ({SELF_FIX_LIMIT:`stopped: the automatic fix was already used ${FIX_PER_DAY}/${FIX_PER_DAY} times today; last error ${detail}. It stays stopped until a person looks or tomorrow.`,
-  SELF_FIX_FAILED:`stopped: the automatic fix did not bring it back (${detail}).`,
+  SELF_FIX_FAILED:`stopped: the automatic fix did not bring it back (${detail}${result?'; the repair answered '+result:''}).`,
   FAILED_IN_ROW_3:`stopped: 3 failures in a row (${detail}); not fixed automatically.`,
   PHONE_NEEDS_REPAIR:`stopped (${detail||'unknown'}); this error is not on the automatic-fix list.`,
   PHONE_VISION_CAPTCHA:`stopped (${detail||'unknown'}): local Vision confirmed a security verification / login wall on screen. Automatic dismiss was blocked; human clearance required.`,
@@ -56,13 +58,15 @@ function explainAlert(code){
   PROXY_FAIL_CLOSED:`kept offline on purpose: the phone proxy was restarted but its exit could not be proven (${detail||'unknown'}). The phone's firewall keeps XHS blocked and the phone rests; check the proxy node or its renewal, and the expected exit in config/phone-proxies.json.`,
   PROXY_IP_COLLISION:`fleet phone proxy IP/endpoint collision (${detail||'unknown'}): two phones share an exit IP, relay, or direct-Wi-Fi group. Isolate each phone on its own residential IP before resuming.`}[kind])||code;
 }
-const SELF_FIX=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBSERVED','UI_BLOCKED_BY_OVERLAY',
- 'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','OBSERVER_START_TIMEOUT','OBSERVER_ATTACH_FAILED','QUICK_FILTER_RESET_UNAVAILABLE',
- 'FILTER_RESET_UNAVAILABLE','SORT_CONTROL_UNAVAILABLE','SORT_OPTION_UNAVAILABLE',
- 'APP_WARNING_CANCEL_UNAVAILABLE','APP_WARNING_DISMISS_FAILED','ADB_COMMAND_UNSUPPORTED',
- 'UI_CONTROL_AMBIGUOUS','UI_CONTROL_NOT_FOUND','SEARCH_CONTROL_UNAVAILABLE','SEARCH_INPUT_UNAVAILABLE','CLIPBOARD_PORT_BUSY','PROFILE_RESTORE_UNCONFIRMED']);
+// The same words when it fails and on every later round: a changed text is sent again.
+const fixFailed=(code,result)=>'SELF_FIX_FAILED:'+code+(result?':'+result:'');
 // One tool of the automatic phone fix, next to reconnect and rest. Any that did not hold twice in 24 h is taken away (memory.js).
 const RECYCLE='phone.frida_recycle';
+// The repair found our own observer or its forward still on the phone: what the recycle is for.
+const LEFT_BEHIND=new Set(['PHONE_OBSERVER_ACTIVE','PHONE_FORWARD_ACTIVE']);
+// The phone was not free, or could not be asked. Nothing was tried, so this is no failed fix: the next
+// rounds ask again, three times for one failure.
+const NOT_YET=new Set([...LEFT_BEHIND,'PHONE_INPUT_ACTIVE','PHONE_PROCESS_LIST_UNAVAILABLE','PHONE_IDLE_CHECK_FAILED','DEVICE_BUSY','RECOVERY_SUPERSEDED']),NOT_YET_MAX=3;
 
 class Watcher {
  constructor({runtime,env=process.env,until=Infinity,intervalMs=5*MIN,now=Date.now,fetchImpl=fetch,startedAt,service}){
@@ -199,15 +203,6 @@ class Watcher {
   if(this.serviceOverride)return this.serviceOverride;
   return config.service(this.env());
  }
- async repair(id){
-  const service=this.service();if(!service)return {ok:false,code:'SERVICE_UNCONFIGURED'};
-  try{
-   const res=await this.fetchImpl(service.url.replace(/\/$/,'')+'/v1/devices/repair-connection',{method:'POST',
-    headers:{Authorization:'Bearer '+service.token,'Content-Type':'application/json'},body:JSON.stringify({device_id:id}),signal:AbortSignal.timeout(120000)});
-   const body=await res.json().catch(()=>({}));
-   return res.ok&&body.health==='ready'?{ok:true}:{ok:false,code:body.code||body.error||'HTTP_'+res.status};
-  }catch(error){return {ok:false,code:error.name==='TimeoutError'?'REPAIR_TIMEOUT':'REPAIR_UNREACHABLE'};}
- }
  webFixPlan(d,now){
   if(d.kind!=='web'||d.health!=='unavailable'||d.quarantined)return null;
   if(this.has('accounts')){
@@ -236,7 +231,7 @@ class Watcher {
   if(!SELF_FIX.has(code))return {alert:'PHONE_NEEDS_REPAIR:'+(code||'UNKNOWN'),ask};
   if(rows.length===3&&rows.every(r=>r.state==='failed'))return {alert:'FAILED_IN_ROW_3:'+code,ask};
   const day=localDay(now),fixes=this.state.fixes[d.id]?.day===day?this.state.fixes[d.id]:{day,n:0};
-  if(fixes.lastSeq===last.seq)return {alert:'SELF_FIX_FAILED:'+(fixes.lastResult||code),ask};
+  if(fixes.lastSeq===last.seq)return {alert:fixFailed(code,fixes.lastResult),ask};
   if(fixes.n>=FIX_PER_DAY)return {alert:'SELF_FIX_LIMIT:'+code,ask};
   const rest=2*MIN+(last.seq%181)*1000;   // a 2-5 minute rest, stable per incident
   if(now-last.finished<rest)return {wait:true};
@@ -294,9 +289,14 @@ class Watcher {
   let tool=minutes?'rest':action===RECYCLE?RECYCLE:'reconnect';
   if(!options.includes(tool))return 'circuit_open';
   // The recycle keeps its own episode; the return after it is not a second action.
-  if(tool===RECYCLE&&!(await this.playbook(RECYCLE,{serial:d.serial},{code,seq,why:decision?.why,by:decision?this.state.model?.served||'local':'rule'})).ok){
-   if(!options.includes('reconnect'))return 'circuit_open';
-   tool='reconnect';
+  const recycle=(why,by)=>this.playbook(RECYCLE,{serial:d.serial},{code,seq,why,by});
+  let recycleError=null;
+  if(tool===RECYCLE){
+   const r=await recycle(decision?.why,decision?this.state.model?.served||'local':'rule');
+   if(!r.ok){
+    if(!options.includes('reconnect'))return 'circuit_open';
+    tool='reconnect';recycleError=r.code;
+   }
   }
   let result=await this.repair(d.id);
   if(!result.ok&&result.code==='REPAIR_UNREACHABLE'){
@@ -304,14 +304,17 @@ class Watcher {
    if(waitMs>0)await new Promise(r=>setTimeout(r,waitMs));
    result=await this.repair(d.id);
   }
-  if(!result.ok&&result.code==='REPAIR_UNREACHABLE'){
-   this.journal(`Auto-fix postponed · ${d.id}`,`- Cause ${code}\n- The crawler service did not answer (REPAIR_UNREACHABLE); retried next cycle (still ${fixes.n}/${FIX_PER_DAY} today)`);
+  if(LEFT_BEHIND.has(result.code)&&tool!==RECYCLE&&(await recycle(result.code,'rule')).ok)result=await this.repair(d.id);
+  const unreachable=result.code==='REPAIR_UNREACHABLE',waits=fixes.waitSeq===seq?fixes.waits:0;
+  if(unreachable||NOT_YET.has(result.code)&&waits<NOT_YET_MAX){
+   if(!unreachable)this.state.fixes[d.id]={...fixes,waitSeq:seq,waits:waits+1};
+   this.journal(`Auto-fix postponed · ${d.id}`,`- Cause ${code}\n- ${unreachable?'The crawler service did not answer':'The phone was not free yet'} (${result.code}); retried next cycle (still ${fixes.n}/${FIX_PER_DAY} today)`);
    return 'deferred';
   }
   this.state.fixes[d.id]={day:fixes.day,n:fixes.n+1,lastSeq:seq,lastResult:result.ok?'repaired':result.code};
   this.save();
   const record={agent:AGENT,at:this.now(),device:d.id,self_fix:code,ok:result.ok,result:result.code||'ready',fixes_today:fixes.n+1,
-   decided_by:decision?'model':'rule',action,rest_min:minutes,...(restError?{rest_error:restError}:{})};
+   decided_by:decision?'model':'rule',action,rest_min:minutes,...(restError?{rest_error:restError}:{}),...(recycleError?{recycle_error:recycleError}:{})};
   this.append('digests.jsonl',JSON.stringify(record)+'\n');
   if(tool!==RECYCLE)this.rememberAction({device:d.id,code,tool,seq,args:minutes?{minutes}:{},why:decision?.why,by:decision?this.state.model?.served||'local':'rule',ok:result.ok,result:record.result,restMin:minutes},now);
   this.journal(`Auto-fix ${result.ok?'succeeded':'failed'} · ${d.id}`,`- Cause ${code}\n- Decision (${decision?this.modelName:'fixed rule, no model answer'}): ${decision?`${decision.action}. ${decision.why}`:action}${minutes?` (rest ${minutes} min)`:''}\n${decision?.code_change?`- Code change requested: ${decision.code_change}\n`:''}- Result ${record.result}, ${record.fixes_today}/${FIX_PER_DAY} today`);
@@ -383,7 +386,7 @@ class Watcher {
       if(dr?.guard_blocked)codes.push('PHONE_VISION_CAPTCHA:'+plan.fix.code);
       else{
        const r=await this.selfFix(d,plan.fix,now);
-       if(r===false)codes.push('SELF_FIX_FAILED:'+plan.fix.code);
+       if(r===false){codes.push(fixFailed(plan.fix.code,this.state.fixes[d.id]?.lastResult));explain[d.id]={d,seq:plan.fix.seq};}
        else if(r==='circuit_open')codes.push('CIRCUIT_OPEN:'+plan.fix.code);
       }
      }
@@ -397,7 +400,8 @@ class Watcher {
    // transfer: the OPPO came back as a MIDI device 12-02 23:28 and sat silent
    // for 10 hours). No code fix exists, so after 30 min a person is asked.
    const gone=(this.state.disconnected??={});
-   if(d.health==='disconnected'){gone[d.id]??=now;if(now-gone[d.id]>=30*60e3)codes.push('PHONE_DISCONNECTED');}
+   // A charge hold took it off USB on purpose and brings it back (service/charge_hold.js).
+   if(d.health==='disconnected'&&!heldUntil(this.db,d.id,now)){gone[d.id]??=now;if(now-gone[d.id]>=30*60e3)codes.push('PHONE_DISCONNECTED');}
    else delete gone[d.id];
    const p=this.has('device_pacing')?this.db.prepare('SELECT stopped_day,reason FROM device_pacing WHERE device_id=?').get(d.id):null;
    if(p&&p.stopped_day===day)codes.push('PACING_STOPPED:'+(p.reason||'UNKNOWN'));
@@ -434,21 +438,24 @@ class Watcher {
   }
   const held=(this.state.heldAlerts??={});
   const quiet=isQuietHours(now,this.env());
+  // Phones lost in the same round have one cause, the hub or its power: one message for all of them.
+  const since=this.state.disconnected||{},sameCause=id=>wanted[id]!=='PHONE_DISCONNECTED'?[id]:Object.keys(wanted).filter(x=>wanted[x]===wanted[id]&&since[x]===since[id]);
   for(const [id,value] of Object.entries(wanted)){
    if(this.state.alerts[id]===value)continue;
    if(quiet&&held[id]===value)continue;
-   const lines=value.split(',').map(c=>`- ${explainAlert(c)} [${c}]`).join('\n');
+   const ids=sameCause(id);
+   const lines=value.split(',').map(c=>`- ${explainAlert(c)} [${c}]`).join('\n')+(ids.length>1?'\n- They went at the same time: look at the USB hub, its power supply and its cable first.':'');
    const x=explain[id],decision=x?await this.decide(x.d,x.seq,now,['person'],this.state.fixes[id]?.day===day?this.state.fixes[id].n:0):null;
    const reading=decision?`\n${this.modelName}: ${decision.why}`+(decision.code_change?`\nOur code to look at: ${decision.code_change}`:''):'';
    const incNote=incidentContext[id]?.detailBlock?`\n${incidentContext[id].detailBlock}`:'';
    this.lastFeishuResult=null;
    const told=held[id]===value;   // held overnight and only now sent: the same request for a person
-   if(await this.feishu(`Crawler watcher alert (person needed): ${nameOf(id)}\n${lines}${reading}${incNote}`,{tier:'action',all:true,key:`alert:${id}:${value}`,source:'crawler-watcher'})){
-    if(this.lastFeishuResult?.held)held[id]=value;
-    else{this.state.alerts[id]=value;delete held[id];}
-    if(!told){
+   if(await this.feishu(`Crawler watcher alert (person needed): ${ids.map(nameOf).join(', ')}\n${lines}${reading}${incNote}`,{tier:'action',all:true,key:`alert:${ids.join('+')}:${value}`,source:'crawler-watcher'})){
+    for(const each of ids)if(this.lastFeishuResult?.held)held[each]=value;
+    else{this.state.alerts[each]=value;delete held[each];}
+    if(!told)for(const each of ids){
      const [kind,detail]=value.split(',')[0].split(':'),inc=incidentContext[id];
-     this.rememberEscalation({device:id,code:/^[A-Z][A-Z_]{3,}$/.test(detail||'')?detail:kind,op:inc?.incident.op||null,why:decision?.why||inc?.analysis.why||null,by:decision?this.state.model?.served||'local':'rule'},now);
+     this.rememberEscalation({device:each,code:/^[A-Z][A-Z_]{3,}$/.test(detail||'')?detail:kind,op:inc?.incident.op||null,why:decision?.why||inc?.analysis.why||null,by:decision?this.state.model?.served||'local':'rule'},now);
     }
    }
   }
@@ -590,6 +597,7 @@ class Watcher {
   await this.alerts(now,{incidentContext:inc.byDevice});this.save();
   await this.dispatchIncidents(inc.collected);this.save();
   await this.selfHeal(now);this.save();
+  await this.batteryAlerts(now);this.save();
   await this.fixDrafts();this.save();
   await this.webAuthHealth(now);this.save();
   if(this.checkup){await this.checkup.cycle(now);this.save();}
@@ -617,7 +625,7 @@ class Watcher {
  }
 }
 
-Object.assign(Watcher.prototype,...['pacing_context','daily_summary','notices','vision_eye','memory','self_heal'].map(name=>require('./'+name).methods));
+Object.assign(Watcher.prototype,...['pacing_context','daily_summary','notices','vision_eye','memory','self_heal','battery_care'].map(name=>require('./'+name).methods));
 
 if(require.main===module){
  const runtime=path.resolve(process.env.CRAWLER_RUNTIME_DIR||'runtime');

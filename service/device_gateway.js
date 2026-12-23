@@ -152,6 +152,7 @@ class DeviceGateway {
       const words=args.map(a=>a.startsWith("'")&&a.endsWith("'")?a.slice(1,-1):a);
       const safe=(args.length===1 && args[0]==='reconnect' && this.store.assertLease(lease).owner==='local:connection-repair')||
         (words[0]==='forward'&&words[1]==='--remove'&&/^tcp:\d+$/.test(words[2]||'')&&words.length===3)||
+        (words[0]==='forward'&&words[1]==='--list'&&words.length===2)||
         (words[0]==='reverse'&&words[1]==='--remove'&&/^tcp:\d+$/.test(words[2]||'')&&words.length===3)||
         (words[0]==='shell'&&words[1]==='pidof'&&/^xhs-lab-frida-[\w.-]+$/.test(words[2]||'')&&words.length===3)||
         (words[0]==='shell'&&words[1]==='su'&&words[2]==='-c'&&/^(?:cat \/proc\/(\d+)\/stat 2>\/dev\/null \|\| test ! -d \/proc\/\1|kill (?:-KILL )?\d+)$/.test(words[3]||'')&&words.length===4);

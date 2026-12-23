@@ -364,6 +364,10 @@ test('helper units: campaign/cover failures are lasting must findings, quickshel
   // Timer disabled -> its failed job is not reported; stopped-but-enabled timer is.
   assert.deepEqual(ck.unitFindings([timer('campaign-posts-check.timer', false, 'inactive'), job('campaign-posts-check.service', 'exit-code')], now - 3 * HOUR, now), []);
   assert.deepEqual(ck.unitFindings([timer('post-cover-sweep.timer', true, 'inactive')], now - 3 * HOUR, now).map((f) => f.key), ['timer:post-cover-sweep.timer']);
+  // Without the readings no battery or heat alert can come (enabled 12-23).
+  const readings = 'crawler-device-telemetry';
+  assert.deepEqual(ck.unitFindings([timer(readings + '.timer', true, 'inactive')], now - 3 * HOUR, now).map((f) => [f.key, f.must]), [[`timer:${readings}.timer`, true]]);
+  assert.deepEqual(ck.unitFindings([timer(readings + '.timer'), job(readings + '.service', 'exit-code')], now - 3 * HOUR, now).map((f) => [f.key, f.must]), [[`aux:${readings}.service`, true]]);
   // rulab while enabled: a failed run is a job_failed finding.
   const rulab = ck.unitFindings([timer('rulab-fashion-hydrate.timer'), { ...job('rulab-fashion-hydrate.service', 'exit-code'), unitFileState: 'static' }], now - 3 * HOUR, now);
   assert.equal(rulab.length, 1);

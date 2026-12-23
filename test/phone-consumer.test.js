@@ -470,3 +470,26 @@ test('a list with altered note ids is no result: another device reads it, and th
  assert.equal(facts.platform_signal,true);assert.match(facts.meaning,/altered note ids/);
  assert.ok(require('../tools/watcher/watcher').DETECTION.has('XHS_NOTE_IDS_ALTERED'));
 });
+
+// Redmi 12-16 14:06 and 12-23 11:49 KST: an attach that hung took the phone out with no second try.
+test('any failed attach gets one paused retry with this phone\'s own observer and server renewed',async t=>{
+ for(const [code,exception_type,renewed] of [['CAPTURE_FAILED','ObserverStartTimeout',true],['CAPTURE_FAILED','ServerNotRunningError',true],['CAPTURE_FAILED',undefined,true],['CAPTURE_OBSERVER_TIMEOUT',undefined,true],['CAPTURE_FAILED','ProcessNotFoundError',false],['APP_MAIN_PROCESS_MISMATCH','ProcessNotFound',false]]){
+  for(const again of [false,true]){
+   const f=fixture(t);let attempts=0;
+   f.consumer.observer={close:async()=>f.events.push('observer-close'),alive:()=>false};
+   f.consumer.transportFactory=()=>({wait:async ms=>f.events.push('wait '+ms)});
+   f.runtime.restartApp=async()=>{f.events.push('restart');return {pid:2,endpoint:'127.0.0.1:4001'};};
+   f.consumer.capture=async options=>{
+    if(++attempts===1||again)throw Object.assign(Error(code),{code,scope:'device',diagnostics:{stage:'attachment',exception_type}});
+    await options.trigger();return {captured_at_ms:1000,status:200,operation:options.operation,request:{query:[]},effective_sort:'general',response:{data:{items:[{id:id(1),desc:'body'}],has_more:false}}};
+   };
+   f.worker.dispatch();await Promise.all(f.worker.active.values());
+   const label=`${code}/${exception_type}/${again}`;
+   assert.equal(attempts,2,label);
+   assert.deepEqual(f.events.slice(0,f.events.indexOf('restart')+1).filter(e=>/close|wait|restart/.test(e)),[...(renewed?['observer-close','close']:[]),'wait 3000','restart'],label);
+   assert.equal(f.events.filter(e=>e==='restart').length,1,label);
+   assert.equal(f.store.devices()[0].health,again?'unavailable':'ready',label);
+   assert.equal(f.events.filter(e=>e==='submit').length,again?0:1,'no input before an observer is there');
+  }
+ }
+});

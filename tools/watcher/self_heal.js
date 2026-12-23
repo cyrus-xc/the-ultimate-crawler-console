@@ -2,7 +2,7 @@
 // Watcher part: runs the bounded playbooks (tools/brain/playbooks.js) when code sees their case:
 //   phone gone            -> reconnect that phone, then its USB port
 //   phone proxy down      -> restart and prove the exit, or keep the phone closed and tell a person once
-//   hot or full battery   -> charge switch, and a pause above 42C
+//   hot or full battery   -> charge switch, and a pause above 42C (battery_care.js)
 //   brake, fault, stop    -> a standby covers, waiting follows move
 //   no device for a platform -> collectors are asked to wait
 // WATCHER_PLAYBOOKS=0 turns all of it off; the watcher then works as before.
@@ -11,7 +11,7 @@ const {promisify}=require('node:util');
 const execFile=promisify(require('node:child_process').execFile);
 const {AndroidAdb}=require('../../android/android_adb');
 const {PlaybookExecutor}=require('../brain/playbooks');
-const {proxyHealthy,findUhubctl,BATTERY_RULES}=require('../brain/playbook_phone');
+const {proxyHealthy,findUhubctl}=require('../brain/playbook_phone');
 const {readDirective,outReason,notReady,devicesFor,serves,XHS}=require('../brain/playbook_fleet');
 const {inspectPhoneFaultVision,dismissPhonePopupWithVision}=require('./vision_triage');
 const {probePhoneProxy,loadPhoneProxies}=require('./phone_proxy');
@@ -19,7 +19,7 @@ const {OFFLINE_MS}=require('../../service/usb_power');
 const {listConfiguredStandbys}=require('../../service/fleet_roles');
 const {MIN,HOUR}=require('./common');
 
-const RECHECK_MS=15*MIN,PROXY_RETRY_MS=HOUR,THERMAL_EVERY_MS=20*MIN,TELEMETRY_STALE_MS=15*MIN,BACKPRESSURE_MIN=30;
+const RECHECK_MS=15*MIN,PROXY_RETRY_MS=HOUR,BACKPRESSURE_MIN=30;
 const ON_SCREEN=new Set(['device.dismiss_harmless_popup','phone.frida_recycle']);
 
 // Phones that wait to cover for another: "hot_standby" in config/pacing.json (android section).
@@ -44,6 +44,9 @@ function createHealer(w,extra={}){
   ...extra,
  });
 }
+
+// The service answers 200 once it has looked, also when the device stays out; its code says why.
+const repaired=(r,back)=>r.ok&&back?{ok:true}:{ok:false,code:({SERVICE_UNREACHABLE:'REPAIR_UNREACHABLE',SERVICE_TIMEOUT:'REPAIR_TIMEOUT'})[r.code]||r.code||r.body.code||'STILL_UNAVAILABLE'};
 
 const methods={
  async serviceCall(route,body,{timeoutMs=30000}={}){
@@ -90,17 +93,6 @@ const methods={
   if(since===undefined||now-since<=OFFLINE_MS)return;
   const r=await this.playbook('phone.adb_reconnect_single',{serial:d.serial},{code:'PHONE_DISCONNECTED'});
   if(!r.ok)await this.playbook('phone.usb_port_power_cycle',{serial:d.serial},{code:'PHONE_DISCONNECTED'});
- },
- // The 5-minute telemetry only says when to look; the playbook reads the phone itself.
- async careForBattery(d,now,last){
-  let t;try{t=JSON.parse(fs.readFileSync(path.join(this.dir,'device-telemetry.json'),'utf8')).devices[d.serial];}catch{return;}
-  const {level_pct:level,temp_c:temp,powered}=t?.battery||{},pause=this.guard?.state.pauses[d.id],ours=pause?.codes.includes('THERMAL');
-  if(!(now-Date.parse(t?.collected_at)<TELEMETRY_STALE_MS)||!Number.isFinite(level)||!Number.isFinite(temp))return;
-  const R=BATTERY_RULES,hot=temp>=R.pause_c,urgent=hot&&!(ours&&pause.until-now>15*MIN);
-  const due=hot||(ours&&temp<=R.resume_c)||(level>=R.stop_pct&&powered)||(level<=R.start_pct&&!powered&&temp<=R.resume_c);
-  if(!due||(!urgent&&now-(last[d.id]??-Infinity)<THERMAL_EVERY_MS))return;
-  last[d.id]=now;
-  await this.playbook('phone.thermal_charge_guard',{serial:d.serial},{code:hot?'BATTERY_HOT':'BATTERY_CHARGE_RANGE'});
  },
  // Once when a phone goes out; undone when it is back.
  async coverFor(d,covered){
@@ -155,12 +147,15 @@ const methods={
   return 'PROXY_FAIL_CLOSED:'+closed().reason;
  },
 
- // ---- a web session after a transient failure ----
+ // ---- the service's own guarded repairs, after a transient failure ----
+ async repair(id){
+  const r=await this.serviceCall('/v1/devices/repair-connection',{device_id:id},{timeoutMs:120000});
+  return repaired(r,r.body.health==='ready');
+ },
  // Never clears a platform fault or a quarantine: one that came up meanwhile stays for a person.
  async recoverWeb(id,code){
   const r=await this.serviceCall('/v1/devices/'+encodeURIComponent(id)+'/recover',{clear_faults:false,unquarantine:false,by:'crawler-watcher',reason:'transient_'+String(code||'socket').toLowerCase()});
-  if(r.ok&&(r.body.recovered||r.body.device?.health==='ready'))return {ok:true};
-  return {ok:false,code:({SERVICE_UNREACHABLE:'REPAIR_UNREACHABLE',SERVICE_TIMEOUT:'REPAIR_TIMEOUT'})[r.code]||r.code||'HTTP_200'};
+  return repaired(r,r.body.recovered||r.body.device?.health==='ready');
  },
 };
 module.exports={methods,createHealer,configuredStandbys};

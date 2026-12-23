@@ -8,9 +8,10 @@ const { Store } = require('../service/store');
 const { Pacer, loadProfile, localDay } = require('../service/pacer');
 const { incidentFacts } = require('../tools/watcher/facts');
 const { Watcher } = require('../tools/watcher/watcher');
+const { Guard } = require('../tools/watcher/guard');
 
 const MIN = 60000;
-const HOUR = 60 * MIN;
+const HOUR = 60 * MIN, DAY_MS = 24 * HOUR;
 
 test('lone PROFILE_STATE_UNAVAILABLE on web keeps web ready & excludes unit; two in a row marks unavailable', (t) => {
   let now = Date.UTC(2026, 11, 13, 5, 26, 0);
@@ -125,4 +126,36 @@ test('incidentFacts identifies deep_search_swipe_burst on OPPO 15:13 replay & wa
   assert.ok(r.candidates.some((c) => c.id === 'deep_search_swipe_burst'), 'must surface deep_search_swipe_burst');
   assert.ok(r.candidates.some((c) => c.id === 'search_burst'), '11.5 min < 25 min probation rule also surfaces search_burst');
   assert.equal(r.facts.daily_cap, 80);
+});
+
+test('pacingContext: one refusal is one signal, a discovery is a bypass only while this very phone sleeps, a shared exit is named', (t) => {
+  const OPPO = 'android:c7dee0b3', REDMI = 'android:7e9c701e', at = Date.parse('2026-12-23T12:00:00+08:00');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ucc-context-')), proxies = path.join(tmp, 'proxies.json'), before = process.env.CRAWLER_PHONE_PROXIES_FILE;
+  let now = at;
+  const store = new Store(path.join(tmp, 'queue.db'), { now: () => now });
+  store.register({ id: OPPO, kind: 'android', serial: 'c7dee0b3', capabilities: [{ platform: 'xiaohongshu', operation: 'profile.posts' }] });
+  const w = new Watcher({ runtime: tmp, now: () => at });
+  w.guard = new Guard(w);
+  t.after(() => {
+    w.db.close(); store.close(); fs.rmSync(tmp, { recursive: true, force: true });
+    if (before === undefined) delete process.env.CRAWLER_PHONE_PROXIES_FILE; else process.env.CRAWLER_PHONE_PROXIES_FILE = before;
+  });
+  const event = (when, type, payload) => { now = when; store.event(null, type, { device_id: OPPO, ...payload }); };
+  const clock = (hm) => Date.parse(`2026-12-23T${hm}:00+08:00`);
+  // 09:00: one dialog writes three records. 10:30: a second one.
+  event(clock('09:00'), 'device.incident', { kind: 'platform_signal', code: 'VERIFICATION_REQUIRED' });
+  event(clock('09:00') + 5000, 'discovery.failed', { code: 'VERIFICATION_REQUIRED' });
+  event(clock('09:01'), 'discovery.failed', { code: 'VERIFICATION_REQUIRED' });
+  event(clock('10:30'), 'discovery.failed', { code: 'VERIFICATION_REQUIRED' });
+  // Its nights move from day to day; the pacer knows by how much.
+  const pacer = new Pacer(store, loadProfile('human_v1'), { now: () => now });
+  const hours = Array.from({ length: 24 }, (_, h) => at - DAY_MS + h * HOUR), sleeping = hours.filter((h) => pacer.sleepWindow(OPPO, h));
+  assert.ok(sleeping.length > 2 && sleeping.length < 12);
+  for (const h of hours) event(h, 'lease.acquired', { owner: 'discovery:pipeline:x' });
+  fs.writeFileSync(proxies, JSON.stringify({ [OPPO]: { exit_ip: '203.0.113.7' }, [REDMI]: { exit_ip: '203.0.113.7' }, 'android:p3': { exit_ip: '203.0.113.9' } }));
+  process.env.CRAWLER_PHONE_PROXIES_FILE = proxies;
+  const ctx = w.pacingContext(OPPO, { pacing: {} }, at);
+  assert.deepEqual([ctx.discoveryTrustSignals48h, ctx.trustSignals48h, ctx.discoveryBypass48h], [2, 2, sleeping.length]);
+  assert.deepEqual(ctx.proxyCollision, { ip_collision: true, asn_collision: false, peers: [REDMI] });
+  assert.equal(w.pacingContext('android:p3', { pacing: {} }, at).proxyCollision.ip_collision, false);
 });

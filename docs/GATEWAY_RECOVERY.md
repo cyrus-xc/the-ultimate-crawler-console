@@ -24,4 +24,8 @@ If an interrupted command remains in the ledger, its phone stays isolated until
 the operator or trusted supervisor verifies that input stopped. Other devices can
 accept work immediately. Existing quarantines retain their recorded causes.
 
-The first quarantine repair is due after five seconds. Each failure doubles the interval up to 24 hours. At that limit retries continue daily. The service reconstructs the next deadline from the current incident’s persistent events.
+The first quarantine repair is due after five seconds. Each failure doubles the interval up to 24 hours. At that limit retries continue daily. The service reconstructs the next deadline from the current incident’s persistent events. A phone that was away and comes back is tried again after five seconds, with the count starting over.
+
+Before a repair looks for running input, the phone's adapter ends what it left behind itself when USB went away in the middle of a read: its own observer, its own forward and the Frida server it started, each checked by pid and start time. Anything else on the phone is left alone and keeps it isolated (`PHONE_OBSERVER_ACTIVE`, `PHONE_INPUT_ACTIVE`, `PHONE_FORWARD_ACTIVE`).
+
+An observer that does not attach is closed together with the server the service started, and the attach is tried once more after 2 to 4 seconds. The adb server and other phones are not touched.

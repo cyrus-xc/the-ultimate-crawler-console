@@ -1,6 +1,10 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const fail=code=>Object.assign(Error(code),{code,scope:'device'});
+// An App we have just launched is left alone for a moment, and its pid is read again, before
+// anything attaches to it. Of the 137 attempts with a launch 12-09..12-23, two hung at the attach
+// (Redmi 12-16 14:06, 12-23 11:49 KST) and two found the pid replaced; no other attempt hung.
+const LAUNCH_SETTLE_MS=2000;
 // Extracted from the previous bridge. No App service invocation lives here.
 function foregroundMainPid(activity,candidates){
  const resumed=[...activity.matchAll(/mResumedActivity:\s*ActivityRecord\{(\S+)\s+[^\n]*?com\.xingin\.xhs\//g)].map(m=>m[1]);
@@ -33,6 +37,10 @@ class PhoneRuntime {
   try{return (await adb.shell('pidof',name)).trim();}
   catch(error){if(['LEASE_LOST','DEVICE_CONTROL_LOST','STOP_REQUESTED'].includes(error.code))throw error;return '';}
  }
+ async forwarded(adb=this.adb){
+  const list=await adb.command(['forward','--list'],{device:false});
+  return list.split('\n').some(line=>{const [serial,local,remote]=line.trim().split(/\s+/);return serial===adb.serial&&local===`tcp:${this.forward}`&&remote===`tcp:${this.devicePort}`;});
+ }
  async verifyApp(){
   const info=await this.adb.shell('dumpsys','package',this.contract.package);
   if(info.match(/\bversionName=([^\s]+)/)?.[1]!==this.contract.version)throw fail('APP_VERSION_MISMATCH');
@@ -64,8 +72,7 @@ class PhoneRuntime {
   const start=processStart(await this.root(`cat /proc/${pid}/stat`));
   if(!start)throw fail('RUNTIME_PROCESS_IDENTITY_UNAVAILABLE');
   if(this.ownedServer?.pid!==pid||this.ownedServer.start!==start)this.ownedServer={pid,start};
-  const forwards=await this.adb.command(['forward','--list'],{device:false});
-  if(this.forward&&!forwards.split('\n').some(line=>{const [serial,local,remote]=line.trim().split(/\s+/);return serial===this.adb.serial&&local===`tcp:${this.forward}`&&remote===`tcp:${this.devicePort}`;}))this.forward=null;
+  if(this.forward&&!await this.forwarded())this.forward=null;
   if(!this.forward){
    this.forward=Number((await this.adb.command(['forward','tcp:0',`tcp:${this.devicePort}`])).trim());
    if(!Number.isInteger(this.forward)||this.forward<1||this.forward>65535){this.forward=null;throw fail('FORWARD_FAILED');}
@@ -97,6 +104,8 @@ class PhoneRuntime {
  async launchApp(){
   try{await this.adb.shell('monkey','-p',this.contract.package,'-c','android.intent.category.LAUNCHER','1');}
   catch(error){if(error.code!=='ADB_COMMAND_FAILED')throw error;}
+  if(!await this.waitForForeground())return null;
+  await this.adb.wait(LAUNCH_SETTLE_MS);
   return this.waitForForeground();
  }
  async startApp(recoverLaunch){
@@ -126,7 +135,15 @@ class PhoneRuntime {
   // The caller keeps its device lease through cleanup. A supervisor may provide
   // a lease-only cleanupAdb so cancellation cannot suppress owned cleanup.
   const errors=[];
-  if(this.forward){try{await this.cleanupAdb.command(['forward','--remove',`tcp:${this.forward}`]);this.forward=null;}catch(error){errors.push(error);}}
+  if(this.forward){
+   try{
+    // adb drops its forwards with the phone's USB connection and with its own server. Asking it to
+    // remove such a one fails, and that alone isolated a phone.
+    try{await this.cleanupAdb.command(['forward','--remove',`tcp:${this.forward}`]);}
+    catch(error){if(await this.forwarded(this.cleanupAdb).catch(()=>true))throw error;}
+    this.forward=null;
+   }catch(error){errors.push(error);}
+  }
   if(this.ownedServer){
    try{
     const {pid,start}=this.ownedServer;

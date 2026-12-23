@@ -42,7 +42,9 @@ Every script defaults to `--dry-run` / `audit` (read-only), operates on one expl
    - Start & verify proxy isolation: `sh deploy/phone/proxy/verify.sh --serial <ADB_SERIAL>`
    - Disable Play Store / vendor App Store auto-updates on the phone manually so `com.xingin.xhs` does not silently upgrade past the verified Frida contract.
    - Register the phone's `exit_ip` / `asn` metadata in `config/phone-proxies.json` and check IP/ASN collision audit.
-   - Register the phone in `config/pacing.json` with `"role": "warm_in"` (2-hour smooth ramp) or `"hot_standby"` before promoting to `"active"`.
+   - Register the phone in `config/pacing.json`: an entry under `devices` with `"role": "warm_in"` (2-hour smooth ramp) or `"hot_standby"` before promoting to `"active"`, and its hours under `sleep`. Without both it takes no work (`PACING_ENTRY_MISSING`, `PACING_SLEEP_MISSING`).
+   - Pin at least the `asn` of a proxied phone; pin `exit_ip` alone only for a static address. The exit check sees IPv4 only: `XHS_PROXY_V6KILL` must be loaded (`verify.sh` checks it).
+   - Follows, messages and posts need both the id in `PHONE_ACTIVITY` and an entry with active hours in `config/activity.json`.
 
 ## Rollback（回滚步骤）
 

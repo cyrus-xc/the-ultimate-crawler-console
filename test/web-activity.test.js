@@ -158,7 +158,8 @@ test('a phone in use asks for itself back from browsing when approved work is du
  const phone='android:fake';
  store.register({id:phone,kind:'android',serial:'fake',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
  store.modes=new DeviceModes(store);
- const pacer=new Pacer(store,loadProfile('human_v1'),{now:()=>now,random:()=>.5});
+ const profile=loadProfile('human_v1');profile.android.devices[phone]={};profile.android.sleep[phone]=['01:00','06:00'];
+ const pacer=new Pacer(store,profile,{now:()=>now,random:()=>.5});
  const activity=new WebActivity(store,new Map([[phone,{activity:async()=>({})}]]),{pacer,random:()=>.5,plan:{devices:{}},phoneActivity:true});
  t.after(async()=>{await activity.close();store.close();});
  store.externalLease(phone,'local:phone-warmup');

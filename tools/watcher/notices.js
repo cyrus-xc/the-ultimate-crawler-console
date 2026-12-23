@@ -28,9 +28,10 @@ const methods={
   }
   m.downSince=m.downSince||now;m.up=false;m.checked=now;
   if(!m.alerted&&now-m.downSince>=10*MIN){
-   m.alerted=true;
-   this.journal("Model offline",(m.served||source.model)+" has not answered since "+stamp(m.downSince));
-   await this.feishu("Local model "+(m.served||source.model)+" has been offline since "+stamp(m.downSince).slice(11)+". Crawling continues; incident analysis, DM and post drafting are paused until it is back.",{tier:'action',key:'model:offline',source:'crawler-watcher',alreadyJournaled:true});
+   if(!m.journaled)this.journal("Model offline",(m.served||source.model)+" has not answered since "+stamp(m.downSince));
+   m.journaled=true;
+   // Told only once it was sent: a failed send is tried again in the next cycle.
+   m.alerted=await this.feishu("Local model "+(m.served||source.model)+" has been offline since "+stamp(m.downSince).slice(11)+". Crawling continues; incident analysis, DM and post drafting are paused until it is back.",{tier:'action',key:'model:offline',source:'crawler-watcher',alreadyJournaled:true});
   }
  },
  // ---- fix drafts (tools/fixer/draft.js, its own timer) ----

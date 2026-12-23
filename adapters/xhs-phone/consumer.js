@@ -90,6 +90,15 @@ function makeTransport({gateway,store,claim,context,cleanup=false,drainOnStop=fa
 // pages that never loaded. nextPage's own limits (12 scrolls, or two that move
 // nothing) end a page that does not come; the window only has to outlast them.
 const LATER_PAGE_SECONDS=150;
+// The observer did not attach: perform_action never came, so no input was made and
+// no response could be missed. A pause of 2-4 s, one ordinary App restart, then once
+// more. A pid the restarted App no longer has is named by capture_cli, not
+// CAPTURE_FAILED (OPPO 12-08 11:19 and 12-14 09:38); another package under that pid
+// is no such case.
+const ATTACH_RETRY_MS=2000;
+const APP_ONLY=new Set(['ProcessNotFound','ProcessNotFoundError','ProcessNotRespondingError']);
+const attachFailed=error=>error.diagnostics?.stage==='attachment'&&
+ (['CAPTURE_FAILED','CAPTURE_OBSERVER_TIMEOUT'].includes(error.code)||error.code==='APP_MAIN_PROCESS_MISMATCH'&&error.diagnostics.exception_type==='ProcessNotFound');
 class PhoneConsumer {
  constructor({store,gateway,deviceId,python,contractPath,binary,sha256,selectorRoot,verifiedOperations=[],runtimeFactory,navFactory,capture,observerFactory,transportFactory=makeTransport,timeoutSeconds=45,searchInput='clipboard',clipboardBrowser=null,stateFile=null,random=Math.random,now=()=>Date.now(),onProfileVisit=null}={}){
   if(!store||!gateway||!deviceId)throw failure('INVALID_PHONE_CONSUMER_CONFIG');
@@ -196,18 +205,13 @@ class PhoneConsumer {
    const capture=async(native,values,trigger,timeoutSeconds=this.timeoutSeconds)=>{
     const read=()=>this.capture({python:this.python,contractPath:this.contractPath,...session,operation:native,values,privateMedia:Boolean(context.discovery),trigger:control=>context.input(()=>trigger(control)),guard:context.guard,signal:context.signal,timeoutSeconds});
     try{return await read();}catch(error){
-     // Attachment failed before perform_action: no UI input or response could
-     // have occurred. A single ordinary App restart gives Frida a fresh PID.
-     const exception=error.diagnostics?.exception_type;
-     const attachmentFailure=['ProcessNotRespondingError','ProcessNotFoundError','ProcessNotFound','TransportError','NotSupportedError'].includes(exception);
-     // The observer host's own attach names its failure (capture_cli): a pid the
-     // restarted App no longer has comes back as APP_MAIN_PROCESS_MISMATCH /
-     // ProcessNotFound, not CAPTURE_FAILED (OPPO 12-08 11:19 and 12-14 09:38,
-     // both after committed pages; the next read succeeded on a fresh pid).
-     const namedCode=error.code==='CAPTURE_FAILED'||error.code==='APP_MAIN_PROCESS_MISMATCH';
-     if(heldNote||attachmentRestarted||!namedCode||error.diagnostics?.stage!=='attachment'||!attachmentFailure)throw error;
+     if(heldNote||attachmentRestarted||!attachFailed(error))throw error;
      attachmentRestarted=true;context.guard();
-     if(['TransportError','NotSupportedError'].includes(exception)){await this.observer?.close();await runtime.close();}
+     // Only a process the App no longer has, or one that did not answer, leaves
+     // our server above suspicion. Otherwise this phone's own observer, server
+     // and forward go first; adb and the other phones are never touched.
+     if(!APP_ONLY.has(error.diagnostics.exception_type)){await this.observer?.close();await runtime.close();}
+     await adb.wait(Math.round(ATTACH_RETRY_MS*(1+this.random())));context.guard();
      session=await runtime.restartApp();context.guard();return read();
     }
    };
@@ -425,5 +429,14 @@ class PhoneConsumer {
   const tmp=this.stateFile+'.tmp';fs.writeFileSync(tmp,JSON.stringify({forward:this.runtimeState.forward,ownedServer:this.runtimeState.ownedServer}),{mode:0o600});fs.renameSync(tmp,this.stateFile);
  }
  async close(){await this.observer?.close();}
+ // What a failed cleanup left behind, for instance when USB went away in the middle of a read: our
+ // observer here, our forward, and the server recorded as ours by pid and start time. The repair of an
+ // isolated phone asks for this under its own lease, before it asks whether the phone is idle; the
+ // server alone kept that answer at "no" until a person came (up to 35 hours, 11-10 and 11-12).
+ async finishCleanup(lease){
+  const adb=this.transportFactory({gateway:this.gateway,store:this.store,claim:{device_id:this.deviceId,lease},context:{guard:()=>{}},cleanup:true});
+  await this.observer?.close();
+  try{await this.runtimeFactory(adb,adb).close();}finally{this.saveState();}
+ }
 }
 module.exports={PhoneConsumer,makeTransport,observedCursor,combinedEnvelope,VERSION,NATIVE};

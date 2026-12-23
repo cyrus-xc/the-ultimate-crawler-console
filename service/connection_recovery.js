@@ -10,6 +10,7 @@ function requireOnline(transport){
 const {verifyPhoneIdle}=require('./phone_idle');
 const {PhoneRecoveryLog}=require('./phone_recovery_log');
 const {UsbPower}=require('./usb_power');
+const {heldUntil}=require('./charge_hold');
 // A phone a UI miss left unavailable (an App that ended at attachment, a
 // missing filter control) used to wait for an operator: OPPO sat out 12-05
 // from 18:06 on. It is now repaired on its own, with the same incident check
@@ -25,10 +26,12 @@ const UI_REPAIRS_PER_DAY=6;
 // (user's rule, 12-07, when the Redmi lost it twice within ten minutes).
 const APP_ENDS_PER_DAY=3,DAY=86400000,DAY_START=5*3600000-8*3600000;
 const phoneDay=now=>Math.floor((now-DAY_START)/DAY)*DAY+DAY_START;
+// Why the phone could not be proven idle, in this service's own words.
+const idleCode=error=>/^PHONE_[A-Z_]+$/.test(error?.code)?error.code:'PHONE_IDLE_CHECK_FAILED';
 
 class ConnectionRecovery {
- constructor(store,gateway,inventory,{hasDisplay=()=>false,pollMs=1000,retryMs=60000,waitMs=800,attempts=24,sleep=delay,verifyIdle=serial=>verifyPhoneIdle(serial,{adbPath:gateway.adbPath}),usbPower=new UsbPower(store)}={}){
-  Object.assign(this,{store,gateway,inventory,hasDisplay,pollMs,retryMs,waitMs,attempts,sleep,verifyIdle,usbPower});
+ constructor(store,gateway,inventory,{hasDisplay=()=>false,pollMs=1000,retryMs=60000,waitMs=800,attempts=24,sleep=delay,verifyIdle=serial=>verifyPhoneIdle(serial,{adbPath:gateway.adbPath}),finishCleanup=async()=>{},usbPower=new UsbPower(store)}={}){
+  Object.assign(this,{store,gateway,inventory,hasDisplay,pollMs,retryMs,waitMs,attempts,sleep,verifyIdle,finishCleanup,usbPower});
   this.log=new PhoneRecoveryLog(store);
   this.pending=new Map();
   this.lastAttempt=new Map();
@@ -69,7 +72,9 @@ class ConnectionRecovery {
   this.gateway.beforeCommand();
   if(schedule && this.store.db.prepare("SELECT 1 FROM attempts WHERE device_id=? AND finished IS NULL").get(id))throw problem('DEVICE_BUSY',409);
   const lease=this.store.externalLease(id,'local:connection-repair',{connectionRepair:true});
-  let verified=false;
+  // `kept`: why the phone stays out of service, for whoever asked. Without it the
+  // watcher read a refused repair as "HTTP_200" and spent its daily tries on it.
+  let verified=false,kept=null;
   try{
    let transport=await this.readTransport(device.serial),cycled=false;
    // Only a repair someone asked for may switch the USB port, once; this lease keeps every other use away.
@@ -97,22 +102,27 @@ class ConnectionRecovery {
    requireOnline(transport);
    this.store.heartbeat(lease);
    if(schedule){
+    // Its adapter first removes what it left there itself; whether that was all, the idle check says.
+    try{await this.finishCleanup(id,lease);}catch{}
+    this.store.heartbeat(lease);
     try{await this.verifyIdle(device.serial);}
-    catch(error){throw problem(/^PHONE_[A-Z_]+$/.test(error.code)?error.code:'PHONE_IDLE_CHECK_FAILED',409);}
+    catch(error){throw problem(idleCode(error),409);}
    }
    // A phone left unavailable by a UI-observation failure (first page, next
    // page, blocking overlay) returns to service only after its recorded
    // incident is confirmed and the phone is proven idle.
    if((manual||uiMiss)&&!schedule&&device.health==='unavailable'){
     const failure=this.store.profileFailureForRepair(id);
-    if(failure){
-     let idle=false;
-     try{await this.verifyIdle(device.serial);idle=true;}catch{/* An incomplete probe cannot restore health. */}
-     if(idle&&!this.closed){
+    if(!failure)kept=Object.keys(device.faults).length?null:'FAILURE_NOT_REPAIRABLE';
+    else{
+     // An incomplete probe cannot restore health.
+     try{await this.verifyIdle(device.serial);}catch(error){kept=idleCode(error);}
+     if(!kept&&!this.closed){
       requireOnline(await this.readTransport(device.serial));
       this.store.heartbeat(lease);
       this.gateway.beforeCommand();
-      if(!this.hasDisplay(id)&&!this.gateway.recoveryFaults.has(id))this.store.restoreProfileFailure(lease,failure.seq);
+      if(this.hasDisplay(id)||this.gateway.recoveryFaults.has(id))kept='DEVICE_BUSY';
+      else if(!this.store.restoreProfileFailure(lease,failure.seq))kept='RECOVERY_SUPERSEDED';
      }
     }
    }
@@ -125,7 +135,8 @@ class ConnectionRecovery {
     this.store.releaseExternal(lease);
     if(schedule)this.gateway.recoverDevice(id,{stopped:true});
     const healthy=(!!schedule||current.health==='ready') && !Object.keys(current.faults).length;
-    this.store.event(null,'device.connection_verified',{device_id:id,manual,healthy,...(uiMiss?{auto:'ui_miss'}:{})});
+    if(healthy)kept=null;
+    this.store.event(null,'device.connection_verified',{device_id:id,manual,healthy,...(uiMiss?{auto:'ui_miss'}:{}),...(kept?{code:kept}:{})});
    });
    verified=true;
   }finally{
@@ -135,7 +146,7 @@ class ConnectionRecovery {
    }
   }
   const current=this.store.devices().find(d=>d.id===id);
-  return {connection_state:'device',health:current.health,capabilities:current.capabilities.length};
+  return {connection_state:'device',health:current.health,capabilities:current.capabilities.length,...(kept?{code:kept}:{})};
  }
  async waitOnline(lease,serial){
   const deadline=performance.now()+20000;let transport;
@@ -156,8 +167,13 @@ class ConnectionRecovery {
   if(this.closed)return;
   if(this.inventory.lastError||!this.inventory.snapshot)this.usbPower.forget();
   for(const device of this.store.devices()){
-   if(device.kind==='android'&&this.inventory.snapshot&&!this.inventory.lastError)this.usbPower.observe(device.serial,this.inventory.snapshot.get(device.serial)?.state);
-   if(device.kind!=='android'||this.isRepairing(device.id))continue;
+   if(device.kind!=='android')continue;
+   if(this.inventory.snapshot&&!this.inventory.lastError){
+    const seen=this.inventory.snapshot.get(device.serial)?.state;
+    this.usbPower.observe(device.serial,seen);this.log.seen(device.id,seen==='device');
+   }
+   // A repair refuses a phone whose screen someone watches; asked anyway, each refusal used up one of its tries.
+   if(this.isRepairing(device.id)||this.hasDisplay(device.id))continue;
    if(device.quarantined){
     if(this.store.now()>=this.log.schedule(device.id).next)this.repair(device.id,{manual:false}).catch(()=>{});
     continue;
@@ -168,7 +184,7 @@ class ConnectionRecovery {
     if(failure)this.repair(device.id,{manual:false,uiMiss:failure.seq}).catch(()=>{});
     continue;
    }
-   if(device.owner||state!=='offline')continue;
+   if(device.owner||state!=='offline'||heldUntil(this.store.db,device.id,this.store.now()))continue;
    if(this.store.now()-(this.lastAttempt.get(device.id)??-Infinity)<this.retryMs)continue;
    this.lastAttempt.set(device.id,this.store.now());
    this.repair(device.id,{manual:false}).catch(()=>{});

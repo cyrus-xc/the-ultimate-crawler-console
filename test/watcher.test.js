@@ -307,6 +307,21 @@ test('an unreachable local model is reported once after 10 minutes, and once whe
  assert.equal(texts().filter(x=>/back online/.test(x)).length,1);
 });
 
+test('the alert about a lost local model that Feishu did not take is sent in a later cycle, and is in the journal once',async t=>{
+ const f=setup(t);let chat=false;const sent=[];
+ const fetchImpl=async(url,options={})=>{
+  if(url.endsWith('/v1/models'))throw new Error('ECONNREFUSED');
+  if(url.includes('/im/v1/messages')){if(!chat)throw new Error('ETIMEDOUT');sent.push(JSON.parse(JSON.parse(options.body).content).text);}
+  return f.fetchImpl(url,options);};
+ const w=new Watcher({runtime:f.runtime,env:f.env,now:f.now,fetchImpl});
+ for(let i=0;i<4;i++){await w.modelHealth(f.now());f.at(f.now()+11*60000);}
+ assert.deepEqual(sent,[]);
+ chat=true;
+ for(let i=0;i<3;i++){await w.modelHealth(f.now());f.at(f.now()+11*60000);}
+ assert.equal(sent.filter(x=>/offline/.test(x)).length,1);
+ assert.equal(fs.readFileSync(path.join(f.runtime,'watcher','journal.md'),'utf8').match(/Model offline/g).length,1);
+});
+
 test('a phone adb cannot see for 30 minutes asks a person once; a short drop does not',async t=>{
  const f=setup(t);
  f.store.db.prepare("UPDATE devices SET health='disconnected' WHERE id='android:p'").run();
@@ -317,6 +332,21 @@ test('a phone adb cannot see for 30 minutes asks a person once; a short drop doe
  f.at(f.now()+25*60e3);await w.cycle();f.at(f.now()+5*60e3);await w.cycle();
  const alerts=sent().filter(m=>/PHONE_DISCONNECTED/.test(m));
  assert.equal(alerts.length,1);assert.ok(!alerts[0].includes('<at user_id="all">'));assert.match(alerts[0],/File transfer/);
+});
+
+test('phones that vanish together are one message that names the hub; one that goes later has its own',async t=>{
+ const f=setup(t);
+ for(const id of ['android:q','android:r'])f.store.register({id,kind:'android',serial:id.slice(8)});
+ const gone=id=>f.store.db.prepare("UPDATE devices SET health='disconnected' WHERE id=?").run(id);
+ const w=new Watcher({runtime:f.runtime,env:f.env,until:f.now()+9*3600e3,now:f.now,fetchImpl:f.fetchImpl});
+ const sent=()=>f.calls.filter(c=>c.url.includes('/im/v1/messages')).map(c=>JSON.parse(c.body.content).text).filter(m=>/PHONE_DISCONNECTED/.test(m));
+ gone('android:p');gone('android:q');await w.cycle();
+ f.at(f.now()+5*60e3);gone('android:r');await w.cycle();
+ f.at(f.now()+31*60e3);await w.cycle();f.at(f.now()+5*60e3);await w.cycle();
+ assert.equal(sent().length,2);
+ const both=sent().find(m=>/USB hub/.test(m)),alone=sent().find(m=>!/USB hub/.test(m));
+ assert.match(both,/android:p, android:q\n/);assert.match(alone,/android:r\n/);
+ assert.deepEqual(Object.keys(w.state.alerts).filter(id=>w.state.alerts[id]==='PHONE_DISCONNECTED').sort(),['android:p','android:q','android:r']);
 });
 
 test('the watcher self-fixes exactly the phone failures the service can repair',()=>{
@@ -350,4 +380,47 @@ test('a fix draft that passed its checks is told once to infra and marked not li
  const sent=sentMsgs.map(c=>JSON.parse(c.body.content).text);
  assert.match(sent[0],/^Fix draft by Qwen 3\.8, not live: FILTER_RESET_UNAVAILABLE during search\.posts on OPPO .*9 times[\s\S]*must review it before it is used/);
  assert.match(fs.readFileSync(path.join(f.runtime,'watcher','journal.md'),'utf8'),/Fix draft gave_up/);
+});
+
+// ---- why a repair did not bring the phone back (12-23: "HTTP_200") ----
+function answering(f,...answers){
+ const x=fixWatcher(f),asked=[];
+ x.w.repairRetryMs=0;
+ x.w.fetchImpl=async(url,options)=>{
+  if(!url.includes('repair-connection'))return f.fetchImpl(url,options);
+  asked.push(JSON.parse(options.body).device_id);
+  const [status,body]=answers[Math.min(asked.length,answers.length)-1];
+  if(body.health==='ready')f.store.db.prepare("UPDATE devices SET health='ready' WHERE id='android:p'").run();
+  return {ok:status===200,status,json:async()=>body};
+ };
+ return {...x,asked,round:async(min=5)=>{f.at(f.now()+min*60000);await x.w.cycle();},person:()=>x.messages().filter(m=>m.includes('person needed'))};
+}
+test('a phone that is not free is asked again next round, without spending a fix or a person',async t=>{
+ const f=setup(t),busy=[200,{health:'unavailable',code:'PHONE_INPUT_ACTIVE'}];
+ const x=answering(f,busy,[409,{error:{code:'DEVICE_BUSY',scope:'request'}}],[200,{health:'ready'}]);
+ failPhone(f,'OBSERVER_DETACHED');
+ await x.round(6);await x.round();
+ assert.deepEqual([x.asked.length,x.w.state.fixes['android:p'].n,x.person()],[2,0,[]]);
+ await x.round();
+ assert.equal(f.store.devices()[0].health,'ready');assert.deepEqual([x.w.state.fixes['android:p'].n,x.person()],[1,[]]);
+});
+test('after three such rounds it counts as a failed fix, told once with the service\'s own reason',async t=>{
+ const f=setup(t),x=answering(f,[200,{health:'unavailable',code:'PHONE_INPUT_ACTIVE'}]);
+ failPhone(f,'OBSERVER_DETACHED');
+ await x.round(6);for(let i=0;i<5;i++)await x.round();
+ assert.equal(x.asked.length,4);assert.equal(x.person().length,1,'the same failure is one message');
+ assert.match(x.person()[0],/did not bring it back \(OBSERVER_DETACHED; the repair answered PHONE_INPUT_ACTIVE\)/);
+ assert.match(x.person()[0],/\[SELF_FIX_FAILED:OBSERVER_DETACHED:PHONE_INPUT_ACTIVE\]/);
+});
+test('an error answer is read by its code, never printed as an object',async t=>{
+ const f=setup(t),x=answering(f,[409,{error:{code:'ADB_AUTHORIZATION_REQUIRED',scope:'device'}}]);
+ failPhone(f,'OBSERVER_DETACHED');await x.round(6);await x.round();
+ assert.equal(x.asked.length,1);assert.equal(x.person().length,1);assert.match(x.person()[0],/ADB_AUTHORIZATION_REQUIRED/);
+});
+test('our own observer left on the phone is recycled by the fixed rule, then the repair is asked once more',async t=>{
+ const f=setup(t),x=answering(f,[200,{health:'unavailable',code:'PHONE_OBSERVER_ACTIVE'}],[200,{health:'ready'}]),ran=[];
+ x.w.playbook=async(tool,args,meta)=>{ran.push([tool,args.serial,meta.why,meta.by]);return {ok:true};};
+ failPhone(f,'PHONE_FIRST_PAGE_UNOBSERVED');await x.round(6);
+ assert.deepEqual(ran.filter(r=>r[0]==='phone.frida_recycle'),[['phone.frida_recycle','p','PHONE_OBSERVER_ACTIVE','rule']]);
+ assert.equal(x.asked.length,2);assert.equal(f.store.devices()[0].health,'ready');
 });

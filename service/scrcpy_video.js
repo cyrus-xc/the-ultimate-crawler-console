@@ -62,7 +62,7 @@ async function startVideo(serial,{adbPath='adb',serverPath=process.env.CRAWLER_S
    socket.destroy();await delay(100,undefined,{signal});
   }
   throw Error('encoder timeout');
- }catch(error){await close();if(error.code?.startsWith('DISPLAY_'))throw error;throw problem('DISPLAY_UNAVAILABLE',503);}
+ }catch(error){await close();if(String(error.code).startsWith('DISPLAY_'))throw error;throw problem('DISPLAY_UNAVAILABLE',503);}
 }
 function readable(socket,ms){
  if(socket.readableLength>0)return Promise.resolve(true);

@@ -162,8 +162,8 @@ class PhoneWarmup {
    // leaves the screen. 12-06: both phones played a video note on a loop all
    // night. The screen stays on: turned off, the OPPO would lock behind its PIN.
    // Kept active even when CRAWLER_PHONE_WARMUP=0 disables idle feed browsing.
-   // A follow, DM or post done meanwhile picked it up: down again after it.
-   if(device.owner===ACTIVITY_OWNER)this.down.delete(id);
+   // A follow, DM or post, a discovery session or a person picked it up meanwhile: down again after them.
+   if(device.owner===ACTIVITY_OWNER||/^(?:discovery|external):/.test(device.owner||''))this.down.delete(id);
    if(this.putDown&&this.pacer?.usage?.(id,now)&&!this.inSession(id,row,now)){
     if(!this.down.has(id)&&!device.owner&&!this.handoff.has(id)&&this.available(device,row))this.lay(device);
     continue;
@@ -258,7 +258,11 @@ class PhoneWarmup {
    try{
     await this.putDown({device,lease,guard,signal});
     this.store.event(null,'device.put_down',{device_id:id});
-   }catch(error){if(!signal.aborted)this.onError(error);}
+   }catch(error){
+    // Still in the hand: tried again, in five minutes when the key itself failed.
+    this.down.delete(id);
+    if(!signal.aborted){this.handoff.set(id,this.now()+5*MIN);this.onError(error);}
+   }
    finally{
     try{
      await this.gateway.retire(lease);

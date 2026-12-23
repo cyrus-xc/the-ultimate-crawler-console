@@ -161,7 +161,9 @@ function normalizeProxyEntry(deviceId, spec = null, live = null, { active = unde
     live_asn: liveAsn,
     exit_source: liveExitIp ? 'live' : staticExitIp ? 'config' : 'none',
     asn_source: liveAsn ? 'live' : staticAsn ? 'config' : 'none',
-    ip_drift: Boolean(liveExitIp && staticExitIp && liveExitIp !== staticExitIp),
+    // A residential line changes its address and keeps its operator: with the pinned ASN seen, a new
+    // address is no drift. An entry that pins only the address stays exact.
+    ip_drift: Boolean(liveExitIp && staticExitIp && liveExitIp !== staticExitIp && !(staticAsn && liveAsn === staticAsn)),
     asn_drift: Boolean(liveAsn && staticAsn && liveAsn !== staticAsn),
     live_error: liveObj && liveObj.ok === false ? String(liveObj.error || liveObj.reason || 'LIVE_PROBE_FAILED') : null,
   };
@@ -276,6 +278,14 @@ function detectProxyCollisions(inputEntries, opts = {}) {
         device: e.device_id,
         devices: [e.device_id],
         detail: `${e.device_id} (${e.mode}) has no verified exit_ip`,
+      });
+    } else if (e.static_asn && !e.static_exit_ip && e.live_exit_ip && !e.live_asn) {
+      unverifiedEntries.push({
+        code: 'PROXY_EXIT_UNVERIFIED',
+        severity: 'warning',
+        device: e.device_id,
+        devices: [e.device_id],
+        detail: `${e.device_id} (${e.mode}) answered from ${e.live_exit_ip} without an ASN, so the pinned ${e.static_asn} is not proven`,
       });
     }
     if (e.ip_drift || e.asn_drift) {

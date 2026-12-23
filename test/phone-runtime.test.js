@@ -130,3 +130,13 @@ test('an App process still starting is waited for; a different process name is a
  names=['com.xingin.xhs:push\0'];
  await assert.rejects(runtime.foregroundPid(),e=>e.code==='APP_MAIN_PROCESS_MISMATCH'&&e.scope==='device'&&e.diagnostics.stage==='foreground');
 });
+
+// Redmi 12-16 14:06 and 12-23 11:49 KST: the attach hung right after a launch. OPPO 12-13 12:24: the pid was gone.
+test('an App we launch is left to settle and its pid is read again; an open App is taken at once',async t=>{
+ const {runtime,adb,state}=fixture(t),waits=[];adb.wait=async ms=>{waits.push(ms);if(ms>=2000)state.appPid='789';};
+ assert.equal((await runtime.ensure()).pid,123);assert.deepEqual(waits,[],'already in front: nothing was launched');
+ state.appPid='';const shell=adb.shell;
+ adb.shell=async(...args)=>{const out=await shell(...args);if(args[0]==='monkey')state.appPid='456';return out;};
+ assert.equal((await runtime.ensure()).pid,789,'the process that stayed');
+ assert.deepEqual(waits.filter(ms=>ms>=2000),[2000]);
+});

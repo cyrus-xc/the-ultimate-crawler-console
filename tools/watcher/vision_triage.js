@@ -31,7 +31,12 @@ const CLASSES = new Set([
 
 // Permanent Red Line #1 code guards: NEVER tap when security/auth/risk text is on screen
 // or when the suggested button would grant permissions, install updates, log in, or pay.
-const FORBIDDEN_SCREEN_RE = /安全验证|安全限制|拖动滑块|拼图验证|图形验证|短信验证|输入验证码|验证码|手机号登录|扫码登录|请先登录|账号(?:异常|违规|封禁|已退出登录|下线提示)|操作频繁|访问频繁|请完成验证|slide to verify|security check|security restrictions?|captcha|verification code|log ?in to|sign ?in to|please (?:log ?in|sign ?in)|logged out|account (?:restricted|suspended|banned|abnormal)|switch account|unusual activity|보안 인증|인증 코드/i;
+// FORBIDDEN_SCREEN_RE also stops the phone, so it names only what XHS shows when it refuses us, with the wordings
+// the follow and browse code stops for (adapters/xhs-phone/social.js DENIED, warmup.js). "该账号…" is about the other side.
+const FORBIDDEN_SCREEN_RE = /安全验证|安全限制|滑块|滑动验证|拼图验证|图形验证|短信验证|验证码|手机号登录|扫码登录|请先登录|访问(?:已被|被|受)限制|检测到异常访问|账号(?:异常|违规|封禁|已退出登录|下线提示)|(?<!该|此|对方)账号(?:存在|已被|被)(?:异常|违规|限制|封禁|冻结)|(?:操作|访问|发送)(?:过于|太)?频繁|频繁操作|请完成验证|slide to verify|security (?:check|verification|restrictions?)|captcha|verification (?:code|required)|log ?in to|sign ?in to|please (?:log ?in|sign ?in)|logged out|access (?:is )?restricted|account (?:restricted|suspended|banned|abnormal)|your account (?:is|was|has been) (?:temporarily )?(?:restricted|suspended|banned|abnormal)|switch account|unusual (?:access|activity)|보안 인증|인증 코드/i;
+// Wider lists for one question only: may something on this screen be tapped away without a person? The text may be of any length.
+const AUTH_WORDS = /验证|登录|滑块|手机号|密码|Verif|Log ?in|Sign ?in|captcha|password|인증|로그인/i;
+const RISK_WORDS = /异常|风险|频繁|违规|违反|禁言|限制|封禁|unusual|frequent|restrict|violat|suspend|abnormal|switch account|비정상|제한/i;
 const BARE_AUTH_BTN_RE = /^(?:log ?in|sign ?in|登录|立即登录|登录\/注册|注册\/登录|로그인)$/i;
 const FORBIDDEN_BUTTON_RE = /立即安装|立即升级|立即更新|去更新|去升级|下载更新|开启通知|去开启|去设置|允许|始终允许|仅使用期间允许|同意并继续|同意|去评分|立即登录|登录|注册|验证|去验证|支付|付款|购买|充值|确认付款|install|update now|upgrade|turn on|allow|enable|agree|accept|settings|rate now|log ?in|sign ?in|verify|pay now|buy|purchase/i;
 const SAFE_DISMISS_RE = /^(?:知道了|我知道了|好的|取消|关闭|跳过|暂不|以后再说|稍后再说|暂不更新|暂不升级|暂不开启|不再提示|不用了|下次再说|残忍拒绝|先不|不了|Got it|OK|Ok|Cancel|Close|Skip|Not now|No thanks|No, thanks|Dismiss|Later|Maybe later|Don't show again|확인|알겠어요|취소|닫기|나중에|다시 보지 않기|건너뛰기)$/i;
@@ -71,12 +76,9 @@ subject says what the problem on screen is about:
 const nodeLabel = n => String(n?.text || n?.['content-desc'] || '').trim();
 const screenFingerprint = nodes => (nodes || []).map(nodeLabel).filter(Boolean).join('|');
 
-function isSafeDismissLabel(text) {
-  const t = String(text || '').trim();
-  if (!t || t.length > 32) return false;
-  if (FORBIDDEN_BUTTON_RE.test(t)) return false;
-  return true;
-}
+// The only labels a model may name for a tap: a known close, cancel or later button, word for word.
+// "确定", "删除" or "关注" passed here while only the forbidden list was asked.
+const isSafeDismissLabel = text => SAFE_DISMISS_RE.test(String(text || '').trim().replace(/[.!。！]+$/, ''));
 
 function hasAuthOrRiskNode(nodes) {
   if (!Array.isArray(nodes) || !nodes.length) return false;
@@ -88,6 +90,13 @@ function hasAuthOrRiskNode(nodes) {
     if (lbl.length <= 120 && (FORBIDDEN_SCREEN_RE.test(lbl) || BARE_AUTH_BTN_RE.test(lbl))) return true;
   }
   return false;
+}
+
+// Why nothing on this screen may be tapped away: it could not be read, or it shows login, verification or risk wording.
+function tapBlock(nodes) {
+  if (!Array.isArray(nodes) || !nodes.length) return 'screen_unreadable';
+  const risky = l => !FEED_CARD_RE.test(l) && (AUTH_WORDS.test(l) || RISK_WORDS.test(l));
+  return hasAuthOrRiskNode(nodes) || nodes.map(nodeLabel).some(risky) ? 'auth_or_risk_node' : null;
 }
 
 function parseDismissBox(rawBox) {
@@ -125,18 +134,13 @@ function parseVisionTriage(answer) {
   }
 }
 
-function screenBoundsFromNodes(nodes) {
-  let maxX = 0, maxY = 0;
-  for (const n of nodes || []) {
-    if (Array.isArray(n?.bounds) && n.bounds.length === 4) {
-      maxX = Math.max(maxX, Number(n.bounds[2]) || 0);
-      maxY = Math.max(maxY, Number(n.bounds[3]) || 0);
-    } else if (Array.isArray(n?.center) && n.center.length === 2) {
-      maxX = Math.max(maxX, (Number(n.center[0]) || 0) + (Number(n.width) || 0) / 2);
-      maxY = Math.max(maxY, (Number(n.center[1]) || 0) + (Number(n.height) || 0) / 2);
-    }
-  }
-  return { width: maxX >= 300 ? Math.round(maxX) : 1080, height: maxY >= 500 ? Math.round(maxY) : 2340 };
+// The size of the picture the model saw. A dialog can be the only window in the node list, so the
+// nodes do not tell it: a point worked out from their edges landed somewhere else on the screen.
+async function screenSize(adb) {
+  let out = '';
+  try { out = String(await adb.shell('wm', 'size')); } catch { /* no size, no tap */ }
+  const size = [...out.matchAll(/(?:Physical|Override) size:\s*(\d+)x(\d+)/g)].at(-1);
+  return size ? { width: Number(size[1]), height: Number(size[2]) } : null;
 }
 
 function findSafeDismissNode(nodes, dismissLabel) {
@@ -155,12 +159,8 @@ function findSafeDismissNode(nodes, dismissLabel) {
   if (exactAny.length === 1) return exactAny[0];
   // Safe fallback if label has slight punctuation difference (e.g. "Don't show again.")
   const norm = s => String(s || '').trim().toLowerCase().replace(/[.!。！]+$/g, '');
-  const normWanted = norm(wanted);
-  if (normWanted && SAFE_DISMISS_RE.test(dismissLabel.trim().replace(/[.!。！]+$/g, ''))) {
-    const fuzzy = nodes.filter(n => isCandidate(n) && n.clickable === 'true' && norm(nodeLabel(n)) === normWanted);
-    if (fuzzy.length === 1) return fuzzy[0];
-  }
-  return null;
+  const fuzzy = nodes.filter(n => isCandidate(n) && n.clickable === 'true' && norm(nodeLabel(n)) === norm(wanted));
+  return fuzzy.length === 1 ? fuzzy[0] : null;
 }
 
 function pointHitsNode(x, y, n) {
@@ -170,10 +170,10 @@ function pointHitsNode(x, y, n) {
   return x >= x0 && x <= x1 && y >= y0 && y <= y1;
 }
 
-function validateSafeDismissPoint(nodes, dismissBox) {
+function validateSafeDismissPoint(nodes, dismissBox, size) {
   const box = parseDismissBox(dismissBox);
-  if (!box) return null;
-  const { width, height } = screenBoundsFromNodes(nodes);
+  if (!box || !size) return null;
+  const { width, height } = size;
   const x = Math.round(box[0] * width);
   const y = Math.round(box[1] * height);
   // Never tap the bottom Android navigation / XHS bottom tab bar via blind coordinates
@@ -183,6 +183,8 @@ function validateSafeDismissPoint(nodes, dismissBox) {
     const lbl = nodeLabel(n);
     if (/EditText$/i.test(n.class || '')) return null;
     if (lbl && (FORBIDDEN_BUTTON_RE.test(lbl) || FORBIDDEN_SCREEN_RE.test(lbl))) return null;
+    // A point is for an icon without a name. A named control must be a known close button too.
+    if (lbl && n.clickable === 'true' && !isSafeDismissLabel(lbl)) return null;
   }
   return [x, y];
 }
@@ -190,7 +192,8 @@ function validateSafeDismissPoint(nodes, dismissBox) {
 function captureScreenPng(serial, { timeoutMs = 8000 } = {}) {
   return new Promise(resolve => {
     if (!serial) return resolve(null);
-    execFile('adb', ['-s', serial, 'exec-out', 'screencap', '-p'], { encoding: 'buffer', maxBuffer: 8 * 1024 * 1024, timeout: timeoutMs }, (err, stdout) => {
+    // Another adb than the one the service runs would restart the adb server under every phone.
+    execFile(process.env.ADB_PATH || 'adb', ['-s', serial, 'exec-out', 'screencap', '-p'], { encoding: 'buffer', maxBuffer: 8 * 1024 * 1024, timeout: timeoutMs }, (err, stdout) => {
       if (err || !stdout || stdout.length < 1000) return resolve(null);
       resolve(stdout);
     });
@@ -375,15 +378,23 @@ async function dismissPhonePopupWithVision({
     appendTriageLog(logFile, rec);
     return rec;
   }
+  // The model took its time: look again, so that a tap meets only the screen it was meant for.
+  const live = adb.ui ? await adb.ui().catch(() => []) : beforeNodes;
+  const barred = tapBlock(live);
+  if (barred) {
+    const rec = { at: now, surface: 'android', serial, code, ...vt, action: 'blocked', guard_blocked: barred, dismissed: false };
+    appendTriageLog(logFile, rec);
+    return rec;
+  }
   let method = null, tappedLabel = null, tappedPoint = null;
-  const targetNode = vt.dismiss_label ? findSafeDismissNode(beforeNodes, vt.dismiss_label) : null;
+  const targetNode = vt.dismiss_label ? findSafeDismissNode(live, vt.dismiss_label) : null;
   if (targetNode) {
     await adb.tap(targetNode);
     method = 'tap_node';
     tappedLabel = nodeLabel(targetNode);
     tappedPoint = targetNode.center;
   } else if (vt.dismiss_box) {
-    const pt = validateSafeDismissPoint(beforeNodes, vt.dismiss_box);
+    const pt = validateSafeDismissPoint(live, vt.dismiss_box, await screenSize(adb));
     if (pt) {
       await adb.shell('input', 'tap', String(pt[0]), String(pt[1]));
       method = 'tap_box';
@@ -397,8 +408,8 @@ async function dismissPhonePopupWithVision({
   }
   if (adb.wait) await adb.wait(waitMs);
   else if (waitMs > 0) await new Promise(r => setTimeout(r, waitMs));
-  const afterNodes = adb.ui ? await adb.ui().catch(() => beforeNodes) : beforeNodes;
-  const changed = screenFingerprint(afterNodes) !== screenFingerprint(beforeNodes);
+  const afterNodes = adb.ui ? await adb.ui().catch(() => live) : live;
+  const changed = screenFingerprint(afterNodes) !== screenFingerprint(live);
   const rec = {
     at: now,
     surface: 'android',
@@ -427,8 +438,12 @@ module.exports = {
   FORBIDDEN_SCREEN_RE,
   FORBIDDEN_BUTTON_RE,
   SAFE_DISMISS_RE,
+  FEED_CARD_RE,
+  AUTH_WORDS,
+  RISK_WORDS,
   isSafeDismissLabel,
   hasAuthOrRiskNode,
+  tapBlock,
   parseDismissBox,
   parseVisionTriage,
   findSafeDismissNode,

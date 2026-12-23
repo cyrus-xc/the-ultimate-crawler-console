@@ -149,7 +149,12 @@ test('manual repair preserves missing proof, platform faults, and newer incident
   });
   // A quarantine raised during repair supersedes it (live recovery contract).
   if(condition==='new quarantine')await assert.rejects(repair.repair(phone),{code:'RECOVERY_SUPERSEDED'});
-  else assert.equal((await repair.repair(phone)).health,'unavailable',condition);
+  else{
+   // The caller hears why it stays out; a platform fault speaks for itself.
+   const answer=await repair.repair(phone),code={'active input':'PHONE_INPUT_ACTIVE','probe error':'PHONE_IDLE_CHECK_FAILED','uncertain gateway':'DEVICE_BUSY','new recovery':'RECOVERY_SUPERSEDED','new failure':'RECOVERY_SUPERSEDED'}[condition];
+   assert.deepEqual([answer.health,answer.code],['unavailable',code],condition);
+   assert.equal(f.store.events(null).findLast(e=>e.type==='device.connection_verified').payload.code,code,condition);
+  }
   assert.equal(f.device().owner,null);
   if(condition==='platform fault')assert.equal(f.device().faults.xiaohongshu,'LOGIN_REQUIRED');
   if(condition==='new quarantine')assert.equal(f.device().quarantined,1);
@@ -368,4 +373,43 @@ test('a phone whose App ended three times in a day rests until 05:00 the next mo
   now=at('2026-12-09T04:59');assert.equal(repair.uiMissDue(device()),null);
   now=at('2026-12-09T05:01');assert.ok(repair.uiMissDue(device()),'back the next morning');
  }
+});
+
+// The code a failure is handled under. Only the stage says whether the page had been touched.
+test('attach failures, a lost link and an ended App each get their own handling',()=>{
+ const {uiCode,REPAIRABLE_UI_CODES,APP_ENDED_CODES}=require('../service/failure_codes');
+ for(const [error,expected,appEnded] of [
+  [{code:'CAPTURE_FAILED',diagnostics:{stage:'attachment',exception_type:'ObserverStartTimeout'}},'OBSERVER_START_TIMEOUT',false],
+  [{code:'CAPTURE_OBSERVER_TIMEOUT',diagnostics:{stage:'attachment'}},'OBSERVER_START_TIMEOUT',false],
+  [{code:'CAPTURE_FAILED',diagnostics:{stage:'attachment',exception_type:'TransportError'}},'OBSERVER_ATTACH_FAILED',false],
+  [{code:'CAPTURE_FAILED',diagnostics:{stage:'attachment',exception_type:'ServerNotRunningError'}},'OBSERVER_ATTACH_FAILED',false],
+  [{code:'CAPTURE_FAILED',diagnostics:{stage:'capture',exception_type:'ObserverExited'}},'OBSERVER_LINK_LOST',false],
+  [{code:'OBSERVER_DETACHED',diagnostics:{stage:'host',exception_type:'SessionDetached',reason:'process-terminated'}},'OBSERVER_DETACHED',true],
+  [{code:'OBSERVER_DETACHED',diagnostics:{stage:'host',exception_type:'SessionDetached',reason:'connection-terminated'}},'OBSERVER_LINK_LOST',false],
+  [{code:'OBSERVER_DETACHED',diagnostics:{stage:'host',exception_type:'SessionDetached',reason:'device-lost'}},'OBSERVER_LINK_LOST',false],
+ ]){
+  assert.equal(uiCode(error),expected,JSON.stringify(error));
+  assert.deepEqual([REPAIRABLE_UI_CODES.has(expected),APP_ENDED_CODES.has(expected)],[true,appEnded],expected);
+ }
+ for(const error of [{code:'CAPTURE_FAILED',diagnostics:{stage:'capture',exception_type:'TransportError'}},{code:'CAPTURE_FAILED'},{code:'CAPTURE_OBSERVER_TIMEOUT',diagnostics:{stage:'capture'}},{code:'LOGIN_REQUIRED'}])
+  assert.equal(uiCode(error),error.code);
+});
+
+// Both phones share a hub that blinks: 11-20 08:16, 11-26 16:31 and 12-15 18:38 KST, in the same second.
+test('three lost links do not rest a phone for the day; three ended Apps still do',()=>{
+ const {appEnds}=require('../service/failure_codes');
+ const db=errors=>({prepare:()=>({all:()=>errors.map(e=>({error:e&&JSON.stringify(e)}))})});
+ const detached=reason=>({code:'OBSERVER_DETACHED',diagnostics:{reason}});
+ assert.equal(appEnds(db([detached('connection-terminated'),detached('device-lost'),detached('connection-terminated'),null]),phone,0),0);
+ assert.equal(appEnds(db(Array(3).fill(detached('process-terminated'))),phone,0),3);
+});
+
+test('an attach that failed bars nothing: the repaired phone reads the item, and a second failure bars it',async t=>{
+ const f=setup(t,{withWeb:false}),hung={code:'CAPTURE_FAILED',scope:'device',diagnostics:{stage:'attachment',exception_type:'ObserverStartTimeout'}};
+ f.store.fail(f.claim,hung);
+ assert.equal((await repairService(t,f,async()=>true).repair(phone)).health,'ready');
+ const again=f.store.claim();assert.equal(again?.unit_id,f.claim.unit_id);
+ f.store.fail(again,hung);
+ assert.equal((await repairService(t,f,async()=>true).repair(phone)).health,'ready');
+ assert.equal(f.store.claim(),null);
 });

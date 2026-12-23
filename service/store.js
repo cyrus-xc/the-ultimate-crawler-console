@@ -5,6 +5,8 @@ const {normalize,digest,canonical,problem,parallelism,identifier,OPERATIONS,PLAT
 const TERMINAL = new Set(['succeeded','partial','failed','cancelled']);
 const {RawEvidenceStore}=require('./raw_evidence');
 const {persistResult}=require('./result_evidence');
+const {REPAIRABLE_UI_CODES,APP_ENDED_CODES,NOT_THE_ITEM,SEARCH_FILTER_MISSES,WEB_LONE_FAILURES,WEB_LONE_EXCLUDE_CODES,
+  uiCode,repairableUiMiss,profilePageMiss,appEnds}=require('./failure_codes');
 const parse = value => value == null ? null : JSON.parse(value);
 const SCHEMA_VERSION=7;
 const DEFAULT_EXTERNAL_LEASE_IDLE_MS=15*60*1000;
@@ -13,7 +15,7 @@ function parseExternalIdleTimeoutMs(raw,fallback=DEFAULT_EXTERNAL_LEASE_IDLE_MS)
   const n=Number(raw);
   return Number.isFinite(n)&&n>0?Math.floor(n):fallback;
 }
-const ACCOUNT_AUTH_STATES = new Set(['valid','expiring','verification_required','login_required','banned','anonymous','unknown']);
+const ACCOUNT_AUTH_STATES = new Set(['valid','expiring','expired','verification_required','login_required','restricted','banned','anonymous','unknown']);
 const WEB_DEVICE_PLATFORM = {
   'web:xhs:default': 'xiaohongshu',
   'web:douyin:default': 'douyin',
@@ -26,48 +28,6 @@ function webDevicePlatform(id) {
   if (!m) return null;
   const platform = m[1] === 'xhs' ? 'xiaohongshu' : m[1];
   return PLATFORMS.includes(platform) ? platform : null;
-}
-// UI-observation failures that leave a phone unavailable without a platform or
-// transport fault. Manual repair may restore them after an idle check.
-// Transient phone failures a guarded connection repair may return to service:
-// UI observation misses and an App or observer that ended (the next unit
-// relaunches the App). Login, verification and version faults are never here.
-const REPAIRABLE_UI_CODES=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RESPONSE_UNOBSERVED','UI_BLOCKED_BY_OVERLAY',
-  'APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED','OBSERVER_START_TIMEOUT','OBSERVER_ATTACH_FAILED','QUICK_FILTER_RESET_UNAVAILABLE',
-  'FILTER_RESET_UNAVAILABLE','SORT_CONTROL_UNAVAILABLE','SORT_OPTION_UNAVAILABLE',
-  'APP_WARNING_CANCEL_UNAVAILABLE','APP_WARNING_DISMISS_FAILED',
-  // The search entry or box not found (OPPO 12-06 06:21 sat out on UI_CONTROL_AMBIGUOUS).
-  'UI_CONTROL_AMBIGUOUS','UI_CONTROL_NOT_FOUND','SEARCH_CONTROL_UNAVAILABLE','SEARCH_INPUT_UNAVAILABLE',
-  // A command the gateway refused is the adapter's bug, not the phone's state.
-  'ADB_COMMAND_UNSUPPORTED',
-  // The computer's clipboard helper port was taken for a moment (OPPO 12-10 05:32): a host-side
-  // conflict, not the phone. The next unit binds it again and fails the same way if it is still taken.
-  'CLIPBOARD_PORT_BUSY','PROFILE_RESTORE_UNCONFIRMED']);
-// An App or observer that ended: nothing to do with the item being read.
-const APP_ENDED_CODES=new Set(['APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED']);
-// A search results page whose filter or sort controls are missing.
-const SEARCH_FILTER_MISSES=new Set(['QUICK_FILTER_RESET_UNAVAILABLE','FILTER_RESET_UNAVAILABLE','SORT_CONTROL_UNAVAILABLE','SORT_OPTION_UNAVAILABLE']);
-// Web failures that are no platform signal: a slow page (CRAWLER_TIMEOUT) and
-// the web crawler's unclassified error (CRAWLER_ACCESS_UNAVAILABLE; captchas,
-// restrictions, rate limits and logins have their own codes). One alone does
-// not take the web out; two in a row do.
-const WEB_LONE_FAILURES=new Set(['CRAWLER_TIMEOUT','CRAWLER_ACCESS_UNAVAILABLE','PROFILE_STATE_UNAVAILABLE','NOTE_STATE_UNAVAILABLE','SEARCH_STATE_UNAVAILABLE','DOUYIN_WORKER_PROTOCOL','DOUYIN_READ_FAILED']);
-const WEB_LONE_EXCLUDE_CODES=new Set(['CRAWLER_ACCESS_UNAVAILABLE','PROFILE_STATE_UNAVAILABLE','NOTE_STATE_UNAVAILABLE']);
-// Before capture_cli named it, a Frida script that had ended came back as
-// CAPTURE_FAILED/InvalidOperationError (Redmi 12-06 11:19), which no repair
-// returned: it is an observer that ended.
-function uiCode(error){
-  if(error?.code==='CAPTURE_FAILED'&&error.diagnostics?.exception_type==='InvalidOperationError')return 'OBSERVER_DETACHED';
-  if(error?.code==='CAPTURE_FAILED'&&error.diagnostics?.exception_type==='ObserverStartTimeout'&&error.diagnostics?.stage==='attachment')return 'OBSERVER_START_TIMEOUT';
-  if(error?.code==='CAPTURE_FAILED'&&error.diagnostics?.exception_type==='NotSupportedError'&&error.diagnostics?.stage==='attachment')return 'OBSERVER_ATTACH_FAILED';
-  return error?.code;
-}
-function repairableUiMiss(error,platform,kind){
-  return REPAIRABLE_UI_CODES.has(uiCode(error)) && error.scope==='device' && platform==='xiaohongshu' && kind==='android';
-}
-function profilePageMiss(error,platform,operation,kind){
-  return error?.code==='PHONE_FIRST_PAGE_UNOBSERVED' && error.scope==='device' &&
-    platform==='xiaohongshu' && operation==='profile.posts' && kind==='android';
 }
 // Ports for new phones' clipboard helpers. 38617 and 38618 stay with the phones
 // that have them; 38619 belongs to the older xhs_root project.
@@ -321,6 +281,7 @@ class Store {
   }
   fence(lease) {
     if(!lease || !identifier(lease.device_id)||!identifier(lease.token)||!Number.isSafeInteger(lease.generation))throw problem('LEASE_LOST',409);
+    this.thaw();
     const row=this.db.prepare('SELECT * FROM leases WHERE device_id=? AND token=? AND generation=?').get(lease.device_id,lease.token,lease.generation);
     if(!row || row.expires<=this.now())throw problem('LEASE_LOST',409);
     return row;
@@ -357,6 +318,12 @@ class Store {
       return {released:true,had_user_input:hadInput,generation:l.generation,...(reason?{reason}:{})};
     });
   }
+  // Why work can wait for one of these devices although none takes it now, or null. A phone adb has lost
+  // comes back by itself, and a hub loses all of them in the same second (11-20, 11-26, 12-15): every
+  // waiting read failed at once then. The queue timeout still ends the wait.
+  waitsFor(devices,p){
+    return devices.some(d=>d.quarantined)?'DEVICE_QUARANTINED':devices.some(d=>d.health==='disconnected'&&!d.faults[p.platform])?'DEVICE_DISCONNECTED':null;
+  }
   state(id,state,reason=null) {
     const old=this.db.prepare('SELECT state,reason FROM requests WHERE id=?').get(id);
     if(old.state===state&&old.reason===reason)return;
@@ -392,6 +359,7 @@ class Store {
       if(deviceIds!==null && !deviceIds.length)return null;
       // Campaign work first, background last; turns within a rank (12-06: Miyaki's
       // link reads waited behind food and backfill reads and were cancelled).
+      const devices=this.devices();
       const rows=this.db.prepare("SELECT * FROM requests WHERE state IN ('queued','running','waiting_resources') ORDER BY CASE json_extract(payload,'$.priority') WHEN 'campaign' THEN 0 WHEN 'background' THEN 2 ELSE 1 END,last_dispatch,created,rowid").all();
       for(const row of rows) {
         const r=this.request(row.id),p=r.payload;
@@ -402,13 +370,14 @@ class Store {
         if(this.now()-row.queued_at>=p.limits.queue_timeout_seconds*1000 && !running) {
           this.db.prepare("UPDATE units SET state='failed',error=? WHERE request_id=? AND state='queued'").run(canonical({code:'QUEUE_DEADLINE'}),r.id);this.settle(r.id);continue;
         }
-        const candidates=this.devices().filter(d=>this.compatible(d,p));
+        const candidates=devices.filter(d=>this.compatible(d,p));
         const healthy=candidates.filter(d=>this.healthy(d,p));
         if(!healthy.length) {
           // No registered device yet is an initial configuration wait. Existing failed devices are terminal until explicit retry.
           if(!candidates.length){if(!running)this.state(r.id,'waiting_resources','NO_CAPABLE_DEVICE');continue;}
           if(running)continue;
-          if(candidates.some(d=>d.quarantined)){this.state(r.id,'waiting_resources','DEVICE_QUARANTINED');continue;}
+          const waits=this.waitsFor(candidates,p);
+          if(waits){this.state(r.id,'waiting_resources',waits);continue;}
           this.db.prepare("UPDATE units SET state='failed',error=? WHERE request_id=? AND state='queued'").run(canonical({code:'NO_AVAILABLE_DEVICE'}),r.id);this.settle(r.id);continue;
         }
         const free=this.preferredDevices(healthy.filter(d=>!d.owner && (deviceIds===null || deviceIds.includes(d.id)) && (!this.modes||this.modes.accepts(d.id,p)) && (!accepts||accepts(d.id,p))), p);
@@ -417,8 +386,9 @@ class Store {
           const excluded=parse(queued.excluded);
           device=free.find(d=>!excluded.includes(d.id));
           if(device){unit=queued;break;}
+          const waits=healthy.some(d=>!excluded.includes(d.id))?null:this.waitsFor(candidates.filter(d=>!excluded.includes(d.id)),p);
           if(healthy.some(d=>!excluded.includes(d.id)))waitingReason='DEVICES_BUSY';
-          else if(candidates.some(d=>d.quarantined&&!excluded.includes(d.id)))waitingReason??='DEVICE_QUARANTINED';
+          else if(waits)waitingReason??=waits;
           else this.db.prepare("UPDATE units SET state='failed' WHERE id=?").run(queued.id);
         }
         if(!unit){
@@ -648,7 +618,16 @@ class Store {
       this.db.prepare('UPDATE devices SET quarantined=1 WHERE id=?').run(deviceId);
       this.event(null,'device.quarantined',{device_id:deviceId,reason,generation:device.generation});});
   }
+  // Nobody could renew a lease while this process stood still (a frozen host, a clock set forward), so
+  // nobody lost one then. Without this one stall over 30 s isolates every device that was at work.
+  thaw() {
+    const at=Date.now(),late=at-this.awake;   // NaN unless a scheduler runs here
+    if(!(late>=this.leaseMs/3))return;
+    this.awake=at;this.db.prepare('UPDATE leases SET expires=expires+?').run(late);
+    this.event(null,'service.stalled',{ms:late});
+  }
   expireInside() {
+    this.thaw();
     for(const l of this.db.prepare('SELECT * FROM leases WHERE expires<=?').all(this.now())) {
       this.db.prepare('UPDATE devices SET quarantined=1 WHERE id=?').run(l.device_id);
       this.db.prepare('DELETE FROM leases WHERE device_id=?').run(l.device_id);
@@ -680,7 +659,7 @@ class Store {
     // never loaded, not the phone (one before the consumer named it so).
     const laterPage=error?.code==='CAPTURE_TIMEOUT'&&error.scope==='device'&&row?.checkpoint!=null&&row.platform==='xiaohongshu'&&row.kind==='android';
     if(row?.state!=='failed' || row.finished===null || row.code!==error?.code || !(repairableUiMiss(error,row.platform,row.kind)||laterPage))return null;
-    return {seq:row.seq,unit_id:row.unit_id,code:row.code,ended:APP_ENDED_CODES.has(uiCode(error))};
+    return {seq:row.seq,unit_id:row.unit_id,code:row.code,ended:APP_ENDED_CODES.has(uiCode(error)),again:NOT_THE_ITEM.has(uiCode(error))};
   }
   // How often the App ended under this phone's work since `since`.
   appEnds(id,since){return appEnds(this.db,id,since);}
@@ -690,13 +669,14 @@ class Store {
       this.assertNoCommand(lease.device_id);
       const failure=this.profileFailureForRepair(lease.device_id);
       if(!failure || failure.seq!==seq)return false;
-      // An ended App says nothing about the item: the repaired phone may try
-      // it once more (12-05: the repair barred the only free phone from the
-      // search it had just lost to APP_MAIN_PROCESS_MISMATCH). A second such
-      // failure there bars it, so failure and repair cannot loop.
+      // An App that ended or an observer that did not attach says nothing about
+      // the item: the repaired phone may try it once more (12-05: the repair
+      // barred the only free phone from the search it had just lost to
+      // APP_MAIN_PROCESS_MISMATCH). A second such failure there bars it, so
+      // failure and repair cannot loop.
       const tries=this.db.prepare("SELECT count(*) n FROM attempts WHERE unit_id=? AND device_id=? AND state='failed' AND json_extract(error,'$.code')=?")
         .get(failure.unit_id,lease.device_id,failure.code).n;
-      if(!(failure.ended&&tries<2))this.db.prepare(`INSERT OR IGNORE INTO unit_device_exclusions(unit_id,device_id)
+      if(!(failure.again&&tries<2))this.db.prepare(`INSERT OR IGNORE INTO unit_device_exclusions(unit_id,device_id)
         SELECT id,? FROM units WHERE id=? AND state IN ('queued','running','waiting_decision') AND started IS NOT NULL`).run(lease.device_id,failure.unit_id);
       this.db.prepare("UPDATE devices SET health='ready' WHERE id=?").run(lease.device_id);
       this.event(null,'device.recovered',{device_id:lease.device_id,reason:failure.code,failure_seq:seq});
@@ -996,11 +976,6 @@ class Store {
       recommended_transports,
     };
   }
-}
-// Also asked by the watcher, over its own read-only connection.
-function appEnds(db,id,since){
-  return db.prepare("SELECT error FROM attempts WHERE device_id=? AND state='failed' AND finished>=?").all(id,since)
-    .filter(a=>APP_ENDED_CODES.has(uiCode(parse(a.error)))).length;
 }
 
 module.exports={Store,TERMINAL,REPAIRABLE_UI_CODES,APP_ENDED_CODES,uiCode,appEnds,webDevicePlatform,DEFAULT_EXTERNAL_LEASE_IDLE_MS,parseExternalIdleTimeoutMs};

@@ -4,6 +4,7 @@
 // and self_heal.js share one canonical source of truth for device roles.
 const fs = require('node:fs');
 const path = require('node:path');
+const { heldUntil } = require('./charge_hold');
 
 const MIN = 60000;
 const HOUR = 60 * MIN;
@@ -13,6 +14,7 @@ const localDay = (now) => Math.floor((now + OFFSET) / DAY) * DAY - OFFSET;
 
 const ROLES = Object.freeze(['active', 'hot_standby', 'warm_in']);
 const DEFAULT_ROLE = 'active';
+const UNLISTED = 'unlisted';
 const DEFAULT_WARM_IN_HOURS = 2;
 const DEFAULT_WARM_IN_START_FACTOR = 0.25;
 const DEFAULT_WARM_IN_EXCLUDE_OPS = Object.freeze(['search.posts']);
@@ -85,8 +87,13 @@ function sectionForKind(profile, kind) {
 function configuredRole(profile, kind, deviceId) {
   const sec = sectionForKind(profile, kind);
   const dev = sec?.devices?.[deviceId];
+  const standby = Array.isArray(sec?.hot_standby) && sec.hot_standby.includes(deviceId);
+  // A phone nobody wrote an entry for used to work at the section's own numbers: 400 reads a day, around
+  // the clock. One with an entry but without hours of sleep still never slept. It takes no work until both are there.
+  const named = (map) => !Object.keys(map || {}).length || !!map[deviceId];
+  if (kind === 'android' && !((named(sec?.devices) || standby) && named(sec?.sleep))) return UNLISTED;
   if (dev && typeof dev.role === 'string' && dev.role.trim()) return normalizeRole(dev.role);
-  if (Array.isArray(sec?.hot_standby) && sec.hot_standby.includes(deviceId)) return 'hot_standby';
+  if (standby) return 'hot_standby';
   const defRole = sec?.fleet_roles?.default_role ?? profile?.fleet_roles?.default_role;
   return normalizeRole(defRole);
 }
@@ -261,6 +268,17 @@ function hasTable(db, name) {
   }
 }
 
+// adb loses a phone for a few seconds now and then: hub trouble took both at once on 11-20, 11-26 and
+// 12-15. A charge hold also takes a sleeping phone off USB on purpose. Neither calls for a standby.
+const AWAY_MS = 3 * MIN;
+function awayForNow(db, row, now) {
+  if (row.health !== 'disconnected') return false;
+  if (heldUntil(db, row.id, now)) return true;
+  const last = db.prepare("SELECT created FROM events WHERE json_extract(payload,'$.device_id')=? AND type='device.presence' ORDER BY seq DESC LIMIT 1").get(row.id);
+  return Boolean(last) && now - last.created < AWAY_MS;
+}
+
+// Why another phone may have to take over for this one, or null.
 function peerDegradedReason(db, row, sharedPlatforms, now) {
   if (!row) return 'unavailable';
   if (row.quarantined) return 'quarantined';
@@ -268,7 +286,7 @@ function peerDegradedReason(db, row, sharedPlatforms, now) {
   if (sharedPlatforms.some((p) => Boolean(faults?.[p])) || (!sharedPlatforms.length && Object.keys(faults || {}).length > 0)) {
     return 'faulted';
   }
-  if (row.health !== 'ready') return 'unavailable';
+  if (row.health !== 'ready' && !awayForNow(db, row, now)) return 'unavailable';
   if (hasTable(db, 'device_pacing')) {
     const p = db.prepare('SELECT brake_until, stopped_day FROM device_pacing WHERE device_id=?').get(row.id);
     if (p) {
@@ -283,7 +301,7 @@ function peerDegradedReason(db, row, sharedPlatforms, now) {
   return null;
 }
 
-function evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig, now, standbyFile = null, sharedExits = () => [] }) {
+function evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig, now, standbyFile = null, sharedExits = () => [], asleep = () => false }) {
   if (!db) {
     return { promoted: false, reason: null, for_device_id: null, source: null, healthy_active_peers: [], degraded_active_peers: [] };
   }
@@ -291,19 +309,24 @@ function evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig, now
   const selfRow = allDevices.find((d) => d.id === deviceId);
   const selfPlats = devicePlatforms(selfRow || { id: deviceId });
 
-  // Two working phones on one exit look like one person with two accounts, so a standby stays put beside its own group.
+  // Two working phones on one exit look like one person with two accounts, so a standby stays put beside a
+  // phone that works there. A standby that only waits does not count: two of them on one exit used to keep
+  // each other out for good. `chosen`: standbys that go first.
   const exitGroups = sharedExits();
-  const exitTaken = (id) => exitGroups.some((group) => group.includes(id)
-    && allDevices.some((d) => d.id !== id && group.includes(d.id) && !peerDegradedReason(db, d, devicePlatforms(d), now)));
-  const canCover = (row) => !peerDegradedReason(db, row, devicePlatforms(row), now) && !exitTaken(row.id);
+  const directives = readStandbyDirective(standbyFile, now);
+  const sameExit = (a, b) => a !== b && exitGroups.some((group) => group.includes(a) && group.includes(b));
+  const waits = (d) => configuredRole(profile, d.kind, d.id) === 'hot_standby' && !directives[d.id]
+    && !configuredRoleConfig(profile, d.kind, d.id).standby_allow_idle_priorities.length;
+  const exitTaken = (id, chosen) => chosen.some((other) => sameExit(id, other))
+    || allDevices.some((d) => sameExit(id, d.id) && !waits(d) && !peerDegradedReason(db, d, devicePlatforms(d), now));
+  const canCover = (row, chosen = []) => row.health === 'ready' && !asleep(row.id) && !peerDegradedReason(db, row, devicePlatforms(row), now) && !exitTaken(row.id, chosen);
 
-  // A standby that is itself braked, faulted, quarantined, or unavailable cannot cover peers.
+  // A standby that is itself braked, faulted, quarantined, unavailable or asleep cannot cover peers.
   if (selfRow && !canCover(selfRow)) {
     return { promoted: false, reason: null, for_device_id: null, source: null, healthy_active_peers: [], degraded_active_peers: [] };
   }
 
   // 1. Honor explicit non-expired brain directive (runtime/brain/standby.json).
-  const directives = readStandbyDirective(standbyFile, now);
   if (directives[deviceId]) {
     const entry = directives[deviceId];
     return {
@@ -353,18 +376,14 @@ function evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig, now
   }
 
   // Rank eligible (healthy, non-directive-promoted) standbys on the same platform/kind so
-  // only as many standbys promote as active peers are degraded.
-  const eligibleStandbys = allDevices
-    .filter((d) => {
-      if (configuredRole(profile, d.kind, d.id) !== 'hot_standby') return false;
-      if (directives[d.id]) return false;
-      if (roleConfig.standby_match_kind && d.kind !== kind && activeAll.some((a) => a.kind === kind)) return false;
-      const plats = devicePlatforms(d);
-      if (!selfPlats.some((p) => plats.includes(p))) return false;
-      return canCover(d);
-    })
-    .map((d) => d.id)
-    .sort();
+  // only as many standbys promote as active peers are degraded, and one for each exit.
+  const eligibleStandbys = [];
+  for (const d of allDevices) {
+    if (configuredRole(profile, d.kind, d.id) !== 'hot_standby' || directives[d.id]) continue;
+    if (roleConfig.standby_match_kind && d.kind !== kind && activeAll.some((a) => a.kind === kind)) continue;
+    const plats = devicePlatforms(d);
+    if (selfPlats.some((p) => plats.includes(p)) && canCover(d, eligibleStandbys)) eligibleStandbys.push(d.id);
+  }
 
   const rank = eligibleStandbys.indexOf(deviceId);
   const directiveCount = Object.keys(directives).filter((sid) => {
@@ -388,11 +407,16 @@ function evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig, now
   return { promoted: false, reason: null, for_device_id: null, source: null, healthy_active_peers: healthy, degraded_active_peers: degraded };
 }
 
-function resolveRoleStatus({ db, profile, deviceId, kind, pacingRow = null, now = Date.now(), standbyFile = null, sharedExits = undefined }) {
+// `lastNight`: the sleep window the device last woke from; `asleep`: whether a device is in one now.
+function resolveRoleStatus({ db, profile, deviceId, kind, pacingRow = null, now = Date.now(), standbyFile = null, sharedExits = undefined, lastNight = () => null, asleep = undefined }) {
   const cfg = configuredRoleConfig(profile, kind, deviceId);
 
   if (cfg.role === 'warm_in') {
-    const startedAt = cfg.warm_in_started_at ?? parseTimestamp(pacingRow?.warm_in_started_at);
+    let startedAt = cfg.warm_in_started_at ?? parseTimestamp(pacingRow?.warm_in_started_at);
+    // A night in the middle of the ramp starts it again at the wake-up, as a brake does: otherwise a phone
+    // that went to bed at 40 % got up at 100 %.
+    const night = startedAt === null ? null : lastNight(deviceId, now);
+    if (night && night[1] > startedAt && night[0] < startedAt + cfg.warm_in_ramp_hours * HOUR) startedAt = night[1];
     const brakeRef = Math.max(Number(pacingRow?.last_brake_at) || 0, Number(pacingRow?.brake_until) || 0);
     const warm = computeWarmIn({
       startedAt,
@@ -422,7 +446,7 @@ function resolveRoleStatus({ db, profile, deviceId, kind, pacingRow = null, now 
   }
 
   if (cfg.role === 'hot_standby') {
-    const promo = evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig: cfg, now, standbyFile, sharedExits });
+    const promo = evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig: cfg, now, standbyFile, sharedExits, asleep });
     return {
       role: 'hot_standby',
       effective_role: promo.promoted ? 'active' : 'hot_standby',
@@ -441,10 +465,10 @@ function resolveRoleStatus({ db, profile, deviceId, kind, pacingRow = null, now 
   }
 
   return {
-    role: 'active',
-    effective_role: 'active',
+    role: cfg.role,
+    effective_role: cfg.role,
     warm_in_progress: null,
-    ramp_factor: 1,
+    ramp_factor: cfg.role === UNLISTED ? 0 : 1,
     standby_promoted: false,
     promoted_reason: null,
     promoted_for: null,
@@ -477,6 +501,7 @@ function defaultStandbyFile(store) {
 module.exports = {
   ROLES,
   DEFAULT_ROLE,
+  UNLISTED,
   DEFAULT_WARM_IN_HOURS,
   DEFAULT_WARM_IN_START_FACTOR,
   DEFAULT_WARM_IN_EXCLUDE_OPS,

@@ -66,3 +66,15 @@ test('two console streams fit the ROCK-HOUSE link and sessions report the encode
  const display=new DisplaySessions(store,{start:async()=>{throw Error('unused');}});t.after(()=>display.close());
  assert.equal(display.open('android:a','a').max_fps,MAX_FPS);
 });
+
+test('an encoder that cannot start is DISPLAY_UNAVAILABLE, also when adb ends with a number for a code',async t=>{
+ const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),{createHash}=require('node:crypto');
+ const video=require('../service/scrcpy_video'),dir=fs.mkdtempSync(path.join(os.tmpdir(),'video-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const jar=path.join(dir,'server.jar');fs.writeFileSync(jar,'x');
+ await assert.rejects(video.startVideo('serial',{adbPath:process.execPath,serverPath:jar}),{code:'DISPLAY_ENCODER_INVALID'});
+ // Any server file will do here: only the first adb command is asked for, and it fails.
+ t.mock.method(require('node:crypto'),'createHash',()=>({update:()=>({digest:()=>video.SHA256})}));
+ delete require.cache[require.resolve('../service/scrcpy_video')];
+ const {startVideo}=require('../service/scrcpy_video');
+ await assert.rejects(startVideo('serial',{adbPath:process.execPath,serverPath:jar}),{code:'DISPLAY_UNAVAILABLE'});
+});

@@ -6,6 +6,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { configuredRoleConfig, computeWarmIn, scaleCap, readStandbyDirective } = require('../../service/fleet_roles');
+const { seeded } = require('../../service/pacer');
 
 const HOUR = 3600000, DAY = 24 * HOUR, OFFSET = 8 * HOUR;
 const localDay = ms => Math.floor((ms + OFFSET) / DAY) * DAY - OFFSET;
@@ -99,7 +100,8 @@ function collectFaultedPlatforms(db, deviceIds = Object.keys(PERSONAS)) {
   const fleet = new Set(deviceIds);
   const byPlat = {};
   for (const r of rows) {
-    if (!fleet.has(r.id)) continue;
+    // Every phone counts, also a new one that has no persona here yet.
+    if (!fleet.has(r.id) && !r.id.startsWith('android:')) continue;
     const plat = devicePlatform(r.id);
     if (!Number.isFinite(FLEET_TARGET_SHARE[plat])) continue;
     let faults = {};
@@ -216,7 +218,7 @@ function isNonAntibotError(err) {
   return err.scope === 'item' || NON_ANTIBOT_CODES.has(err.code);
 }
 
-function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount = null, hoursSinceBrake = null, brakeActive = false, allowedCodes = null, shareStatus = null, sleepHours = null } = {}) {
+function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount = null, hoursSinceBrake = null, brakeActive = false, allowedCodes = null, shareStatus = null, sleepHours = null, seed = null } = {}) {
   const lo = Math.min(bounds.daily_min, bounds.daily_max);
   const hi = Math.max(bounds.daily_min, bounds.daily_max);
   let parsed = null;
@@ -229,8 +231,9 @@ function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount
   let fromCode = false;
   if (!parsed || !Number.isFinite(Number(parsed.daily_cap))) {
     if (!forced) return null;
-    // No usable answer must not leave a braked device on an unprotected plan.
-    parsed = { daily_cap: lo };
+    // No usable answer must not leave a braked device on an unprotected plan. Each device gets its own numbers:
+    // 12-23 both phones had cap 68, gap x1.18 and the same quiet hours, like two phones of one operator.
+    parsed = seed ? { daily_cap: lo + Math.round((hi - lo) * 0.35 * seeded(seed + ':cap')), gap_multiplier: 1.12 + 0.14 * seeded(seed + ':gap') } : { daily_cap: lo };
     fromCode = true;
   }
 
@@ -274,7 +277,8 @@ function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount
   let quiet = uniq(Array.isArray(parsed.quiet_hours) ? parsed.quiet_hours.map(Number).filter(h => Number.isInteger(h) && h >= 0 && h < 24 && !sleepSet.has(h) && !peak.includes(h)) : []).slice(0, 5);
   // Phone waking-only quiet_hours guard: if sleep hours were stripped leaving <2 waking dip hours, fill from natural waking dip slots
   if (sleepSet.size > 0 && quiet.length < 2) {
-    const fallbackDip = [10, 15, 16, 11, 14, 17, 18];
+    const dips = [10, 15, 16, 11, 14, 17, 18], first = seed ? Math.floor(seeded(seed + ':dip') * dips.length) : 0;
+    const fallbackDip = [...dips.slice(first), ...dips.slice(0, first)];
     for (const h of fallbackDip) {
       if (quiet.length >= 3) break;
       if (!sleepSet.has(h) && !peak.includes(h) && !quiet.includes(h)) quiet.push(h);
@@ -429,36 +433,39 @@ function parseBatchMap(answer) {
   } catch { return null; }
 }
 
+// Phones that are busiest in the same hours look like one operator. In order of their ids, each phone gives
+// up the hours that an earlier one has.
 function deconflictPhonePeaks(devicesMap, day, sleepMap = PHONE_SLEEP_HOURS) {
-  const redmi = devicesMap?.['android:7e9c701e'];
-  const oppo = devicesMap?.['android:c7dee0b3'];
-  if (!redmi || !oppo || Number(redmi.day) !== day || Number(oppo.day) !== day) return;
-  const redmiPeaks = new Set(redmi.peak_hours || []);
-  const oppoSleep = new Set(sleepMap['android:c7dee0b3'] || []);
-  const oppoQuiet = new Set(oppo.quiet_hours || []);
-  const orig = Array.isArray(oppo.peak_hours) ? oppo.peak_hours : [];
-  if (!orig.some(h => redmiPeaks.has(h))) return;
-  const kept = orig.filter(h => !redmiPeaks.has(h) && !oppoSleep.has(h));
-  const pool = [8, 9, 10, 14, 18, 19, 20, 21, 22, 11, 17, 15, 16];
-  for (const h of pool) {
-    if (kept.length >= Math.max(2, orig.length)) break;
-    if (!redmiPeaks.has(h) && !oppoSleep.has(h) && !oppoQuiet.has(h) && !kept.includes(h)) {
-      kept.push(h);
+  const phones = Object.keys(devicesMap || {}).filter(id => id.startsWith('android:') && Number(devicesMap[id].day) === day).sort();
+  const taken = new Map(), uses = h => taken.get(h) || 0;
+  for (const id of phones) {
+    const plan = devicesMap[id], orig = Array.isArray(plan.peak_hours) ? plan.peak_hours : [];
+    if (orig.some(uses)) {
+      const sleep = new Set(sleepMap[id] || []), quiet = new Set(plan.quiet_hours || []);
+      const kept = orig.filter(h => !uses(h) && !sleep.has(h));
+      const pool = () => [8, 9, 10, 14, 18, 19, 20, 21, 22, 11, 17, 15, 16].filter(h => !sleep.has(h) && !quiet.has(h) && !kept.includes(h));
+      for (const h of pool()) if (!uses(h) && kept.length < Math.max(2, orig.length)) kept.push(h);
+      // Five phones have more busy hours than the day has: the least shared ones are used twice.
+      for (const h of pool().sort((a, b) => uses(a) - uses(b))) if (kept.length < 2) kept.push(h);
+      plan.peak_hours = kept.slice(0, 5);
+      plan.quiet_hours = (plan.quiet_hours || []).filter(h => !plan.peak_hours.includes(h) && !sleep.has(h));
+      plan.hourly_weights = buildHourlyWeights(plan.peak_hours, plan.quiet_hours);
     }
+    for (const h of plan.peak_hours || []) taken.set(h, uses(h) + 1);
   }
-  oppo.peak_hours = kept.slice(0, 5);
-  oppo.quiet_hours = (oppo.quiet_hours || []).filter(h => !oppo.peak_hours.includes(h) && !oppoSleep.has(h));
-  oppo.hourly_weights = buildHourlyWeights(oppo.peak_hours, oppo.quiet_hours);
 }
 
-async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null, deviceIds = Object.keys(PERSONAS), now = Date.now(), force = false } = {}) {
+// Every device with a persona, and every phone in config/pacing.json: a new phone had no plan until its name was written here too.
+const plannedDevices = (pacingCfg) => [...new Set([...Object.keys(PERSONAS), ...Object.keys(pacingCfg?.human_v1?.android?.devices || {})])];
+
+async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null, deviceIds = plannedDevices(pacingCfg), now = Date.now(), force = false } = {}) {
   const day = localDay(now);
   let existing = { devices: {} };
   try { existing = JSON.parse(fs.readFileSync(outFile, 'utf8')); } catch {}
   const updated = { updated_at: now, devices: { ...(existing.devices || {}) } };
   const weekday = new Date(now + OFFSET).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
   // Fault exclusion looks at the whole fleet, not just the devices due for a plan.
-  const fleetShare = collectFleetShare(db, now, { deviceIds: [...new Set([...Object.keys(PERSONAS), ...deviceIds])] });
+  const fleetShare = collectFleetShare(db, now, { deviceIds: [...new Set([...plannedDevices(pacingCfg), ...deviceIds])] });
   const sleepMap = phoneSleepHours(pacingCfg);
   const fleetMode = {
     target_share_pct: FLEET_TARGET_SHARE,
@@ -530,6 +537,7 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
       allowedCodes,
       shareStatus: item.shareStatus,
       sleepHours: item.sleepHours,
+      seed: `${item.id}:${day}`,
     });
     if (plan) {
       updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen3.8', ...plan };
@@ -539,7 +547,7 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
     // Single batched Qwen call for 5-device cross-device anti-correlation (1 LLM call/day!)
     let answer = null;
     try {
-      answer = await ask(BATCH_SYSTEM, JSON.stringify({ weekday, fleet_mode: fleetMode, fleet_share: fleetShare, devices: due.map(d => d.payload) }), { maxTokens: 1300, timeoutMs: 90000 });
+      answer = await ask(BATCH_SYSTEM, JSON.stringify({ weekday, fleet_mode: fleetMode, fleet_share: fleetShare, devices: due.map(d => d.payload) }), { maxTokens: 260 * Math.max(5, due.length), timeoutMs: 90000 });
     } catch { answer = null; }
     const map = parseBatchMap(answer) || {};
     for (const item of due) {
@@ -556,6 +564,7 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
         allowedCodes,
         shareStatus: item.shareStatus,
         sleepHours: item.sleepHours,
+        seed: `${item.id}:${day}`,
       });
       if (plan) {
         updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen3.8', ...plan };

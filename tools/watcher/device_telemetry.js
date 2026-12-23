@@ -9,7 +9,8 @@ const run=promisify(require('node:child_process').execFile);
 const {parseDevices}=require('../../service/device_inventory');
 
 const KEEP_ABSENT_MS=7*86400000;
-const LIMITS={hot_c:38,critical_c:42,high_mv:4300,low_pct:15,data_free_pct:10};
+// hot, full, empty and stuck are followed over time in battery_care.js; one reading here is only a sign.
+const LIMITS={hot_c:38,critical_c:42,high_mv:4300,low_pct:15,must_charge_pct:30,data_free_pct:10};
 const MARK='=====';
 const PROBE=['dumpsys battery',`echo ${MARK}`,'dumpsys thermalservice',`echo ${MARK}`,'cat /proc/uptime',`echo ${MARK}`,'df -k /data',`echo ${MARK}`,'cat /proc/meminfo'].join('; ');
 const HEALTH={1:'unknown',2:'good',3:'overheat',4:'dead',5:'over_voltage',6:'failure',7:'cold'};
@@ -17,8 +18,8 @@ const STATUS={1:'unknown',2:'charging',3:'discharging',4:'not_charging',5:'full'
 const number=(text,pattern)=>{const m=pattern.exec(text);return m?Number(m[1]):null;};
 
 function parseBattery(text){
- const level=number(text,/^\s*level:\s*(\d+)/m),temp=number(text,/^\s*temperature:\s*(-?\d+)/m);
- return {level_pct:level,temp_c:temp===null?null:temp/10,voltage_mv:number(text,/^\s*voltage:\s*(\d+)/m),
+ const level=number(text,/^\s*level:\s*(\d+)/m),temp=number(text,/^\s*temperature:\s*(-?\d+)/m),input=number(text,/^\s*Max charging current:\s*(\d+)/m);
+ return {level_pct:level,temp_c:temp===null?null:temp/10,voltage_mv:number(text,/^\s*voltage:\s*(\d+)/m),input_max_ma:input===null?null:Math.round(input/1000),
   status:STATUS[number(text,/^\s*status:\s*(\d+)/m)]||null,health:HEALTH[number(text,/^\s*health:\s*(\d+)/m)]||null,
   powered:/^\s*(?:AC|USB|Wireless|Dock) powered:\s*true/m.test(text)};
 }
@@ -56,6 +57,8 @@ function warningsOf({connection,usb,battery,thermal,data_free_pct}){
  else if(b.temp_c!=null&&b.temp_c>=LIMITS.hot_c)out.push('BATTERY_HOT');
  if(b.voltage_mv!=null&&b.voltage_mv>=LIMITS.high_mv)out.push('BATTERY_HIGH_VOLTAGE');
  if(b.level_pct!=null&&b.level_pct<=LIMITS.low_pct)out.push('BATTERY_LOW');
+ // On USB power, and all of it goes into running the phone (the Redmi on a 500 mA port, 12-23: 24-25% for hours).
+ if(b.level_pct!=null&&b.level_pct<=LIMITS.must_charge_pct&&b.powered&&['not_charging','discharging'].includes(b.status))out.push('BATTERY_NOT_CHARGING');
  if(b.health&&!['good','unknown'].includes(b.health))out.push('BATTERY_HEALTH_'+b.health.toUpperCase());
  if(thermal?.status>=3)out.push('THERMAL_THROTTLING');
  if(data_free_pct!=null&&data_free_pct<LIMITS.data_free_pct)out.push('STORAGE_LOW');
@@ -102,4 +105,4 @@ async function main(env=process.env){
  process.stdout.write(`device telemetry: adb ${result.adb_server}, ${all.filter(d=>d.connection==='device').length}/${all.length} connected, ${all.filter(d=>d.warnings.length).length} with warnings\n`);
 }
 if(require.main===module)main().catch(error=>{process.stderr.write('DEVICE_TELEMETRY_FAILED '+(error.code||error.message)+'\n');process.exit(1);});
-module.exports={collect,parseProbe,parseThermal,readUsb,usbPorts,warningsOf,writeAtomic};
+module.exports={LIMITS,collect,parseProbe,parseThermal,readUsb,usbPorts,warningsOf,writeAtomic};

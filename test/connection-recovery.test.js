@@ -164,3 +164,15 @@ test('a failed uhubctl is recorded and leaves the phone reported as gone',async 
  assert.deepEqual(f.events('device.usb_power_failed'),[{device_id:f.id,code:'UHUBCTL_FAILED'}]);
  assert(f.store.devices().every(d=>!d.owner));
 });
+
+test('a phone someone watches keeps its automatic tries for afterwards',async t=>{
+ let watched=true;
+ const f=fixture(t,{hasDisplay:()=>watched});
+ f.inventory.snapshot.set(f.serial,{serial:f.serial,state:'offline'});
+ await f.inventory.refresh();
+ const tries=()=>f.store.events(null).filter(e=>e.type==='device.repair_started').length;
+ for(let i=1;i<=5;i++){f.at(1000+i*60000);f.recovery.tick();await f.recovery.pending.get(f.id)?.catch(()=>{});}
+ assert.equal(tries(),0);
+ watched=false;f.recovery.tick();await f.recovery.pending.get(f.id);
+ assert.equal(f.store.devices().find(d=>d.id===f.id).health,'ready');
+});

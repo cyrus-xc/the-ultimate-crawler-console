@@ -2,7 +2,7 @@
 const {DevicePause}=require('../../android/android_adb');
 const {writeAndroidClipboard}=require('../../android/android_clipboard');
 const {UiLocator,SORT_ANCHORS}=require('../../android/ui_locator');
-const {createPhoneVisionDismisser,hasAuthOrRiskNode}=require('../../tools/watcher/vision_triage');
+const {createPhoneVisionDismisser,hasAuthOrRiskNode,AUTH_WORDS,RISK_WORDS,FEED_CARD_RE:FEED_CARD}=require('../../tools/watcher/vision_triage');
 const RESET_LABELS=['重置','Reset','Clear'];
 const QUICK_ROW=['综合','最新','附近','Top','Latest','Nearby'];
 // The tab bar of a results page: 全部 with 用户 on the same line.
@@ -69,9 +69,6 @@ const LATER=/^(?:稍后再说|以后再说|暂不更新|暂不升级|暂不开�
 const NOTICE_OK=/^(?:知道了|我知道了|好的|Got it|OK|Ok|확인|알겠어요)$/;
 const NOTIF_PROMPT_RE=/Turn on personalized notifications|when people you follow post new content|开启(?:消息)?通知|打开(?:消息)?推送|接收(?:更新|直播)?通知/i;
 const NOTIF_DISMISS_RE=/^(?:Don't show again|Not now|No thanks|Cancel|Later|暂不开启|暂不|以后再说|稍后再说|不再提示|取消|关闭|不用了)$/i;
-const FEED_CARD=/^(?:笔记|视频|图文|图片|Note|Video|Image|Photo|Post)(?:[,，]|\s{2,})[\s\S]+(?:来自|from )/i;
-const AUTH_WORDS=/验证|验证码|登录|滑块|手机号|密码|Verif|Log ?in|Sign ?in|captcha|password|인증|로그인/i;
-const RISK_WORDS=/异常|风险|频繁|违规|限制|封禁|unusual|frequent|restrict|violat|suspend|abnormal|security restrictions?|switch account|비정상|제한/i;
 function isFeedScreen(own){return own.filter(n=>FEED_CARD.test(String(n['content-desc']||label(n)))).length>=2;}
 function isFeedAuthorLabel(own,txt){return own.some(n=>{const d=String(n['content-desc']||label(n));return FEED_CARD.test(d)&&(d.includes('来自'+txt)||d.includes('from '+txt));});}
 // A note detail screen (e.g. creator literally named '知道了' on Redmi 12-13/14)

@@ -15,7 +15,7 @@ const LAST_CHECK = 15 * MIN;
 const PLAYBOOKS = Object.freeze({ ...PHONE, ...FLEET });
 const CODE = /^[A-Z][A-Z0-9_]{2,63}$/;
 // The action never started, so there is no outcome to remember and no strike to give.
-const NOT_STARTED = new Set(['DEVICE_BUSY', 'SERVICE_UNREACHABLE', 'SERVICE_UNCONFIGURED']);
+const NOT_STARTED = new Set(['DEVICE_BUSY', 'SERVICE_UNREACHABLE', 'SERVICE_UNCONFIGURED', 'NOTHING_TO_RECYCLE']);
 const parse = (text) => { try { return JSON.parse(text) || {}; } catch { return {}; } };
 
 const kindOf = (ctx, id) => (typeof id === 'string' ? ctx.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind : null);

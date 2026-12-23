@@ -139,7 +139,8 @@ async function runWebAuthHealthCheck({
     let effectiveStatus = probe.status;
     let effectiveReason = probe.reason;
     let preserveFault = false;
-    if (probe.status === 'valid' && (activeFault || PROTECTED_AUTH_STATES.has(currentAuth))) {
+    // A cookie says nothing about a verification, a restriction or a ban: only a person clears those.
+    if (probe.status === 'valid' && activeFault || probe.status !== 'unknown' && PROTECTED_AUTH_STATES.has(currentAuth)) {
       preserveFault = true;
       effectiveStatus = activeFault && /LOGIN/i.test(activeFault)
         ? 'expired'

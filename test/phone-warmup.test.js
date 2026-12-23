@@ -360,3 +360,19 @@ test('putting the phone down presses Home and nothing else',async t=>{
  assert.equal(sent.length,1,sent.join(' | '));
  assert.match(sent[0],/input'? '?keyevent'? '?3'?$/);
 });
+
+test('a phone used by a discovery session or a person is put down again after them, and a Home that failed is tried again',async t=>{
+ const downs=[];let fails=1;
+ const pacer={usage:()=>({blocks:[]}),sleepWindow:()=>null,inUse:()=>false,inBreak:()=>false};
+ const {store,warmup,advance}=fixture(t,{pacer,sessions:true,putDown:async({device})=>{downs.push(device.id);if(fails-->0)throw Error('adb');}});
+ const round=async(ms=2000)=>{advance(ms);warmup.tick();await warmup.active.get(phone)?.done;};
+ await round();await round();
+ assert.equal(downs.length,1,'the key failed: not again at once');
+ await round(5*60000);await round();
+ assert.equal(downs.length,2);
+ for(const owner of ['discovery:pipeline:x','external:pipeline:console:person']){
+  const lease=store.externalLease(phone,owner);
+  await round();store.releaseExternal(lease);await round();await round();
+ }
+ assert.equal(downs.length,4);
+});
