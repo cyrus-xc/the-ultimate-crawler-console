@@ -5,7 +5,7 @@ const {readTelemetry,STALE_MS}=require('../service/device_telemetry_view');
 const {Store}=require('../service/store'),{createServer}=require('../service/server');
 const NOW=Date.parse('2026-12-22T03:00:00Z');
 const temp=t=>{const dir=fs.mkdtempSync(path.join(os.tmpdir(),'telemetry-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));return dir;};
-const probe=({level=63,tempTenths=312,mv=4050,status=2}={})=>`Current Battery Service state:
+const probe=({level=63,tempTenths=312,mv=4050,status=2,timeout=1800000}={})=>`Current Battery Service state:
   AC powered: false
   USB powered: true
   Max charging current: 500000
@@ -34,6 +34,8 @@ Filesystem     1K-blocks     Used Available Use% Mounted on
 MemTotal:        8000000 kB
 MemFree:          200000 kB
 MemAvailable:    2000000 kB
+=====
+${timeout}
 `;
 test('one probe is parsed into battery, temperature, storage and memory',()=>{
  const got=parseProbe(probe());
@@ -42,6 +44,8 @@ test('one probe is parsed into battery, temperature, storage and memory',()=>{
  assert.equal(got.uptime_s,86400);assert.equal(got.data_free_pct,5);assert.equal(got.mem_available_pct,25);
  assert.deepEqual(parseThermal(''),{status:null,cpu_c:null,skin_c:null});
  assert.equal(parseProbe('').battery.level_pct,null);
+ // Without USB power the screen stays on only by its own timeout: 30 minutes on the OPPO, "never" is 2147483647.
+ assert.deepEqual([1800000,60000,86400000,2147483647,'null',''].map(timeout=>parseProbe(probe({timeout})).stays_awake),[false,false,true,true,false,false]);
 });
 test('a phone on USB that does not charge is named only when it has little left',()=>{
  const of=options=>warningsOf({connection:'device',...parseProbe(probe(options)),data_free_pct:50});

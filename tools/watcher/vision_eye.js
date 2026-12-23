@@ -11,8 +11,8 @@ const {triagePhoneError,dismissPhonePopupWithVision,inspectPhoneFaultVision,appe
 const {MIN,HOUR}=require('./common');
 
 const VISION_PER_HOUR=8,VISION_PER_CYCLE=3,SAME_FAULT_MS=20*MIN,STALE_MS=30*MIN,NEAR_MS=2*MIN,CONTEXT_MS=6*HOUR;
-// Not faults of the phone: a person's stop, and a request that was wrong before it reached a screen.
-const NOT_A_FAULT=new Set(['STOP_REQUESTED','INVALID_USER_ID','XHS_NOTICE']);
+// Not worth a look: a person's stop, a request that was wrong before it reached a screen, and a lock screen.
+const NOT_A_FAULT=new Set(['STOP_REQUESTED','INVALID_USER_ID','XHS_NOTICE','PHONE_LOCKED']);
 
 const methods={
  visionLog(){return path.join(this.dir,'vision-triage.jsonl');},

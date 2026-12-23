@@ -30,7 +30,7 @@ const phoneDay=now=>Math.floor((now-DAY_START)/DAY)*DAY+DAY_START;
 const idleCode=error=>/^PHONE_[A-Z_]+$/.test(error?.code)?error.code:'PHONE_IDLE_CHECK_FAILED';
 
 class ConnectionRecovery {
- constructor(store,gateway,inventory,{hasDisplay=()=>false,pollMs=1000,retryMs=60000,waitMs=800,attempts=24,sleep=delay,verifyIdle=serial=>verifyPhoneIdle(serial,{adbPath:gateway.adbPath}),finishCleanup=async()=>{},usbPower=new UsbPower(store)}={}){
+ constructor(store,gateway,inventory,{hasDisplay=()=>false,pollMs=1000,retryMs=60000,waitMs=800,attempts=24,sleep=delay,verifyIdle=(serial,options)=>verifyPhoneIdle(serial,{adbPath:gateway.adbPath,...options}),finishCleanup=async()=>{},usbPower=new UsbPower(store)}={}){
   Object.assign(this,{store,gateway,inventory,hasDisplay,pollMs,retryMs,waitMs,attempts,sleep,verifyIdle,finishCleanup,usbPower});
   this.log=new PhoneRecoveryLog(store);
   this.pending=new Map();
@@ -116,7 +116,7 @@ class ConnectionRecovery {
     if(!failure)kept=Object.keys(device.faults).length?null:'FAILURE_NOT_REPAIRABLE';
     else{
      // An incomplete probe cannot restore health.
-     try{await this.verifyIdle(device.serial);}catch(error){kept=idleCode(error);}
+     try{await this.verifyIdle(device.serial,{unlocked:true});}catch(error){kept=idleCode(error);}
      if(!kept&&!this.closed){
       requireOnline(await this.readTransport(device.serial));
       this.store.heartbeat(lease);

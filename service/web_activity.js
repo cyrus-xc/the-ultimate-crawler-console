@@ -604,7 +604,9 @@ class WebActivity {
     }
    }catch(error){
     const code=error.code||'ACTIVITY_FAILED';
-    if(job.activity)this.store.db.prepare(`UPDATE activities SET state='failed',done_at=?,result=? WHERE id=?`).run(this.now(),JSON.stringify({code,...(error.detail?{detail:error.detail}:{})}),job.activity.id);
+    // Locked before anything was begun: the approved work keeps waiting, and the phone is asked again in half an hour.
+    if(code==='PHONE_LOCKED')this.idleAt.set(device.id,this.now()+30*MIN);
+    else if(job.activity)this.store.db.prepare(`UPDATE activities SET state='failed',done_at=?,result=? WHERE id=?`).run(this.now(),JSON.stringify({code,...(error.detail?{detail:error.detail}:{})}),job.activity.id);
     this.store.event(null,'activity.failed',{device_id:device.id,kind:job.kind,code});
     if(error.scope==='platform'){
      // The same signals that brake collection brake this device.

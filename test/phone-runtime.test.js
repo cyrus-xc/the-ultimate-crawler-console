@@ -140,3 +140,27 @@ test('an App we launch is left to settle and its pid is read again; an open App 
  assert.equal((await runtime.ensure()).pid,789,'the process that stayed');
  assert.deepEqual(waits.filter(ms=>ms>=2000),[2000]);
 });
+// ---- a dark or locked phone (OPPO 12-23) ----
+function screen(t,{asleep,locked}){
+ const f=fixture(t),shell=f.adb.shell;let front=false;
+ f.adb.shell=async(...args)=>{
+  if(args[0]==='input'&&args[2]==='224')asleep=false;
+  if(args[0]==='monkey'&&!asleep&&!locked)front=true;
+  const answer=await shell(...args);
+  if(args[0]!=='dumpsys'||args[1]!=='activity')return answer;
+  return `  isSleeping=${asleep}\n${front?answer:'    mResumedActivity: null'}\n  KeyguardController:\n    mKeyguardShowing=${locked}\n    mKeyguardGoingAway=false\n`;
+ };
+ return {...f,did:name=>f.calls.filter(a=>a[0]===name).map(a=>a.join(' '))};
+}
+test('a dark phone without a lock is woken once, then the App is started',async t=>{
+ const f=screen(t,{asleep:true,locked:false});
+ assert.equal((await f.runtime.ensure()).pid,123);
+ assert.deepEqual(f.did('input'),['input keyevent 224']);assert.equal(f.did('monkey').length,1);
+});
+test('a locked phone is PHONE_LOCKED: the App is neither started nor stopped, and a lit lock screen gets no key',async t=>{
+ for(const asleep of [true,false])await t.test(asleep?'dark':'lit',async t=>{
+  const f=screen(t,{asleep,locked:true});
+  await assert.rejects(f.runtime.ensure(),{code:'PHONE_LOCKED',scope:'device'});
+  assert.deepEqual([f.did('input').length,f.did('monkey'),f.did('am')],[asleep?1:0,[],[]]);
+ });
+});

@@ -19,9 +19,9 @@ function fixture(t,{at=NOON,serials=[OPPO,REDMI],env={}}={}){
   fetchImpl:async(url,options)=>{if(url.includes('/im/v1/messages'))sent.push(JSON.parse(JSON.parse(options.body).content).text);return {ok:true,json:async()=>({tenant_access_token:'t',code:0})};}});
  t.after(()=>{w._brain?.close();w.db.close();store.close();fs.rmSync(runtime,{recursive:true,force:true});});
  const phones=Object.fromEntries(serials.map(serial=>[serial,{}]));
- const write=()=>fs.writeFileSync(path.join(w.dir,'device-telemetry.json'),JSON.stringify({devices:Object.fromEntries(Object.entries(phones).map(([serial,now_])=>{
+ const write=()=>fs.writeFileSync(path.join(w.dir,'device-telemetry.json'),JSON.stringify({devices:Object.fromEntries(Object.entries(phones).map(([serial,{stays_awake=true,...now_}])=>{
   const battery={level_pct:60,temp_c:25,voltage_mv:3900,status:'charging',health:'good',powered:true,...now_};
-  return [serial,{collected_at:new Date(now).toISOString(),connection:'device',battery,warnings:warningsOf({connection:'device',battery})}];
+  return [serial,{collected_at:new Date(now).toISOString(),connection:'device',battery,stays_awake,warnings:warningsOf({connection:'device',battery})}];
  }))}));
  // The telemetry and the watcher both look every five minutes.
  const pass=async(ms,change)=>{for(const end=now+ms;now<end;){now+=5*MIN;change?.();write();await w.batteryAlerts(now);}};
@@ -38,13 +38,20 @@ test('a battery that stays full is reported in English after an hour, then once 
  assert.equal(f.sent[0],`Crawler watcher alert (person needed): phone battery
 - OPPO (android:c7dee0b3): 100%, 4306 mV, 20.3 C. Full, at or above 4300 mV for 1 h. [BATTERY_HIGH_VOLTAGE]
   Done so far: charging is off inside the phone, but it runs on USB power and stays full.
-  Please: unplug it until it shows about 70%, then plug it in again, and look for a swollen back. A battery kept this full ages fast.`);
+  Please: unplug it until it shows about 70%, plug it in again and unlock its screen, and look for a swollen back. A battery kept this full ages fast.`);
  await f.pass(10*HOUR);
  assert.equal(f.sent.length,1,'told once');
  assert.match(fs.readFileSync(path.join(f.w.dir,'journal.md'),'utf8'),/Battery alert/);
  assert.equal(f.w.brain().db.prepare("SELECT count(*) n FROM episodes WHERE tool_name='person' AND error_code='BATTERY_HIGH_VOLTAGE'").get().n,1);
  await f.pass(24*HOUR);
  assert.equal(f.sent.length,2,'still full a day later');
+});
+test('a full phone that would go dark without charging says why nothing was done',async t=>{
+ const f=fixture(t,{env:{UHUBCTL_CHARGE_HOLD:'1'}});
+ f.phones[OPPO]={...FULL,powered:true,stays_awake:false};
+ await f.pass(HOUR+5*MIN);
+ assert.equal(f.sent.length,1,'no port is switched off for it at night either, so nobody waits for that');
+ assert.match(f.sent[0],/Done so far: nothing, because without charging its screen goes dark and locks\.\n/);
 });
 test('overnight it is held once and sent after the quiet hours, if it is still true',async t=>{
  for(const [name,morning,messages] of [['still full',FULL,1],['no longer full',{level_pct:70,voltage_mv:4000},0]])await t.test(name,async t=>{

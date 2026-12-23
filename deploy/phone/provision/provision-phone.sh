@@ -187,6 +187,9 @@ if [ "$WITH_BATTERY" = "1" ]; then
   else
     echo "[dry-run] push $BATTERY_SCRIPT -> /data/adb/service.d/95-charge-limit.sh (0755)"
   fi
+  if [ "$SCREEN_TIMEOUT_MS" -lt 86400000 ]; then
+    echo "NOTE battery: with a screen timeout of $SCREEN_TIMEOUT_MS ms the guard only acts on heat (42C). Pass --screen-timeout-ms 2147483647 (never) to keep the charge at 50-70%."
+  fi
 fi
 
 # ---- Phase 3: Optional sing-box v2 Proxy Kit ----

@@ -2,7 +2,7 @@
 // One read-only hardware pass over the phones on USB, every 5 minutes
 // (deploy/systemd/crawler-device-telemetry.timer). Writes
 // runtime/watcher/device-telemetry.json; /v1/devices shows it as `telemetry`.
-// It only reads dumpsys, /proc and the host's USB state: no input, no root, no App.
+// It only reads dumpsys, /proc, one setting and the host's USB state: no input, no root, no App.
 const fs=require('node:fs'),net=require('node:net'),path=require('node:path');
 const {promisify}=require('node:util');
 const run=promisify(require('node:child_process').execFile);
@@ -12,7 +12,10 @@ const KEEP_ABSENT_MS=7*86400000;
 // hot, full, empty and stuck are followed over time in battery_care.js; one reading here is only a sign.
 const LIMITS={hot_c:38,critical_c:42,high_mv:4300,low_pct:15,must_charge_pct:30,data_free_pct:10};
 const MARK='=====';
-const PROBE=['dumpsys battery',`echo ${MARK}`,'dumpsys thermalservice',`echo ${MARK}`,'cat /proc/uptime',`echo ${MARK}`,'df -k /data',`echo ${MARK}`,'cat /proc/meminfo'].join('; ');
+const PROBE=['dumpsys battery',`echo ${MARK}`,'dumpsys thermalservice',`echo ${MARK}`,'cat /proc/uptime',`echo ${MARK}`,'df -k /data',`echo ${MARK}`,'cat /proc/meminfo',`echo ${MARK}`,'settings get system screen_off_timeout'].join('; ');
+// "Stay awake while charging" ends when Android sees no power. Then only a screen timeout of a day or more
+// keeps the screen on; with a shorter one the phone goes dark, and with a PIN it locks.
+const staysAwake=timeout=>Number(String(timeout).trim())>=86400000;
 const HEALTH={1:'unknown',2:'good',3:'overheat',4:'dead',5:'over_voltage',6:'failure',7:'cold'};
 const STATUS={1:'unknown',2:'charging',3:'discharging',4:'not_charging',5:'full'};
 const number=(text,pattern)=>{const m=pattern.exec(text);return m?Number(m[1]):null;};
@@ -30,12 +33,12 @@ function parseThermal(text){
  return {status:number(text,/Thermal Status:\s*(\d+)/),cpu_c:max(0),skin_c:max(3)};
 }
 function parseProbe(stdout){
- const [battery='',thermal='',uptime='',df='',mem='']=stdout.replace(/\r/g,'').split(MARK);
+ const [battery='',thermal='',uptime='',df='',mem='',screen='']=stdout.replace(/\r/g,'').split(MARK);
  const disk=df.trim().split('\n').at(-1).trim().split(/\s+/),total=Number(disk[1]),free=Number(disk[3]);
  const memTotal=number(mem,/MemTotal:\s*(\d+)/),memFree=number(mem,/MemAvailable:\s*(\d+)/);
  return {battery:parseBattery(battery),thermal:parseThermal(thermal),uptime_s:number(uptime,/^\s*(\d+)/),
   data_free_pct:total>0&&Number.isFinite(free)?Math.round(free/total*100):null,
-  mem_available_pct:memTotal&&memFree!==null?Math.round(memFree/memTotal*100):null};
+  mem_available_pct:memTotal&&memFree!==null?Math.round(memFree/memTotal*100):null,stays_awake:staysAwake(screen)};
 }
 // `adb devices -l` names the port ("usb:3-2.1"), which is also the sysfs directory.
 function usbPorts(stdout){
@@ -105,4 +108,4 @@ async function main(env=process.env){
  process.stdout.write(`device telemetry: adb ${result.adb_server}, ${all.filter(d=>d.connection==='device').length}/${all.length} connected, ${all.filter(d=>d.warnings.length).length} with warnings\n`);
 }
 if(require.main===module)main().catch(error=>{process.stderr.write('DEVICE_TELEMETRY_FAILED '+(error.code||error.message)+'\n');process.exit(1);});
-module.exports={LIMITS,collect,parseProbe,parseThermal,readUsb,usbPorts,warningsOf,writeAtomic};
+module.exports={LIMITS,staysAwake,collect,parseProbe,parseThermal,readUsb,usbPorts,warningsOf,writeAtomic};

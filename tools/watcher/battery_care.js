@@ -9,7 +9,7 @@ const path=require('node:path');
 const {LIMITS}=require('./device_telemetry');
 const {readTelemetry}=require('../../service/device_telemetry_view');
 const {holdMissing}=require('../../service/usb_power');
-const {BATTERY_RULES}=require('../brain/playbook_phone');
+const {BATTERY_RULES,chargeWanted}=require('../brain/playbook_phone');
 const {isQuietHours}=require('./feishu_policy');
 const {MIN,HOUR,DAY,nameOf}=require('./common');
 
@@ -27,8 +27,8 @@ const RULES={
   say:(b,{lasted})=>[`The phone reports its battery as "${b.health}" for ${lasted}`,'nothing, this cannot be fixed from here','take the phone out of service and look at the battery']},
  BATTERY_HIGH_VOLTAGE:{after:HOUR,held:26*HOUR,over:b=>b.voltage_mv<=LIMITS.high_mv-50,better:(b,was)=>b.level_pct<=was-STEP_PCT,
   say:(b,{lasted,held})=>[`Full, at or above ${LIMITS.high_mv} mV for ${lasted}`,
-   (b.powered?'the charge switch inside the phone could not stop it from charging':'charging is off inside the phone, but it runs on USB power and stays full')+(held?'. Its USB port is set to go off at night, and that did not lower it':''),
-   `unplug it until it shows about ${BATTERY_RULES.stop_pct}%, then plug it in again, and look for a swollen back. A battery kept this full ages fast`]},
+   (!b.powered?'charging is off inside the phone, but it runs on USB power and stays full':b.stays_awake?'the charge switch inside the phone could not stop it from charging':'nothing, because without charging its screen goes dark and locks')+(held?'. Its USB port is set to go off at night, and that did not lower it':''),
+   `unplug it until it shows about ${BATTERY_RULES.stop_pct}%, plug it in again and unlock its screen, and look for a swollen back. A battery kept this full ages fast`]},
  BATTERY_LOW:{after:TWO_READINGS,over:b=>b.level_pct>=LIMITS.low_pct+5,
   say:(b,{lasted})=>[`At or below ${LIMITS.low_pct}% for ${lasted} although it is on USB`,
    b.powered?'charging is on, but the phone uses more than the port gives':'charging is off inside the phone and could not be switched on','charge it with its own charger, then use a stronger USB port']},
@@ -42,14 +42,14 @@ const methods={
  // This phone's last reading, or null when it is old, incomplete or not from the phone itself.
  batteryReading(d,now){
   const t=readTelemetry(path.join(this.dir,'device-telemetry.json'),{now})[d.serial],b=t?.battery;
-  return t&&!t.stale&&Number.isFinite(b?.level_pct)&&Number.isFinite(b.temp_c)?{b,warnings:t.warnings||[],at:Date.parse(t.collected_at)}:null;
+  return t&&!t.stale&&Number.isFinite(b?.level_pct)&&Number.isFinite(b.temp_c)?{b:{...b,stays_awake:t.stays_awake===true},warnings:t.warnings||[],at:Date.parse(t.collected_at)}:null;
  },
  // The telemetry only says when to look; the playbook reads the phone itself.
  async careForBattery(d,now,last){
   const seen=this.batteryReading(d,now);if(!seen)return;
-  const {level_pct:level,temp_c:temp,powered}=seen.b,pause=this.guard?.state.pauses[d.id],ours=pause?.codes.includes('THERMAL');
+  const {level_pct:level,temp_c:temp,powered,stays_awake}=seen.b,pause=this.guard?.state.pauses[d.id],ours=pause?.codes.includes('THERMAL');
   const R=BATTERY_RULES,hot=temp>=R.pause_c,urgent=hot&&!(ours&&pause.until-now>15*MIN);
-  const due=hot||(ours&&temp<=R.resume_c)||(level>=R.stop_pct&&powered)||(level<=R.start_pct&&!powered&&temp<=R.resume_c);
+  const due=hot||(ours&&temp<=R.resume_c)||!!chargeWanted({level,temp_c:temp,suspended:!powered,stays_awake});
   if(!due||(!urgent&&now-(last[d.id]??-Infinity)<LOOK_EVERY_MS))return;
   last[d.id]=now;
   await this.playbook('phone.thermal_charge_guard',{serial:d.serial},{code:hot?'BATTERY_HOT':'BATTERY_CHARGE_RANGE'});
@@ -64,7 +64,7 @@ const methods={
    const rule=ruleOf(code),on=warnings.includes(code);
    if(!rule||(!on&&(!rule.over||rule.over(b)))){delete s.open[code];continue;}
    if(rule.better?.(b,c.level))Object.assign(c,{since:at,level:b.level_pct});
-   const held=!!rule.held&&!holdMissing(this.env(),d.serial,this.healer?.ctx.findUhubctl);
+   const held=!!rule.held&&b.stays_awake&&!holdMissing(this.env(),d.serial,this.healer?.ctx.findUhubctl);
    if(on&&at-c.since>=(held?rule.held:rule.after)&&!(now-s.told[code]<TELL_AGAIN_MS))due.push({d,b,code,c,s,held,lasted:span(at-c.since)});
   }
   return due;

@@ -1,5 +1,6 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+const {wakeScreen}=require('./screen');
 const fail=code=>Object.assign(Error(code),{code,scope:'device'});
 // An App we have just launched is left alone for a moment, and its pid is read again, before
 // anything attaches to it. Of the 137 attempts with a launch 12-09..12-23, two hung at the attach
@@ -113,6 +114,7 @@ class PhoneRuntime {
   // is not already the foreground app.
   const current=await this.foregroundPid();
   if(current)return current;
+  await wakeScreen(this.adb);
   for(let attempt=0;attempt<(recoverLaunch?3:1);attempt++){
    const pid=await this.launchApp();if(pid)return pid;
   }

@@ -48,6 +48,7 @@ function explainAlert(code){
   PHONE_NEEDS_REPAIR:`stopped (${detail||'unknown'}); this error is not on the automatic-fix list.`,
   PHONE_VISION_CAPTCHA:`stopped (${detail||'unknown'}): local Vision confirmed a security verification / login wall on screen. Automatic dismiss was blocked; human clearance required.`,
   CIRCUIT_OPEN:`stopped: every automatic fix for ${detail||'this failure'} failed twice within 24 hours, so none is tried again for up to 24 hours; a person needs to look.`,
+  PHONE_LOCKED:'its screen is locked, and only a person can open it. Please unlock it on the phone itself; it goes back to work within 10 minutes.',
   PACING_STOPPED:`resting for the rest of the day after a platform signal (${detail}).`,
   WARMUP_FAILED:`warm-up failed (${detail}).`,
   PHONE_DISCONNECTED:'not connected for 30+ minutes: the PC cannot see it over USB. Check the cable and power, and that USB is set to "File transfer" with USB debugging on (not MIDI / charging only).',
@@ -227,6 +228,8 @@ class Watcher {
   // User's rule, 12-07: an App that ended three times rests the phone until
   // 05:00. The service kept it, but this faster path returned the phone anyway.
   if(ended&&appEnds(this.db,d.id,phoneDay(now))>=APP_ENDS_PER_DAY)return {dayRest:code};
+  // `locked`: found so by the read itself, or by the repair after another failure.
+  if(code==='PHONE_LOCKED'||this.state.fixes[d.id]?.lockedSeq===last.seq)return {locked:true};
   const ask=code&&!DETECTION.has(code)?last.seq:null;   // the model explains our own failures, never a platform signal
   if(!SELF_FIX.has(code))return {alert:'PHONE_NEEDS_REPAIR:'+(code||'UNKNOWN'),ask};
   if(rows.length===3&&rows.every(r=>r.state==='failed'))return {alert:'FAILED_IN_ROW_3:'+code,ask};
@@ -275,6 +278,16 @@ class Watcher {
  playbookContext(){return playbook.loadContext({runtime:this.runtime});}
  get modelName(){return operator.modelName(this.state.model?.served);}
  phoneTools(d,code,now){return this.allowedTools(d.id,code,['reconnect',...(this.healer&&code.startsWith('OBSERVER_')?[RECYCLE]:[]),...(this.guard?['rest']:[])],now);}
+ // A locked phone waits for a person, who hears of it at once. Every round asks the phone again; that needs
+ // no model and uses up no fix.
+ async stillLocked(d){
+  let r=await this.repair(d.id);
+  if(LEFT_BEHIND.has(r.code)&&(await this.playbook(RECYCLE,{serial:d.serial},{code:'PHONE_LOCKED',why:r.code,by:'rule'})).ok)r=await this.repair(d.id);
+  if(!r.ok)return true;
+  this.journal(`Unlocked · ${d.id}`,'- Back to work');
+  await this.feishu(`Crawler: ${nameOf(d.id)} is unlocked and back to work.`,{tier:'infra',key:'unlocked:'+d.id,source:'crawler-watcher',alreadyJournaled:true});
+  return false;
+ }
  async selfFix(d,plan,now){
   const {seq,code,fixes}=plan,options=this.phoneTools(d,code,now);
   if(!options.length)return 'circuit_open';
@@ -305,6 +318,7 @@ class Watcher {
    result=await this.repair(d.id);
   }
   if(LEFT_BEHIND.has(result.code)&&tool!==RECYCLE&&(await recycle(result.code,'rule')).ok)result=await this.repair(d.id);
+  if(result.code==='PHONE_LOCKED'){this.state.fixes[d.id]={...fixes,lockedSeq:seq};return 'locked';}
   const unreachable=result.code==='REPAIR_UNREACHABLE',waits=fixes.waitSeq===seq?fixes.waits:0;
   if(unreachable||NOT_YET.has(result.code)&&waits<NOT_YET_MAX){
    if(!unreachable)this.state.fixes[d.id]={...fixes,waitSeq:seq,waits:waits+1};
@@ -369,6 +383,7 @@ class Watcher {
     const plan=Object.keys(faults).length?{alert:'PHONE_NEEDS_REPAIR:'+Object.values(faults)[0]}:this.fixPlan(d,now);
     if(plan.alert){codes.push(plan.alert);if(plan.ask)explain[d.id]={d,seq:plan.ask};}
     else if(plan.dayRest)await this.dayRest(d,plan.dayRest,now);
+    else if(plan.locked){if(await this.stillLocked(d))codes.push('PHONE_LOCKED');}
     else if(plan.fix&&!this.phoneTools(d,plan.fix.code,now).length)codes.push('CIRCUIT_OPEN:'+plan.fix.code);
     else if(plan.fix){
     const down=await this.proxyAlert(d,{...await this.checkPhoneProxy(d,now,{code:plan.fix.code,force:true})||{ok:true},sustained:true},now);
@@ -388,6 +403,7 @@ class Watcher {
        const r=await this.selfFix(d,plan.fix,now);
        if(r===false){codes.push(fixFailed(plan.fix.code,this.state.fixes[d.id]?.lastResult));explain[d.id]={d,seq:plan.fix.seq};}
        else if(r==='circuit_open')codes.push('CIRCUIT_OPEN:'+plan.fix.code);
+       else if(r==='locked')codes.push('PHONE_LOCKED');
       }
      }
     }

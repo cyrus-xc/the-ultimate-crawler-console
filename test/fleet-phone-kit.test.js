@@ -609,6 +609,8 @@ test('provision-phone.sh defaults to --dry-run, honors --check-only, and runs fu
   const dry = runProv(['--serial', 'MOCK05', '--with-battery', '--with-proxy-config', envFile, '--with-denylist']);
   assert.equal(dry.status, 0, dry.stderr);
   assert.match(dry.stdout, /\[dry-run\] push .*95-charge-limit\.sh/);
+  assert.match(dry.stdout, /NOTE battery: with a screen timeout of 60000 ms the guard only acts on heat/);
+  assert.doesNotMatch(runProv(['--serial', 'MOCK05', '--with-battery', '--screen-timeout-ms', '2147483647']).stdout, /NOTE battery/);
   assert.match(dry.stdout, /DRY_RUN_PLAN serial=MOCK05/);
   assert.match(dry.stdout, /CHECKLIST_WARNINGS:/);
   assert.match(dry.stdout, /PROVISION_DRY_RUN_OK/);

@@ -95,7 +95,7 @@ Web 画面经控制台的带票据 WebSocket 代理连接 loopback WayVNC。原�
 
 - `adb-server.service`：adb 使用独立 cgroup，重启爬虫不再终止 adb。先安装并 enable 该单元，再更新 `ultimate-crawler.service`、执行 `daemon-reload`，最后在设备空闲时重启一次爬虫完成切换；不需要 `adb kill-server`。切换后用 `systemctl --user status adb-server.service` 确认 adb 属于该单元。
 - `deploy/udev/99-android-fleet-usb.rules`：root 安装到 `/etc/udev/rules.d/`，关闭手机与 USB hub 的自动挂起。
-- `deploy/phone/battery/95-charge-limit.sh`：安装到手机 `/data/adb/service.d/`。充电 50–70%，38°C 暂停，42°C 停止，36°C 恢复。日志 `/data/local/tmp/charge-limit.log` 出现 `NOT limited` 表示该机型没有可用的充电开关。
+- `deploy/phone/battery/95-charge-limit.sh`：安装到手机 `/data/adb/service.d/`。充电 50–70%，38°C 暂停，42°C 停止，36°C 恢复。日志 `/data/local/tmp/charge-limit.log` 出现 `NOT limited` 表示该机型没有可用的充电开关。暂停充电时 Android 视为未接电源，屏幕按超时熄灭，设有密码的手机随即锁屏；因此屏幕超时不足 1 天的手机只在 42°C 时暂停充电（watcher 与 USB 端口断电遵循同一规则）。
 - `crawler-device-telemetry.timer`：每 5 分钟只读采集 USB、电池、温度、存储，写入 `runtime/watcher/device-telemetry.json`；`/v1/devices` 的 `telemetry` 字段只读展示，超过 15 分钟标记 `stale`。
 
 ## 开机启动与队列重新分配
@@ -118,7 +118,7 @@ Web 画面经控制台的带票据 WebSocket 代理连接 loopback WayVNC。原�
 
 控制台的「手机连接」会在故障手机卡片上显示本轮原因、最近 50 条事件和下次尝试的日期时间。每次重试记录触发方式和结果。恢复正常后卡片清空本轮记录。未被隔离的离线传输继续使用原有的 60 秒重连间隔。
 
-小红书启动连续三次未就绪时，手机采集在原租约内对小红书执行一次 Android `force-stop` 并重新启动。重新启动后仍未就绪时返回 `APP_NOT_READY`。已持有作品列表或帖子页面的发现会话只校验前台进程，保持当前页面供详情和评论读取。
+小红书启动连续三次未就绪时，手机采集在原租约内对小红书执行一次 Android `force-stop` 并重新启动。重新启动后仍未就绪时返回 `APP_NOT_READY`。启动前若屏幕已熄灭，先唤醒一次；仍停在锁屏则返回 `PHONE_LOCKED`：watcher 立即通知人工在手机上解锁，解锁后手机自动恢复，已批准的关注、私信和发帖保持等待。已持有作品列表或帖子页面的发现会话只校验前台进程，保持当前页面供详情和评论读取。
 
 小红书采集组件在发出界面动作前断开时，主页采集可以清理本次拥有的组件并重试一次。清理先等待正常退出。只有明确属于本次运行的同一个进程持续未退，才在原设备租约内停止该采集组件。详情和评论会话遇到连接错误时会停止本次读取。
 

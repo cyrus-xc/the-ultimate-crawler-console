@@ -7,7 +7,8 @@
 // adb is gone while a port is off and nobody can look at the phone, so a hold is rare and short enough
 // to need no look:
 //   full  once a night inside the phone's sleep window, back on 15 minutes before it wakes; at 15% an
-//         hour, far more than a sleeping phone uses, the battery is still half full at the end
+//         hour, far more than a sleeping phone uses, the battery is still half full at the end. Only for a
+//         phone whose screen stays on without power: any other would be dark, or locked, in the morning
 //   heat  at 42C while the phone still takes USB power (its own switch did not work): 20 minutes off
 // The port comes back on when the service stops, and at the next start after a crash. A phone that does
 // not come back is left to the repair and the alert, and is not held again for a week.
@@ -53,7 +54,7 @@ class ChargeHold {
   if(!seen||seen.stale||seen.connection!=='device'||!Number.isFinite(level)||!Number.isFinite(temp)||level<FLOOR_PCT)return null;
   let plan=null;
   if(temp>=HEAT_C)plan=powered?{reason:'heat',ms:COOL_MS,level}:null;
-  else if(level>=FULL_PCT){
+  else if(level>=FULL_PCT&&seen.stays_awake){
    const wakes=this.pacer?.sleepWindow(id,now)?.[1];
    const ms=wakes?Math.min((level-FLOOR_PCT)/DRAIN_PCT_PER_H*HOUR,wakes-WAKE_MS-now):0;
    if(ms>=SHORTEST_MS)plan={reason:'full',ms:Math.round(ms),level};

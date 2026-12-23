@@ -303,3 +303,18 @@ test('a browse that never returns is abandoned: the session restarts and the dev
  assert.equal(JSON.parse(ev.payload).code,'ACTIVITY_STALLED');
  assert.equal(store.db.prepare('SELECT brake_until FROM device_pacing WHERE device_id=?').get(web).brake_until,0,'a stall is not a platform signal');
 });
+test('an approved follow that meets the lock screen keeps waiting, and the phone is asked again in half an hour',async t=>{
+ const now=Date.parse('2026-11-20T06:00:00Z'),phone='android:fake',store=new Store(':memory:',{now:()=>now});
+ store.register({id:phone,kind:'android',serial:'fake',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
+ store.modes=new DeviceModes(store);
+ const pacer=new Pacer(store,loadProfile('human_v1'),{now:()=>now,random:()=>.5});
+ let code='PHONE_LOCKED';
+ const adapter={activity:async()=>{throw Object.assign(Error(code),{code,scope:'device'});}};
+ const activity=new WebActivity(store,new Map([[phone,adapter]]),{pacer,random:()=>.5,plan:{devices:{}},phoneActivity:true});
+ t.after(async()=>{await activity.close();store.close();});
+ const a=activity.propose('follow',phone,{user_id:uid,nickname:'x'}),run=async()=>{activity.run(store.devices()[0],{kind:'follow',activity:activity.get(a.id)},15*MIN);await settle(activity);return activity.get(a.id).state;};
+ assert.equal(await run(),'approved');
+ assert.equal(activity.idleAt.get(phone),now+30*MIN);
+ code='FOLLOW_UNCONFIRMED';
+ assert.equal(await run(),'failed');
+});

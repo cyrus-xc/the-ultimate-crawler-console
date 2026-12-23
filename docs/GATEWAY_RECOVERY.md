@@ -28,4 +28,6 @@ The first quarantine repair is due after five seconds. Each failure doubles the 
 
 Before a repair looks for running input, the phone's adapter ends what it left behind itself when USB went away in the middle of a read: its own observer, its own forward and the Frida server it started, each checked by pid and start time. Anything else on the phone is left alone and keeps it isolated (`PHONE_OBSERVER_ACTIVE`, `PHONE_INPUT_ACTIVE`, `PHONE_FORWARD_ACTIVE`).
 
+A dark phone is woken once before the App starts. One that then shows its lock screen fails with `PHONE_LOCKED`. The watcher tells a person at once and asks the phone again every round; the repair refuses it while it is locked and returns it once it is unlocked. An approved follow, message or post that met the lock screen keeps waiting.
+
 An observer that does not attach is closed together with the server the service started, and the attach is tried once more after 2 to 4 seconds. The adb server and other phones are not touched.

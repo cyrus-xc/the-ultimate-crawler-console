@@ -6,6 +6,7 @@ const path = require('node:path');
 const { SHELL, exitCommand, assertTap, TAP_REFUSED, refuse } = require('./red_lines');
 const { assertWritable } = require('./live_guard');
 const { expectedExit } = require('../watcher/phone_proxy');
+const { staysAwake } = require('../watcher/device_telemetry');
 const { loadPortMap, findUhubctl, OFFLINE_MS, EVENT: USB_EVENT } = require('../../service/usb_power');
 const { uiCode } = require('../../service/failure_codes');
 
@@ -214,16 +215,19 @@ const proxyRestart = {
   verify: async ({ serial }, ctx) => (await proxyHealthy(ctx, serial)).ok,
 };
 
-// null = leave the charger as it is.
-function chargeWanted({ level, temp_c, suspended }) {
-  if (temp_c >= BATTERY_RULES.pause_c || level >= BATTERY_RULES.stop_pct) return suspended ? null : 'stop';
-  return level <= BATTERY_RULES.start_pct && temp_c <= BATTERY_RULES.resume_c && suspended ? 'start' : null;
+// With charging off Android sees no cable, so a phone whose screen is not set to stay on goes dark, and
+// with a PIN it locks (OPPO 12-23: off at 17:56 KST, locked from 19:02). Heat is worth that, a full
+// battery is not. null = leave the charger as it is.
+function chargeWanted({ level, temp_c, suspended, stays_awake }) {
+  if (temp_c >= BATTERY_RULES.pause_c || (stays_awake && level >= BATTERY_RULES.stop_pct)) return suspended ? null : 'stop';
+  return suspended && temp_c <= BATTERY_RULES.resume_c && (!stays_awake || level <= BATTERY_RULES.start_pct) ? 'start' : null;
 }
 async function readBattery(ctx, serial) {
   const lines = (await ctx.adb(serial, ['shell', SHELL.batteryRead])).trim().split('\n').map((l) => l.trim());
   const [level, temp, node] = lines.slice(0, 3).map(Number);
   if (!Number.isInteger(level) || level < 0 || level > 100 || !Number.isInteger(temp) || ![0, 1].includes(node)) stop('BATTERY_UNREADABLE');
-  return { level, temp_c: temp / 10, suspended: node === 1, status: lines[3] || null };
+  const stays_awake = staysAwake(await ctx.adb(serial, ['shell', SHELL.screenTimeout]));
+  return { level, temp_c: temp / 10, suspended: node === 1, status: lines[3] || null, stays_awake };
 }
 const thermalGuard = {
   params: { serial: 'serial' }, device: (a, ctx) => phoneBySerial(ctx, a.serial).id, max: 24, per_ms: DAY,
@@ -246,7 +250,7 @@ const thermalGuard = {
   async verify({ serial }, ctx, { last }) {
     const battery = await readBattery(ctx, serial);
     if (chargeWanted(battery) !== null) return false;
-    const same = battery.temp_c >= BATTERY_RULES.pause_c || (battery.level >= BATTERY_RULES.still_full_pct && battery.status !== 'Discharging');
+    const same = battery.temp_c >= BATTERY_RULES.pause_c || (battery.stays_awake && battery.level >= BATTERY_RULES.still_full_pct && battery.status !== 'Discharging');
     return !same || (last ? false : null);
   },
 };

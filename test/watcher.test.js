@@ -424,3 +424,25 @@ test('our own observer left on the phone is recycled by the fixed rule, then the
  assert.deepEqual(ran.filter(r=>r[0]==='phone.frida_recycle'),[['phone.frida_recycle','p','PHONE_OBSERVER_ACTIVE','rule']]);
  assert.equal(x.asked.length,2);assert.equal(f.store.devices()[0].health,'ready');
 });
+test('a locked phone is told at once, asked every round without the model or a fix, and is back after the unlock',async t=>{
+ const f=setup(t,{envExtra:{FEISHU_INFRA_CHAT_ID:'infra'}}),locked=[200,{health:'unavailable',code:'PHONE_LOCKED'}],x=answering(f,locked,locked,locked,locked,[200,{health:'ready'}]);
+ failPhone(f,'PHONE_LOCKED');
+ await x.round(1);
+ assert.equal(x.person().length,1);
+ assert.match(x.person()[0],/its screen is locked, and only a person can open it\. Please unlock it on the phone itself.*\[PHONE_LOCKED\]/);
+ for(let i=0;i<3;i++)await x.round();
+ assert.deepEqual([x.asked.length,x.person().length,x.w.state.fixes['android:p']],[4,1,undefined]);
+ assert.ok(!f.calls.some(c=>c.url.includes('chat/completions')));
+ await x.round();
+ assert.equal(f.store.devices()[0].health,'ready');assert.match(x.messages().at(-1),/is unlocked and back to work/);
+ await x.round();
+ assert.equal(x.asked.length,5);
+});
+test('a phone that the repair of another failure finds locked waits for the unlock in the same way',async t=>{
+ const f=setup(t),locked=[200,{health:'unavailable',code:'PHONE_LOCKED'}],x=answering(f,locked,locked,[200,{health:'ready'}]);
+ failPhone(f,'OBSERVER_LINK_LOST');
+ await x.round(6);await x.round();
+ assert.deepEqual([x.person().length,x.w.state.fixes['android:p'].n],[1,0]);assert.match(x.person()[0],/\[PHONE_LOCKED\]/);
+ await x.round();
+ assert.equal(f.store.devices()[0].health,'ready');
+});

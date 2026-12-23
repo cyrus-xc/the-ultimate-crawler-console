@@ -16,11 +16,13 @@ const REPAIRABLE_UI_CODES=new Set(['PHONE_FIRST_PAGE_UNOBSERVED','PHONE_PAGE_RES
   'ADB_COMMAND_UNSUPPORTED','ADB_COMMAND_FAILED',
   // The computer's clipboard helper port was taken for a moment (OPPO 12-10 05:32): a host-side
   // conflict, not the phone. The next unit binds it again and fails the same way if it is still taken.
-  'CLIPBOARD_PORT_BUSY','PROFILE_RESTORE_UNCONFIRMED']);
+  'CLIPBOARD_PORT_BUSY','PROFILE_RESTORE_UNCONFIRMED',
+  // Its screen is locked. A person unlocks it, and the repair only finds that out (phone_idle.js).
+  'PHONE_LOCKED']);
 // The App ended under us. Three in one day rest the phone until 05:00 (connection_recovery.js).
 const APP_ENDED_CODES=new Set(['APP_MAIN_PROCESS_MISMATCH','APP_NOT_READY','OBSERVER_DETACHED']);
 // Nothing to do with the item being read: the repaired phone may try that item once more.
-const NOT_THE_ITEM=new Set([...APP_ENDED_CODES,'ADB_COMMAND_FAILED','OBSERVER_LINK_LOST','OBSERVER_START_TIMEOUT','OBSERVER_ATTACH_FAILED']);
+const NOT_THE_ITEM=new Set([...APP_ENDED_CODES,'PHONE_LOCKED','ADB_COMMAND_FAILED','OBSERVER_LINK_LOST','OBSERVER_START_TIMEOUT','OBSERVER_ATTACH_FAILED']);
 // A search results page whose filter or sort controls are missing.
 const SEARCH_FILTER_MISSES=new Set(['QUICK_FILTER_RESET_UNAVAILABLE','FILTER_RESET_UNAVAILABLE','SORT_CONTROL_UNAVAILABLE','SORT_OPTION_UNAVAILABLE']);
 // Web failures that are no platform signal: a slow page (CRAWLER_TIMEOUT) and

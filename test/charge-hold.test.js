@@ -33,7 +33,7 @@ function fixture(t,{env={},map={a:{location:'3-2',port:1},b:{location:'3-2',port
   if(action==='off')f.inventory.snapshot.delete(serial);else if(f.returns)f.inventory.snapshot.set(serial,online(serial));
  }});
  f.start=()=>new ChargeHold(store,{usbPower:f.usbPower,inventory:f.inventory,pacer:{sleepWindow:(id,at)=>{const w=f.asleep[id];return w&&at>=w[0]&&at<w[1]?w:null;}},
-  telemetry:()=>Object.fromEntries(Object.entries(f.battery).map(([serial,battery])=>[serial,{stale:false,connection:'device',battery}])),
+  telemetry:()=>Object.fromEntries(Object.entries(f.battery).map(([serial,battery])=>[serial,{stale:false,connection:'device',battery,stays_awake:!f.dark}])),
   sleep:async()=>{},hasDisplay:id=>id===f.display,onError:error=>{throw error;}});
  f.hold=f.start();
  // The service looks once a minute, and at adb every few seconds.
@@ -75,7 +75,7 @@ test('it is back on 15 minutes before the phone wakes, and a short rest of the n
 });
 test('the port stays on when any condition is missing',async t=>{
  for(const [name,change,options] of [
-  ['awake',f=>{f.asleep={};}],['not full',f=>{f.battery.a.level_pct=74;}],['no reading',f=>{f.battery={};}],['screen open',f=>{f.display=A;}],
+  ['awake',f=>{f.asleep={};}],['its screen would go dark',f=>{f.dark=true;}],['not full',f=>{f.battery.a.level_pct=74;}],['no reading',f=>{f.battery={};}],['screen open',f=>{f.display=A;}],
   ['in use',f=>{f.store.externalLease(A,'person');}],['isolated',f=>{f.store.quarantine(A,'RUNTIME_CLEANUP_FAILED');}],['adb silent',f=>{f.inventory.lastError='ADB_DISCOVERY_UNAVAILABLE';}],
   ['not switched on',()=>{},{env:{UHUBCTL_CHARGE_HOLD:''}}],['no map',()=>{},{env:{UHUBCTL_MAP_FILE:''}}],['not in the map',()=>{},{map:{b:{location:'3-2',port:2}}}],
  ])await t.test(name,async t=>{const f=fixture(t,options);change(f);await f.hold.tick();assert.deepEqual(f.runs,[]);assert.deepEqual(f.events('device.charge_hold_started'),[]);});
@@ -106,7 +106,7 @@ test('a hub that does not switch the port, or uhubctl failing, ends the hold wit
 });
 test('at 42C a phone that still takes power gets 20 minutes without, awake or asleep; one whose own switch works does not',async t=>{
  const f=fixture(t);
- f.asleep={};f.battery={a:{level_pct:60,temp_c:43,powered:false},b:{level_pct:60,temp_c:43,powered:true}};
+ f.asleep={};f.dark=true;f.battery={a:{level_pct:60,temp_c:43,powered:false},b:{level_pct:60,temp_c:43,powered:true}};
  await f.hold.tick();
  assert.deepEqual(f.runs,['b off']);
  await f.later(22*MIN);

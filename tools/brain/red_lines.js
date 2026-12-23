@@ -20,6 +20,7 @@ const SHELL = Object.freeze({
   appUid: 'pm list packages -U com.xingin.xhs',
   proxyStart: "su -c /data/adb/xhs-proxy/start.sh",
   batteryRead: `su -c 'cat ${BATTERY}/capacity ${BATTERY}/temp ${BATTERY}/input_suspend ${BATTERY}/status'`,
+  screenTimeout: 'settings get system screen_off_timeout',
   chargeStop: `su -c 'echo 1 > ${BATTERY}/input_suspend'`,
   chargeStart: `su -c 'echo 0 > ${BATTERY}/input_suspend'`,
 });

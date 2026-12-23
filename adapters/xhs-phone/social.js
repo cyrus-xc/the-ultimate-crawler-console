@@ -9,6 +9,7 @@ const fs=require('node:fs'),path=require('node:path');
 const {writeAndroidClipboard}=require('../../android/android_clipboard');
 const {XhsNavigation,label,discoveryTitle,searchUserRows,isNoteUi,RED_ID}=require('./navigation');
 const {knownIdentity}=require('./identity');
+const {wakeScreen}=require('./screen');
 
 const XHS='com.xingin.xhs';
 const OWNER='local:phone-activity';
@@ -930,6 +931,7 @@ class XhsSocial {
  }
  async run(route,body){
   validate(route,body);
+  await wakeScreen(this.adb);
   if(route==='/topics')return this.topics(body);
   if(route==='/follow')return this.follow(body);
   if(route==='/dm')return this.dm(body);

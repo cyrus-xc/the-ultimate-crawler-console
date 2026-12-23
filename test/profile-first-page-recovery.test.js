@@ -413,3 +413,18 @@ test('an attach that failed bars nothing: the repaired phone reads the item, and
  assert.equal((await repairService(t,f,async()=>true).repair(phone)).health,'ready');
  assert.equal(f.store.claim(),null);
 });
+test('a phone behind its lock screen stays out of work until a person has unlocked it',async t=>{
+ const f=setup(t);savedFailure(f);
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'locked-')),locked=path.join(dir,'locked'),adbPath=path.join(dir,'adb');
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ fs.writeFileSync(locked,'');
+ fs.writeFileSync(adbPath,`#!${process.execPath}
+const a=process.argv.slice(4).join(' '),locked=require('node:fs').existsSync(${JSON.stringify(locked)});
+console.log(a==='get-state'?'device':a==='shell dumpsys activity activities'?'  KeyguardController:\\n    mKeyguardShowing='+locked:a.includes('ps -A')?'NAME ARGS\\ninit /system/bin/init':'');`,{mode:0o755});
+ const gateway={adbPath,beforeCommand(){},drain:async()=>{},recoveryFaults:new Set()};
+ const repair=new ConnectionRecovery(f.store,gateway,{refresh:async()=>[{serial:'one',state:'device'}]});
+ t.after(()=>repair.close());
+ assert.deepEqual(await repair.repair(phone),{connection_state:'device',health:'unavailable',capabilities:1,code:'PHONE_LOCKED'});
+ fs.rmSync(locked);
+ assert.equal((await repair.repair(phone)).health,'ready');
+});

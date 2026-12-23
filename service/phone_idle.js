@@ -3,6 +3,7 @@ const {execFile}=require('node:child_process');
 const {promisify}=require('node:util');
 const execute=promisify(execFile);
 const {problem}=require('./contract');
+const {isLocked}=require('../adapters/xhs-phone/screen');
 
 const OBSERVER=/^(?:xhs-lab-frida|frida-server)/;
 const INPUT=/^input$|^com\.android\.commands\.input\b|uiautomator/;
@@ -32,10 +33,12 @@ function running(line){
 }
 
 // A local supervisor, not an HTTP command: only read explicitly selected phones.
-async function verifyPhoneIdle(serial,{adbPath='adb',run=execute}={}){
+// `unlocked`: the phone is about to work again, and behind its lock screen the next read would fail as well.
+async function verifyPhoneIdle(serial,{adbPath='adb',run=execute,unlocked=false}={}){
  const options={timeout:5000,maxBuffer:1024*1024,windowsHide:true};
  const read=async args=>String((await run(adbPath,['-s',serial,...args],options)).stdout);
  if((await read(['get-state'])).trim()!=='device')throw problem('PHONE_NOT_ONLINE',409);
+ if(unlocked&&isLocked(await read(['shell','dumpsys','activity','activities'])))throw problem('PHONE_LOCKED',409);
  const processes=await read(['shell','su','-c',"'ps -A -o NAME,ARGS'"]);
  if(!/^\s*NAME[ \t]+ARGS[ \t]*\r?\n[ \t]*\S+[ \t]+\S+/m.test(processes))throw problem('PHONE_PROCESS_LIST_UNAVAILABLE',409);
  const found=processes.split(/\r?\n/).filter(line=>line.trim()).flatMap(running);

@@ -72,6 +72,7 @@ async function world(t, { answer = 'x' } = {}) {
     if (line === SHELL.proxyStart) { assert.equal(phone.app, false, 'the app is stopped before the firewall rules change'); if (!phone.startWorks) return 'FAILED'; phone.proxy = true; return 'STARTED_OK uid=10024 pid=9\n'; }
     if (line === redLines.exitCommand('10024')) { if (!phone.exit) throw new Error('timeout'); return JSON.stringify({ ip: phone.exit.ip, org: `${phone.exit.asn} Example` }) + '\n' + phone.rtt; }
     if (line === SHELL.batteryRead) return [phone.battery.level, phone.battery.temp, phone.battery.suspended, phone.battery.status || (phone.battery.suspended ? 'Discharging' : 'Charging')].join('\n') + '\n';
+    if (line === SHELL.screenTimeout) return `${phone.timeout ?? 2147483647}\n`;
     if (line === SHELL.chargeStop || line === SHELL.chargeStart) { if (!phone.stuck) phone.battery.suspended = line === SHELL.chargeStop ? 1 : 0; return ''; }
     throw new Error('unexpected ' + args.join(' '));
   };
@@ -467,6 +468,38 @@ test('charging stays between 50 and 70 %, a hot phone pauses at 42C and only its
   f.phones.spare.stuck = true;
   battery.level = 40;
   assert.equal((await f.run('phone.thermal_charge_guard', { serial: 'spare' })).code, 'CHARGE_SWITCH_REFUSED');
+});
+
+test('a phone whose screen would go dark is kept from charging by heat only, and gets its charging back', async (t) => {
+  // The OPPO on 12-23: 30 minutes screen timeout and a PIN; switched off at 100% it was locked an hour later.
+  const f = await world(t);
+  const phone = f.phones.spare;
+  phone.timeout = 1800000;
+  const at = async (level, temp) => { Object.assign(phone.battery, { level, temp: temp * 10 }); const r = await f.run('phone.thermal_charge_guard', { serial: 'spare' }, 'BATTERY_CHARGE_RANGE'); assert.ok(r.ok, r.code); return [phone.battery.suspended, r.charge]; };
+  assert.deepEqual(await at(100, 21), [0, null]);
+  phone.battery.suspended = 1;
+  assert.deepEqual(await at(100, 21), [0, 'start']);
+  f.pass(3 * MIN); await f.w.verifyPlaybooks(f.now());
+  f.pass(13 * MIN); await f.w.verifyPlaybooks(f.now());
+  assert.deepEqual(f.statuses('phone.thermal_charge_guard'), ['healed', 'healed'], 'full is no failure here');
+  assert.deepEqual(await at(100, 42), [1, 'stop'], 'heat is worth a dark screen');
+  assert.deepEqual(await at(100, 37), [1, null]);
+  assert.deepEqual(await at(100, 36), [0, 'start']);
+  phone.timeout = 'null';
+  assert.deepEqual(await at(100, 21), [0, null], 'an unreadable timeout counts as dark');
+});
+
+test('the watcher itself gives a phone that went dark its charging back', async (t) => {
+  const f = await world(t);
+  Object.assign(f.phones.spare, { timeout: 1800000 });
+  Object.assign(f.phones.spare.battery, { level: 100, temp: 224, suspended: 1 });
+  const write = (powered) => fs.writeFileSync(path.join(f.runtime, 'watcher', 'device-telemetry.json'), JSON.stringify({ devices: { spare: { collected_at: new Date(f.now()).toISOString(), battery: { temp_c: 22.4, level_pct: 100, powered } } } }));
+  write(false);
+  await f.later(0);
+  assert.equal(f.phones.spare.battery.suspended, 0);
+  for (let i = 0; i < 6; i++) { f.pass(5 * MIN); write(true); await f.later(0); }
+  assert.equal(f.phones.spare.battery.suspended, 0, 'full and charging is left alone');
+  assert.equal(f.episodes('phone.thermal_charge_guard').length, 1);
 });
 
 test('a charge stop is judged by the battery and not by the switch', async (t) => {
