@@ -85,6 +85,10 @@
     3,
     7
   ],
+  "approved_ttl_hours": {
+    "dm": 168,
+    "post": 240
+  },
   "inbox_every_min": [
     40,
     120

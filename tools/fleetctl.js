@@ -22,6 +22,7 @@ function parse(argv){
   if(a==='--project')out.projects.push(rest[++i]);
   else if(a==='--topic')out.topics.push(rest[++i]);
   else if(a==='--hours')out.hours=Number(rest[++i]);
+  else if(a==='--apply')out.apply=true;
   else (out.args??=[]).push(a);
  }
  return out;
@@ -59,6 +60,12 @@ async function main(argv=process.argv.slice(2),svc=null){
   const a=await call(svc||service(),'POST',`/v1/activities/${encodeURIComponent(id)}/${o.command}`,{by:'fleetctl'});
   return `${a.kind} ${a.id} ${a.state}`;
  }
+ if(o.command==='cleanup'&&o.args?.length){
+  const ids=o.args.map(a=>Number(a.replace(/^[A-Z]/i,'')));
+  const {applied,items}=await call(svc||service(),'POST','/v1/activities/cleanup',{ids,apply:o.apply===true,by:'fleetctl'});
+  return items.map(i=>[String(i.id).padEnd(5),(i.kind||'').padEnd(7),i.action.padEnd(12),(i.why||'').padEnd(21),i.device_id||'',
+   i.waited_h===undefined?'':i.waited_h+'h',i.follow?'follow='+i.follow:'',i.who||''].join('  ').trimEnd()).join('\n')+(applied?'':'\n(preview; add --apply to expire them)');
+ }
  if(o.command==='follow'&&o.args?.length===1){
   const a=await call(svc||service(),'POST','/v1/activities',{kind:'follow',device_id:ALIASES.web,payload:{user_id:o.args[0]},note:'fleetctl'});
   return `F${a.id} ${a.state}`;
@@ -69,7 +76,7 @@ async function main(argv=process.argv.slice(2),svc=null){
   return `P${a.id} ${a.state} (approve with: fleetctl approve P${a.id})`;
  }
  throw new Error('usage: fleetctl status | set <redmi|gm|web|device-id> <off|crawl|nurture|mixed> [--project NAME] [--topic WORD] [--hours N]\n'+
-  '       fleetctl activities [state] | approve <F12|P3> | reject <F12|P3> | follow <user_id> | post <draft.json>');
+  '       fleetctl activities [state] | approve <F12|P3> | reject <F12|P3> | cleanup <id>... [--apply] | follow <user_id> | post <draft.json>');
 }
 module.exports={main,parse,ALIASES};
 if(require.main===module)main().then(text=>console.log(text),error=>{console.error(error.message);process.exit(1);});

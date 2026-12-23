@@ -324,6 +324,18 @@ test('outside its usage blocks the phone is put down once, then picked up again 
  assert.deepEqual(downs,[phone,phone],'and put down after it');
 });
 
+test('a phone picked up for approved work while it was put down is put down again after it',async t=>{
+ const downs=[],pacer={usage:()=>({blocks:[]}),sleepWindow:()=>null,inUse:()=>false,inBreak:()=>false};
+ const {store,warmup,advance}=fixture(t,{pacer,sessions:true,putDown:async({device})=>{downs.push(device.id);}});
+ const round=async()=>{advance(2000);warmup.tick();await warmup.active.get(phone)?.done;};
+ await round();await round();
+ assert.deepEqual(downs,[phone]);
+ const lease=store.externalLease(phone,require('../service/web_activity').OWNER);
+ await round();assert.deepEqual(downs,[phone],'not while the work holds it');
+ store.releaseExternal(lease);await round();await round();
+ assert.deepEqual(downs,[phone,phone]);
+});
+
 test('a phone someone holds or one with an account fault is left alone',async t=>{
  const downs=[];
  const pacer={usage:()=>({blocks:[]}),sleepWindow:()=>null,inUse:()=>false,inBreak:()=>false};

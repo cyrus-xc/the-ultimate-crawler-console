@@ -212,6 +212,12 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         if(!input||!Number.isInteger(input.id)||typeof input.approved!=='boolean')throw problem('INVALID_ACTIVITY',400);
         return send(200,webActivity.decide(input.id,input.approved,typeof input.by==='string'?input.by.slice(0,60):'operator'));
       }
+      if(url.pathname==='/v1/activities/cleanup'&&req.method==='POST'){
+        if(!webActivity)throw problem('ACTIVITY_UNAVAILABLE',503);
+        const input=await body(req);
+        if(!input||input.apply!==undefined&&typeof input.apply!=='boolean'||!Object.keys(input).every(k=>['ids','apply','by'].includes(k)))throw problem('INVALID_ACTIVITY',400);
+        return send(200,webActivity.cleanup(input.ids,{apply:input.apply===true,by:typeof input.by==='string'?input.by.slice(0,60):'operator'}));
+      }
       const activityRoute=url.pathname.match(/^\/v1\/activities(?:\/(\d+)\/(approve|reject)|\/(propose))?$/);
       if(activityRoute){
         if(!webActivity)throw problem('ACTIVITY_UNAVAILABLE',503);

@@ -50,6 +50,14 @@ const NO_RESPONSE_MS=3*DAY;
 const TARGET_QUARANTINE_MS=7*DAY,TARGET_QUARANTINE_CODES=['TARGET_ACCOUNT_RESTRICTED','XHS_ACCESS_RESTRICTED'];
 // An approved activity that still has not run after this long is reported once.
 const STALE_APPROVED_MS=72*HOUR,STALE_CHECK_MS=10*MIN;
+// A phone that was out (brake, restriction) had no chance to do its approved work:
+// nothing expires before this many whole active windows have passed since it came
+// back. 12-23: #180/#182/#184 expired 24 min after a brake ended at 09:09, before
+// the first window (12:00).
+const RETURN_WINDOWS=2;
+// An opening DM whose follow failed or expired is withdrawn after a day; until then
+// the same creator's follow may be proposed again and the DM still go out.
+const ORPHAN_DM_MS=DAY;
 
 class WebActivity {
  constructor(store,adapters,{pacer=null,random=Math.random,onError=()=>{},browseMinutesPerDay=90,followsPerDay=5,
@@ -96,25 +104,96 @@ class WebActivity {
   return new Set(this.store.db.prepare(`SELECT DISTINCT lower(json_extract(payload,'$.user_id')) uid FROM activities WHERE device_id=? AND kind IN ('follow','dm') AND state='failed'
    AND done_at>? AND json_extract(result,'$.code') IN (SELECT value FROM json_each(?))`).all(deviceId,now-TARGET_QUARANTINE_MS,JSON.stringify(TARGET_QUARANTINE_CODES)).map(r=>r.uid));
  }
+ // When this device was last let back in after `since`: the end of its brake, or
+ // the recovery that cleared its XHS fault. 0: it was not out.
+ backSince(deviceId,since){
+  const brake=this.hasPacing()?this.store.db.prepare('SELECT brake_until t FROM device_pacing WHERE device_id=?').get(deviceId)?.t||0:0;
+  const recovered=this.store.db.prepare(`SELECT max(created) t FROM events WHERE type='device.recovered' AND json_extract(payload,'$.device_id')=? AND created>?
+   AND EXISTS (SELECT 1 FROM json_each(payload,'$.cleared_faults') WHERE value='xiaohongshu')`).get(deviceId,since).t||0;
+  const back=Math.max(brake,recovered);
+  return back>since?back:0;
+ }
+ // The end of the nth active window that starts at or after `from`: a window already
+ // running does not count. Without active hours every hour counts, a day in all.
+ windowsEnd(deviceId,from,n){
+  const spec=this.settingsFor(deviceId)?.active;
+  if(!spec?.length)return from+DAY;
+  const ends=[];
+  for(let d=localDay(from)-DAY;ends.length<n;d+=DAY)
+   for(const [a,b] of [...spec].sort((x,y)=>clock(x[0])-clock(y[0])))if(d+clock(a)>=from)ends.push(d+clock(b));
+  return ends[n-1];
+ }
+ // Approved work of a device expires at `due`, but never while the device is out and
+ // never before it had RETURN_WINDOWS whole windows after coming back.
+ expired(device,since,due,now){
+  if(!device)return now>=due;
+  if(now<due||this.held(device,now))return false;
+  const back=this.backSince(device.id,since);
+  return !back||now>=this.windowsEnd(device.id,back,RETURN_WINDOWS);
+ }
+ expireFollows(now){
+  // Follows not run within FOLLOW_TTL expire, so stale proposals never pile up.
+  this.store.db.prepare(`UPDATE activities SET state='expired',done_at=? WHERE kind='follow' AND state='proposed' AND created<=?`).run(now,now-FOLLOW_TTL);
+  const old=this.store.db.prepare(`SELECT id,device_id,created FROM activities WHERE kind='follow' AND state='approved' AND created<=?`).all(now-FOLLOW_TTL);
+  if(!old.length)return;
+  const devices=new Map(this.store.devices().map(d=>[d.id,d]));
+  for(const r of old)if(this.expired(devices.get(r.device_id),r.created,r.created+FOLLOW_TTL,now))
+   this.store.db.prepare(`UPDATE activities SET state='expired',done_at=? WHERE id=? AND state='approved'`).run(now,r.id);
+ }
+ expire(id,code,now=this.now(),by=null){
+  const r=this.store.db.prepare(`UPDATE activities SET state='expired',done_at=?,result=? WHERE id=? AND state='approved'`).run(now,JSON.stringify({code,...(by?{by}:{})}),id);
+  if(!r.changes)return false;
+  const a=this.get(id);
+  this.store.event(null,'activity.expired',{activity_id:a.id,kind:a.kind,device_id:a.device_id,code,...(by?{by}:{})});
+  return true;
+ }
+ // This account's follow of the DM's creator: done | waiting | missing (never
+ // proposed, or a person's reply, which needs none) | lost, with when it ended.
+ followOf(a){
+  if(a.payload.reply)return {state:'missing',at:null};
+  const rows=this.store.db.prepare(`SELECT state,done_at,decided,created FROM activities WHERE kind='follow' AND device_id=? AND json_extract(payload,'$.user_id')=? ORDER BY id DESC`).all(a.device_id,a.payload.user_id);
+  const done=rows.find(r=>r.state==='done'),open=rows.find(r=>['proposed','approved'].includes(r.state));
+  if(done)return {state:'done',at:done.done_at};
+  if(open)return {state:'waiting',at:null};
+  return rows.length?{state:'lost',at:rows[0].done_at??rows[0].decided??rows[0].created}:{state:'missing',at:null};
+ }
  // Approved work that waits too long: one activity.stale_approved event each, and
  // expiry where config/activity.json sets approved_ttl_hours ({dm,post}, per device
- // or for all; none by default). A post counts from its planned time.
+ // or for all; none by default). A post counts from its planned time. An opening DM
+ // whose follow was lost can never go out (due() waits for that follow) and goes.
  sweepStale(now=this.now()){
-  const found=[];
+  const found=[],devices=new Map(this.store.devices().map(d=>[d.id,d]));
   for(const r of this.store.db.prepare(`SELECT id,kind,device_id,stale_at,coalesce(decided,created) since,json_extract(payload,'$.not_before') nb FROM activities WHERE state='approved' AND coalesce(decided,created)<=?`).all(now-HOUR)){
    if(this.running.has(r.device_id))continue;
    const planned=typeof r.nb==='string'?Date.parse(r.nb):Number(r.nb),age=now-Math.max(r.since,Number.isFinite(planned)?planned:0);
    const ttl=['dm','post'].includes(r.kind)?Number((this.settingsFor(r.device_id)?.approved_ttl_hours||this.plan.approved_ttl_hours)?.[r.kind]):NaN;
-   if(ttl>0&&age>=ttl*HOUR){
-    this.store.db.prepare(`UPDATE activities SET state='expired',done_at=?,result=? WHERE id=? AND state='approved'`).run(now,JSON.stringify({code:'APPROVAL_EXPIRED'}),r.id);
-    this.store.event(null,'activity.expired',{activity_id:r.id,kind:r.kind,device_id:r.device_id});
-   }else if(age>=STALE_APPROVED_MS&&!r.stale_at){
+   const follow=r.kind==='dm'?this.followOf(this.get(r.id)):null;
+   if(follow?.state==='lost'&&now-follow.at>=ORPHAN_DM_MS)this.expire(r.id,'FOLLOW_NOT_DONE',now);
+   else if(ttl>0&&this.expired(devices.get(r.device_id),now-age,now-age+ttl*HOUR,now))this.expire(r.id,'APPROVAL_EXPIRED',now);
+   else if(age>=STALE_APPROVED_MS&&!r.stale_at){
     this.store.db.prepare('UPDATE activities SET stale_at=? WHERE id=?').run(now,r.id);
     this.store.event(null,'activity.stale_approved',{activity_id:r.id,kind:r.kind,device_id:r.device_id,age_h:Math.floor(age/HOUR)});
     found.push(r.id);
    }
   }
   return found;
+ }
+ // Approved work a person no longer wants sent, by explicit id. A preview unless
+ // `apply`; the rows stay as history (expired, OPERATOR_CLEANUP), nothing is sent,
+ // and the creator can be proposed again.
+ cleanup(ids,{apply=false,by='operator'}={}){
+  if(!Array.isArray(ids)||!ids.length||ids.length>100||!ids.every(i=>Number.isInteger(i)&&i>0))throw problem('INVALID_ACTIVITY',400);
+  const now=this.now(),busy=new Set([...this.running.values()].map(r=>r.activityId));
+  return {applied:apply,items:[...new Set(ids)].map(id=>{
+   let a;try{a=this.get(id);}catch{return {id,action:'skip',why:'ACTIVITY_NOT_FOUND'};}
+   const item={id,kind:a.kind,device_id:a.device_id,state:a.state,who:a.payload.nickname||a.payload.title||null,
+    waited_h:Math.floor((now-(a.decided??a.created))/HOUR),...(a.kind==='dm'?{follow:this.followOf(a).state}:{})};
+   if(a.state!=='approved')return {...item,action:'skip',why:'ACTIVITY_NOT_APPROVED'};
+   if(busy.has(id))return {...item,action:'skip',why:'ACTIVITY_RUNNING'};
+   if(!apply)return {...item,action:'would_expire'};
+   this.expire(id,'OPERATOR_CLEANUP',now,by);
+   return {...item,state:'expired',action:'expired'};
+  })};
  }
  // ---- proposals and decisions ----
  propose(kind,deviceId,payload,{note=null}={}){
@@ -291,20 +370,11 @@ class WebActivity {
   return this.get(id);
  }
  // ---- execution inside pacing breaks ----
- due(deviceId,now,{phone=false}={}){
+ // approvedOnly: only decided work (reply, topics, post, DM, follow), no inbox look.
+ due(deviceId,now,{phone=false,approvedOnly=false}={}){
   const day=localDay(now),actDay=activityDay(now);
+  this.expireFollows(now);
   // Follows past their notice window count as approved by silence.
-  // Follows not run within FOLLOW_TTL expire, so stale proposals never pile up.
-  this.store.db.prepare(`UPDATE activities SET state='expired',done_at=? WHERE kind='follow' AND state='proposed' AND created<=?`).run(now,now-FOLLOW_TTL);
-  // Approved follows pause expiry while their device is actively braked, and receive +24h grace if a brake occurred after creation.
-  if(this.hasPacing()){
-   this.store.db.prepare(`UPDATE activities SET state='expired',done_at=? WHERE kind='follow' AND state='approved'
-    AND NOT EXISTS (SELECT 1 FROM device_pacing p WHERE p.device_id=activities.device_id AND p.brake_until>?)
-    AND ((NOT EXISTS (SELECT 1 FROM device_pacing p WHERE p.device_id=activities.device_id AND p.last_brake_at>=activities.created) AND created<=?)
-      OR (EXISTS (SELECT 1 FROM device_pacing p WHERE p.device_id=activities.device_id AND p.last_brake_at>=activities.created) AND created<=?))`).run(now,now,now-FOLLOW_TTL,now-FOLLOW_TTL-DAY);
-  }else{
-   this.store.db.prepare(`UPDATE activities SET state='expired',done_at=? WHERE kind='follow' AND state='approved' AND created<=?`).run(now,now-FOLLOW_TTL);
-  }
   this.store.db.prepare(`UPDATE activities SET state='approved',decided=?,decided_by='notice' WHERE kind='follow' AND state='proposed' AND auto_at<=?`).run(now,now);
   // A dry run (editor filled, nothing published) is not a post: it neither
   // counts nor spaces the real ones.
@@ -331,7 +401,7 @@ class WebActivity {
   if(active){const tp=first('topics');if(tp)return {kind:'topics',activity:this.get(tp.id)};}
   // Check the inbox now and then once messages were sent.
   const sent=this.store.db.prepare(`SELECT count(*) n FROM activities WHERE kind='dm' AND device_id=? AND state='done'`).get(deviceId).n;
-  if(sent){
+  if(sent&&!approvedOnly){
    const last=this.store.db.prepare('SELECT max(checked_at) t FROM dm_threads WHERE device_id=?').get(deviceId).t||0;
    const [lo,hi]=this.plan.inbox_every_min||[40,120];
    if(now-last>=(lo+seeded('inbox:'+deviceId+':'+last)*(hi-lo))*MIN)return {kind:'inbox'};
@@ -374,6 +444,17 @@ class WebActivity {
   const left=this.browseMinutesPerDay*MIN-used;
   return left>=MIN?{kind:'browse',leftMs:left}:null;
  }
+ // What a phone does now, or null. In use (inside a usage block, between items):
+ // anything due. Put down, or collection paused at its hourly cap: approved work
+ // only, and only in the account's active hours. Those hours are when its owner
+ // would pick it up anyway, and with the usage blocks drawn at random the two met
+ // for only 48 of 330 active minutes on 12-23, less the 25 min after each crawl.
+ phoneJob(id,now){
+  const {state}=this.pacer.state(id,now);
+  if(['ready','gap','break','daily_cap'].includes(state))return this.due(id,now,{phone:true});
+  if(['rest','hourly_cap','rate_cap'].includes(state)&&this.settingsFor(id)?.active&&this.active(id,now))return this.due(id,now,{phone:true,approvedOnly:true});
+  return null;
+ }
  // The warm-up runner holds a phone for its whole usage block. It asks here
  // whether approved phone work (a reply, topic read, inbox check, post, DM or
  // follow) is due and hands the phone over. Without this a topic read approved
@@ -383,10 +464,7 @@ class WebActivity {
   if(c&&now-c.at<30000)return c.wants;
   let wants=false;
   const d=this.store.devices().find(x=>x.id===id);
-  if(d&&d.kind==='android'&&this.pacer&&!this.closing&&!this.running.has(id)&&this.eligible({...d,owner:null})){
-   const st=this.pacer.state(id,now);
-   wants=['ready','gap','break','daily_cap'].includes(st.state)&&this.pacer.inUse(id,now)&&!!this.due(id,now,{phone:true});
-  }
+  if(d&&d.kind==='android'&&this.pacer&&!this.closing&&!this.running.has(id)&&this.eligible({...d,owner:null}))wants=!!this.phoneJob(id,now);
   // Picked up on the next tick, not after the usual 2-6 min pause.
   if(wants)this.idleAt.delete(id);
   this.wantCache.set(id,{at:now,wants});
@@ -403,16 +481,14 @@ class WebActivity {
   for(const d of this.store.devices()){
    if(this.running.has(d.id)||!this.eligible(d)){this.freeSince.delete(d.id);continue;}
    if(!this.freeSince.has(d.id))this.freeSince.set(d.id,now);
-   const st=this.pacer.state(d.id,now);
    if(d.kind==='android'){
-    // Phones act only while in use (inside a usage block), between items.
-    if(!['ready','gap','break','daily_cap'].includes(st.state)||!this.pacer.inUse(d.id,now))continue;
     if(now<(this.idleAt.get(d.id)||0))continue;
     this.idleAt.set(d.id,now+Math.round((2+4*this.random())*MIN));
-    const job=this.due(d.id,now,{phone:true});
+    const job=this.phoneJob(d.id,now);
     if(job)this.run(d,job,15*MIN);
     continue;
    }
+   const st=this.pacer.state(d.id,now);
    // Free for 2+ minutes while ready means the queue has nothing for it.
    const idle=['ready','gap'].includes(st.state)&&now-this.freeSince.get(d.id)>=2*MIN;
    let windowMs;
@@ -542,7 +618,7 @@ class WebActivity {
     this.running.delete(device.id);
    }
   })();
-  this.running.set(device.id,{controller,task});
+  this.running.set(device.id,{controller,task,activityId:job.activity?.id??null});
  }
  start(){
   if(this.timer)return this;

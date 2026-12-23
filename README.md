@@ -42,7 +42,7 @@ Python client: `clients/python/crawler_queue.py`. The client never implements br
 ### Web activity
 
 In pacing breaks (and every 30-60 min after the daily cap) the web XHS account browses explore, runs one approved follow (max 5/day, 30 min apart) or one approved post (max 2/week). The watcher's daily plan (09:30) proposes follows from the newest KOL lists and drafts posts from photo sets in `$XHS_PUBLISH_ROOT/inbox/<set>/` (images + optional `note.txt`), then reports to Feishu in English. Follows run after 2 h unless rejected; posts only after approval.
-`fleetctl activities | approve P3 | reject F12 | follow <user_id> | post <draft.json>`. Feishu replies `approve P3` work once `FEISHU_APPROVER_OPEN_ID` is set and the app can read group messages. `CRAWLER_WEB_ACTIVITY=0` / `WATCHER_PLAN=0` turn them off.
+`fleetctl activities | approve P3 | reject F12 | cleanup <id>... [--apply] | follow <user_id> | post <draft.json>` (`cleanup` expires approved items nobody wants sent any more; without `--apply` it only lists them). Feishu replies `approve P3` work once `FEISHU_APPROVER_OPEN_ID` is set and the app can read group messages. `CRAWLER_WEB_ACTIVITY=0` / `WATCHER_PLAN=0` turn them off.
 
 ## Migration
 

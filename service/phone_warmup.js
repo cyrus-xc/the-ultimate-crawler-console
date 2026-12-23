@@ -5,6 +5,7 @@ const {problem}=require('./contract');
 const MIN=60000, HOUR=60*MIN, DAY=24*HOUR, OFFSET=8*HOUR;
 const localDay=now=>Math.floor((now+OFFSET)/DAY)*DAY-OFFSET;
 const OWNER='local:phone-warmup';
+const {OWNER:ACTIVITY_OWNER}=require('./web_activity');
 const accountFaults=new Set(['ACCOUNT_REQUIRED','LOGIN_REQUIRED','VERIFICATION_REQUIRED','XHS_ACCESS_RESTRICTED']);
 // An account held for a person to check (restriction screen) is released only
 // by an operator resume, never by starting warm-up.
@@ -161,6 +162,8 @@ class PhoneWarmup {
    // leaves the screen. 12-06: both phones played a video note on a loop all
    // night. The screen stays on: turned off, the OPPO would lock behind its PIN.
    // Kept active even when CRAWLER_PHONE_WARMUP=0 disables idle feed browsing.
+   // A follow, DM or post done meanwhile picked it up: down again after it.
+   if(device.owner===ACTIVITY_OWNER)this.down.delete(id);
    if(this.putDown&&this.pacer?.usage?.(id,now)&&!this.inSession(id,row,now)){
     if(!this.down.has(id)&&!device.owner&&!this.handoff.has(id)&&this.available(device,row))this.lay(device);
     continue;
