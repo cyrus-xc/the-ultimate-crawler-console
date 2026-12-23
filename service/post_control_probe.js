@@ -1,6 +1,8 @@
 'use strict';
 // Bounded, single-flight, read-only post-control passive probe & lease-free probe-recover.
 // Permanent Red-Line #1: NEVER taps, navigates, or dismisses CAPTCHA/login/restriction screens.
+// The one key it sends is Home, on a phone a person just recovered and whose screen
+// this same probe read as clear (returnHome).
 // Permanent Red-Line #2: NEVER clears device_pacing.brake_until or loosens pacing/caps.
 const { nodesFromXml } = require('../android/android_adb');
 const { hasAuthOrRiskNode } = require('../tools/watcher/vision_triage');
@@ -259,6 +261,19 @@ class PostControlProbe {
       });
     }
     return { ok: false, supported: false, screenClear: null, authOk: null, blocked: false, note: 'PROBE_UNSUPPORTED', uiLabels: [] };
+  }
+
+  // A recovered phone still shows the page it was stopped on (OPPO 12-23: a muted
+  // creator's profile). Best effort: an error leaves the recovery as it is and is
+  // reported; a command that hangs quarantines the phone, as anywhere in the gateway.
+  async returnHome(device, lease) {
+    if (device.kind !== 'android' || typeof this.gateway?.execute !== 'function') return null;
+    try {
+      await this.gateway.execute(lease, { serial: device.serial, args: ['shell', 'input', 'keyevent', '3'] });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, code: /^[A-Z][A-Z0-9_]{1,80}$/.test(err?.code || '') ? err.code : 'HOME_FAILED' };
+    }
   }
 
   // Non-blocking async post-control probe scheduled after releaseExternalLease().
@@ -540,6 +555,7 @@ class PostControlProbe {
           by: 'console_probe_recover',
         });
         this.gateway?.recoveryFaults?.delete(deviceId);
+        const home = await this.returnHome(device, activeLease);
         const probe = this.recordProbeEvent(deviceId, {
           trigger: 'manual_probe',
           had_user_input: false,
@@ -551,7 +567,7 @@ class PostControlProbe {
         });
         return {
           status: 200,
-          body: { ok: true, recovered: true, probe, pacing: this.pacingFor(deviceId) },
+          body: { ok: true, recovered: true, probe, ...(home ? { home } : {}), pacing: this.pacingFor(deviceId) },
         };
       } finally {
         if (ownsLease) {

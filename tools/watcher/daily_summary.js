@@ -136,7 +136,7 @@ const methods={
    if(!faultByDev.has(devId))faultByDev.set(devId,{device_id:devId,name:NAMES[devId]||nameOf(devId),platform:devicePlatform(devId),code:String(val),source:'watcher_alert'});
   }
   const heldData=readOvernightHeld(this.overnightHeldFile);
-  const notes_24h=this.checkup?this.checkup.notes(from).slice(-20):[];
+  const notes=this.checkup?this.checkup.noteGroups(from,now):{active:[],resolved:[]};
   return {
    schema:'crawler_daily_summary_v1',
    generated_at:new Date(now).toISOString(),
@@ -150,7 +150,9 @@ const methods={
    ...brakeReport(this.db,now,{devices:allDevices,faulted:new Set([...faultByDev.values()].filter(f=>f.source!=='watcher_alert').map(f=>f.device_id)),nameOf:id=>NAMES[id]||nameOf(id)}),
    overnight_held_count:heldData.unreported.length,
    overnight_held_file:'overnight-held.json',
-   notes_24h,
+   // Current or a plain record; what is already over is listed apart.
+   notes_24h:notes.active.slice(-20),
+   resolved_notes_24h:notes.resolved.slice(-20).map(n=>`Resolved: ${n}`),
   };
  },
  writeDailySummarySnapshot(now=this.now(),opts={}){
@@ -173,7 +175,7 @@ const methods={
    const codes=new Set(Object.values(stats.devices).flatMap(d=>Object.keys(d.codes)));
    const input={today:stats,yesterday:this.dayStats(day-DAY,day).devices,fleet_share:fleetShare,warmup_status:warmup,web_faults_recovered:webFaults,
     code_meanings:Object.fromEntries([...codes].map(c=>[c,[...new Set(Object.entries(stats.devices).filter(([,d])=>c in d.codes).map(([id])=>meaningOf(c,id)))].filter(Boolean).join(' / ')||'no description'])),device_names:NAMES};
-   const noted=this.checkup?this.checkup.notes(day):[];
+   const noted=this.checkup?this.checkup.noteGroups(day,now):{active:[],resolved:[]};
    // Feishu is read by partners: summaries and reports go out in English.
    const pb=this.playbookContext();
    const answer=await this.ask('You review a multi-platform crawler day (XHS phones/web, Douyin web, Bilibili web, YouTube) for partners, in English, at most 6 short lines: throughput per device against yesterday, actual XHS/Douyin/Bilibili platform share vs the 65/25/10 target, zero-warmup status (follow/DM/post preserved), auto-recovered Douyin/Bili/XHS web faults or Bilibili rate-limit backoffs, and anything to check tomorrow. '+
@@ -194,7 +196,7 @@ const methods={
    const heal=this.healScorecard(now);
    const healLine=`- Auto-heal (24h): ${heal.healed_count} healed${heal.healed_without_reads?` (${heal.healed_without_reads} without a read since)`:''}, ${heal.breaker_trips} breaker trip(s), ${heal.escalations} escalation(s) to a person`;
    const faultLine=`- Web auto-recoveries: ${recText}; rate-limit backoffs: ${rlText}`;
-   const text=`Crawler watcher daily summary (${stamp(now).slice(0,10)})\n`+Object.entries(stats.devices).map(([d,s])=>`- ${d}: ${s.items} items, ${s.ok} succeeded, errors ${JSON.stringify(s.codes)}`).join('\n')+`\n${shareLine}\n${warmupLine}\n${faultLine}\n${healLine}\n- Brakes ${stats.brakes}, detections ${stats.incidents.length}`+noted.map(n=>`\n- Noted: ${n}`).join('')+`\n\n${answer||''}`;
+   const text=`Crawler watcher daily summary (${stamp(now).slice(0,10)})\n`+Object.entries(stats.devices).map(([d,s])=>`- ${d}: ${s.items} items, ${s.ok} succeeded, errors ${JSON.stringify(s.codes)}`).join('\n')+`\n${shareLine}\n${warmupLine}\n${faultLine}\n${healLine}\n- Brakes ${stats.brakes}, detections ${stats.incidents.length}`+noted.active.map(n=>`\n- Noted: ${n}`).join('')+noted.resolved.map(n=>`\n- Resolved: ${n}`).join('')+`\n\n${answer||''}`;
    this.writeDailySummarySnapshot(now);
    this.journal('Daily summary',text);
    if(this.env().WATCHER_DAILY_FEISHU==='1')await this.feishu(text,{tier:'action',key:`daily-summary:${key}`,source:'crawler-watcher',alreadyJournaled:true});

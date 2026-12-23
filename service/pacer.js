@@ -41,7 +41,7 @@ class Pacer {
     brake_until INTEGER NOT NULL DEFAULT 0, slow_until INTEGER NOT NULL DEFAULT 0,
     last_brake_at INTEGER, stopped_day INTEGER, reason TEXT)`);
   for(const [name,type] of [['run_op','TEXT'],['run_left','INTEGER'],['session_end','INTEGER'],['rest_until','INTEGER'],['hour_start','INTEGER'],['hour_count','INTEGER'],
-   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT'],['op_times','TEXT'],['op_next','TEXT'],['hour_times','TEXT'],['last_rate_limit_at','INTEGER'],['warm_in_started_at','INTEGER']])
+   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT'],['op_times','TEXT'],['op_next','TEXT'],['hour_times','TEXT'],['last_rate_limit_at','INTEGER'],['warm_in_started_at','INTEGER'],['last_brake_reason','TEXT']])
    if(!store.db.pragma('table_info(device_pacing)').some(c=>c.name===name))store.db.exec(`ALTER TABLE device_pacing ADD COLUMN ${name} ${type}`);
  }
  roleStatus(id,now=this.now()){
@@ -74,6 +74,14 @@ class Pacer {
   if(row?.hour_times==null){if(row?.hour_start>now-HOUR)times=Array(row.hour_count||0).fill(row.hour_start);}
   else try{times=JSON.parse(row.hour_times)||[];}catch{}
   return times.filter(t=>t>now-HOUR);
+ }
+ // The rolling hour behind state 'hourly_cap', published so a client sees the
+ // quota before it queues work (12-23: Loop 1 queued a Bilibili item's 14th read
+ // of the hour and it waited 30 min for QUEUE_DEADLINE). remaining is null where
+ // nothing is capped; reset_at is when the next slot opens (null: hour unused).
+ hourly(id,now=this.now()){
+  const cap=this.effectiveHourlyCap(id,now),times=this.hourTimes(id,now),used=times.length;
+  return {cap,used,remaining:cap?Math.max(0,cap-used):null,reset_at:cap&&used?times[Math.max(0,used-cap)]+HOUR:null};
  }
  rateCap(id,now=this.now()){const r=this.settings(id,now).rate;if(!r)return null;const rs=this.roleStatus(id,now);const f=rs.effective_role==='warm_in'?rs.ramp_factor:1;return Math.max(1,Math.floor(r.per_hour*this.pace(id,now)*f));}
  between([min,max]){return min+this.random()*(max-min);}
@@ -333,6 +341,12 @@ class Pacer {
    row.day=day;row.count=0;
    this.store.db.prepare('UPDATE device_pacing SET day=?,count=0 WHERE device_id=?').run(day,id);
   }
+  // `reason` says why the device is stopped now; once the brake is over only
+  // last_brake_reason keeps it, as history.
+  if(row.reason&&now>=row.brake_until&&row.stopped_day!==day){
+   row.last_brake_reason??=row.reason;row.reason=null;
+   this.store.db.prepare('UPDATE device_pacing SET reason=NULL,last_brake_reason=? WHERE device_id=?').run(row.last_brake_reason,id);
+  }
   return row;
  }
  // [from,to) sleep windows that may contain `now` (yesterday's can run past midnight).
@@ -444,8 +458,8 @@ class Pacer {
   if(row.count>=dcap)return {state:'daily_cap',until:localDay(now)+DAY};
   // Spread the day's items over the waking hours instead of spending them all
   // right after midnight.
-  const hcap=this.effectiveHourlyCap(id,now);
-  if(hcap){const times=this.hourTimes(id,now);if(times.length>=hcap)return {state:'hourly_cap',until:times[times.length-hcap]+HOUR};}
+  const hour=this.hourly(id,now);
+  if(hour.remaining===0)return {state:'hourly_cap',until:hour.reset_at};
   const cap=this.rateCap(id,now);
   if(cap){const times=this.rateTimes(id,now);if(times.length>=cap)return {state:'rate_cap',until:times[times.length-cap]+HOUR};}
   if(now<row.break_until)return {state:'break',until:row.break_until};
@@ -461,11 +475,11 @@ class Pacer {
   this.store.event(null,'device.cooldown',{device_id:id,until,reason:'activity_cooldown'});
  }
  started(id,op=null,now=this.now()){
-  const row=this.row(id,now),run=this.runFor(id,op);
+  const row=this.row(id,now),run=this.runFor(id,op),hour=[...this.hourTimes(id,now),now];
   this.store.db.prepare('UPDATE device_pacing SET count=count+1,burst_left=burst_left-1 WHERE device_id=?').run(id);
   if(!row.hour_start||now>=row.hour_start+HOUR)this.store.db.prepare('UPDATE device_pacing SET hour_start=?,hour_count=1 WHERE device_id=?').run(now,id);
   else this.store.db.prepare('UPDATE device_pacing SET hour_count=hour_count+1 WHERE device_id=?').run(id);
-  this.store.db.prepare('UPDATE device_pacing SET hour_times=? WHERE device_id=?').run(JSON.stringify([...this.hourTimes(id,now),now]),id);
+  this.store.db.prepare('UPDATE device_pacing SET hour_times=? WHERE device_id=?').run(JSON.stringify(hour),id);
   if(this.rateFor(id,op))this.store.db.prepare('UPDATE device_pacing SET rate_times=? WHERE device_id=?').run(JSON.stringify([...this.rateTimes(id,now),now]),id);
   if(this.opCap(id,op,now)){const times=this.opTimes(id,now);times[op]=[...(times[op]||[]),now];this.store.db.prepare('UPDATE device_pacing SET op_times=? WHERE device_id=?').run(JSON.stringify(times),id);}
   // A usage session starts with the first item; an old one that ended while
@@ -551,23 +565,27 @@ class Pacer {
   // next waking day.
   if(repeat)back=this.nextWake(id,back+MIN)??back+DAY;
   const until=Math.round(back+this.between(brake.after_wake_min||[10,40])*MIN);
-  this.store.db.prepare('UPDATE device_pacing SET brake_until=?,slow_until=0,last_brake_at=?,stopped_day=NULL,reason=? WHERE device_id=?')
-   .run(until,now,code,id);
+  this.store.db.prepare('UPDATE device_pacing SET brake_until=?,slow_until=0,last_brake_at=?,stopped_day=NULL,reason=?,last_brake_reason=? WHERE device_id=?')
+   .run(until,now,code,code,id);
   this.store.event(null,'device.pacing_brake',{device_id:id,code,until,repeat});
   this.paceBrake(id,now);
  }
  view(id,now=this.now()){
-  const row=this.row(id,now),state=this.state(id,now),dc=this.effectiveDailyCap(id,now),hc=this.effectiveHourlyCap(id,now),rs=this.roleStatus(id,now);
+  const row=this.row(id,now),state=this.state(id,now),dc=this.effectiveDailyCap(id,now),hour=this.hourly(id,now),rs=this.roleStatus(id,now);
   const braked=state.state==='brake';
-  return {...state,count:row.count,cap:dc.cap,cap_source:dc.source,tier:dc.tier,hourly_cap:hc,
+  // A rhythm plan written during a brake explains itself with that brake; its
+  // numbers stay for the day, the sentence ends with the brake.
+  const plannedAt=Number(this.deviceRhythm(id,now)?.planned_at),outdated=!braked&&row.last_brake_at<=plannedAt&&plannedAt<row.brake_until;
+  return {...state,count:row.count,cap:dc.cap,cap_source:dc.source,tier:dc.tier,
+   hourly_cap:hour.cap,hourly_used:hour.used,hourly_remaining:hour.remaining,hourly_reset_at:hour.reset_at,
    role:rs.role,effective_role:rs.effective_role,warm_in_progress:rs.warm_in_progress,
    ramp_factor:rs.ramp_factor,standby_promoted:rs.standby_promoted,promoted_reason:rs.promoted_reason,
    ...(rs.promoted_for?{promoted_for:rs.promoted_for}:{}),
    ...(rs.warm_in_brake_reset?{warm_in_brake_reset:true}:{}),
-   ...(dc.reason?{rhythm_reason:dc.reason}:{}),
+   ...(dc.reason&&!outdated?{rhythm_reason:dc.reason}:{}),
    stopped:row.stopped_day===localDay(now),reason:braked?row.reason:null,
    brake_until:row.brake_until>0?row.brake_until:null,last_brake_at:row.last_brake_at??null,
-   last_brake:row.last_brake_at?{reason:row.reason,at:row.last_brake_at}:null,pace:this.pace(id,now),
+   last_brake:row.last_brake_at?{reason:row.last_brake_reason??row.reason,at:row.last_brake_at}:null,pace:this.pace(id,now),
    op_caps:this.opHeadroom(id,now)};
  }
  // Today's rhythm for one device, for the console and the activity scheduler.

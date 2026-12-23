@@ -467,6 +467,32 @@ class Checkup {
   if(allLines.length)this.w.journal('Overall check',allLines.join('\n'));
   if(typeof this.w.writeDailySummarySnapshot==='function')this.w.writeDailySummarySnapshot(now,{facts});
  }
+ // Whether what a note says is over. Only states can be: a note of something that
+ // happened (a failed follow, a repeated error) stays as it is.
+ noteOver(key,note,deadlines){
+  const [kind,...rest]=key.split(':'),id=rest.join(':'),db=this.w.db;
+  const device=d=>db.prepare('SELECT health,quarantined,faults FROM devices WHERE id=?').get(d);
+  try{
+   if(kind==='queue_deadline')return !deadlines.has(key);
+   if(kind==='fault'){const d=device(rest.slice(0,-1).join(':'));return !!d&&!(parse(d.faults||'{}')||{})[rest.at(-1)];}
+   if(kind==='account'){const a=db.prepare('SELECT auth_state FROM accounts WHERE id=?').get(id);return !!a&&!BAD_AUTH.has(a.auth_state);}
+   if(kind==='web'||kind==='headless'){const d=device(id);return !!d&&d.health==='ready'&&!d.quarantined;}
+   if(kind==='idle')return !!db.prepare('SELECT 1 FROM attempts WHERE device_id=? AND finished>? LIMIT 1').get(id,note.at);
+  }catch{}
+  return false;
+ }
+ // The notes for the daily summary, what still holds apart from what is over. A note
+ // is written once and kept a day, so on 12-23 the OPPO's cleared restriction and the
+ // Bilibili deadlines of the morning before still read as current.
+ noteGroups(since,now=this.w.now()){
+  const deadlines=new Map(queueDeadlineFindings(this.w.db,now,1).map(f=>[f.key,f])),out={active:[],resolved:[]};
+  for(const [key,n] of Object.entries(this.state.notes)){
+   if(n.at<since)continue;
+   if(this.noteOver(key,n,deadlines))out.resolved.push(n.what);
+   else out.active.push(deadlines.get(key)?.what??n.what);
+  }
+  return out;
+ }
  // What the model kept for the daily summary instead of telling at once.
  notes(since){return Object.values(this.state.notes).filter(n=>n.at>=since).map(n=>n.what);}
 }

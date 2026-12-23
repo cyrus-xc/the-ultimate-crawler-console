@@ -391,7 +391,11 @@ test('T6: POST /v1/devices/:id/probe-recover supports lease-free & active-lease 
       return { authenticated: true };
     },
   };
+  const keys = [];
+  let homeError = null;
+  const gateway = { execute: async (lease, command) => { assert.ok(lease); keys.push(command); if (homeError) throw homeError; return ''; } };
   const f = makeServer(t, {
+    gateway,
     scheduler: { worker: { adapters: new Map([[WEB_XHS, webAdapter]]) } },
     androidProbe: async () => ({ ok: true, nodes: androidNodes }),
   });
@@ -430,6 +434,7 @@ test('T6: POST /v1/devices/:id/probe-recover supports lease-free & active-lease 
   assert.equal(blockedHeld.status, 409);
   assert.equal(blockedHeld.body.error.code, 'SCREEN_STILL_BLOCKED');
   assert.equal(f.store.devices().find((d) => d.id === REDMI).owner, 'external:pipeline:console:holder');
+  assert.deepEqual(keys, [], 'no key on a phone that is blocked, busy or only probed');
 
   // 5) Screen cleared -> passing active lease recovers cleanly while keeping brake_until
   androidNodes = [makeNode('Explore'), makeNode('Notes')];
@@ -437,6 +442,8 @@ test('T6: POST /v1/devices/:id/probe-recover supports lease-free & active-lease 
   assert.equal(okHeld.status, 200);
   assert.equal(okHeld.body.ok, true);
   assert.equal(okHeld.body.recovered, true);
+  assert.deepEqual(okHeld.body.home, { ok: true });
+  assert.deepEqual(keys, [{ serial: '7e9c701e', args: ['shell', 'input', 'keyevent', '3'] }], 'back to the home screen, one key only');
   assert.equal(okHeld.body.probe.action_taken, 'manual_recovered');
   assert.equal(okHeld.body.pacing.brake_until, redmiBrake, 'brake_until preserved');
   assert.deepEqual(f.store.devices().find((d) => d.id === REDMI).faults, {});
@@ -445,9 +452,11 @@ test('T6: POST /v1/devices/:id/probe-recover supports lease-free & active-lease 
 
   // 6) Lease-free recovery on quarantined Android device
   f.store.db.prepare('UPDATE devices SET faults=?,quarantined=1 WHERE id=?').run(JSON.stringify({ xiaohongshu: 'LOGIN_OR_VERIFICATION_REQUIRED' }), REDMI);
+  homeError = Object.assign(new Error('ADB_FAILED'), { code: 'ADB_FAILED' });
   const okFree = await f.post(`/v1/devices/${encodeURIComponent(REDMI)}/probe-recover`, { confirmed: true });
   assert.equal(okFree.status, 200);
   assert.equal(okFree.body.recovered, true);
+  assert.deepEqual(okFree.body.home, { ok: false, code: 'ADB_FAILED' }, 'reported; the recovery stands');
   assert.equal(f.store.devices().find((d) => d.id === REDMI).quarantined, 0);
   assert.deepEqual(f.store.devices().find((d) => d.id === REDMI).faults, {});
 

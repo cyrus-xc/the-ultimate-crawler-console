@@ -340,7 +340,7 @@ function collectDeviceTelemetry(db, deviceId, now) {
   const frictionTotal = frictionCodes.reduce((s, r) => s + r.n, 0);
   const nonAntibotTotal = nonAntibotCodes.reduce((s, r) => s + r.n, 0);
   let pacingRow = {};
-  try { pacingRow = db.prepare("SELECT last_brake_at, brake_until, reason, count FROM device_pacing WHERE device_id=?").get(deviceId) || {}; } catch {}
+  try { pacingRow = db.prepare("SELECT * FROM device_pacing WHERE device_id=?").get(deviceId) || {}; } catch {}
   const brakeRef = Math.max(pacingRow.last_brake_at || 0, pacingRow.brake_until || 0);
   const brakeActive = Boolean(pacingRow.brake_until && pacingRow.brake_until > now);
   // Never negative: 12-22 a brake with 11 h left read as -11 and the model called it "no friction".
@@ -356,7 +356,7 @@ function collectDeviceTelemetry(db, deviceId, now) {
     hours_since_brake: hoursSinceBrake,
     brake_active: brakeActive,
     brake_remaining_hours: brakeActive ? round1((pacingRow.brake_until - now) / HOUR) : 0,
-    last_brake_reason: pacingRow.reason || null,
+    last_brake_reason: pacingRow.last_brake_reason || pacingRow.reason || null,
   };
 }
 
