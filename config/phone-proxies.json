@@ -7,5 +7,14 @@
     "label": "OPPO Shanghai Unicom (QiyunIP #202612132329229925)",
     "asn": "AS17621",
     "isp": "China Unicom Shanghai"
+  },
+  "android:7e9c701e": {
+    "serial": "7e9c701e",
+    "mode": "direct_wifi",
+    "direct_wifi_group": "office-telecom-sh",
+    "label": "Redmi K20 Pro Shanghai Telecom (Office Direct Wi-Fi)",
+    "exit_ip": "180.158.24.227",
+    "asn": "AS4812",
+    "isp": "China Telecom Shanghai"
   }
 }
