@@ -14,7 +14,7 @@ function setup(t,{local=true,reply='트리거: 연속 상세 열기',envExtra={}
  const store=new Store(path.join(runtime,'queue.db'),{now:()=>now});
  store.register({id:'android:p',kind:'android',serial:'p',capabilities:[{platform:'xiaohongshu',operation:'post.detail'}]});
  const calls=[];
- const fetchImpl=async(url,options)=>{const body=JSON.parse(options.body||'{}');calls.push({url,body});
+ const fetchImpl=async(url,options)=>{const body=JSON.parse(options.body||'{}');calls.push({url,body,lane:options.headers?.['X-LLM-Lane']});
   const json=url.includes('tenant_access_token')?{tenant_access_token:'t'}:url.includes('chat/completions')?{choices:[{message:{content:reply}}]}:{code:0};
   return {ok:true,json:async()=>json};};
  return {runtime,env,store,calls,fetchImpl,at:v=>{now=v;},now:()=>now};
@@ -278,12 +278,14 @@ test('an App that ended three times in a day rests the phone until 05:00: no ret
  f.at(f.now()+DAY_MS);await w.alerts(f.now());assert.equal(repairs.length,3,'the next day it returns');
 });
 
-test('the shared local model is asked at most six times an hour',async t=>{
+test('the shared local model is asked at most forty times an hour, and first in line unless the work can wait',async t=>{
  const f=setup(t);const w=new Watcher({runtime:f.runtime,env:f.env,now:f.now,fetchImpl:f.fetchImpl});
- for(let i=0;i<8;i++)await w.ask('s','u');
- assert.equal(f.calls.filter(c=>c.url.includes('chat/completions')).length,6);
- f.at(f.now()+61*60000);await w.ask('s','u');
- assert.equal(f.calls.filter(c=>c.url.includes('chat/completions')).length,7);
+ for(let i=0;i<43;i++)await w.ask('s','u');
+ const asked=()=>f.calls.filter(c=>c.url.includes('chat/completions'));
+ assert.equal(asked().length,40);
+ f.at(f.now()+61*60000);await w.ask('s','u',{lane:'batch'});
+ assert.equal(asked().length,41);
+ assert.deepEqual([asked()[0],asked().at(-1)].map(c=>c.lane),['interactive','batch']);
 });
 
 test('the watcher asks without reasoning unless LOCAL_LLM_REASONING sets it (a thinking model empties short budgets)',async t=>{

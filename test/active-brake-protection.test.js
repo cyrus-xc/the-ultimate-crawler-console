@@ -86,7 +86,7 @@ test("today's unprotected plan is replaced once while braked, even with the mode
     assert.deepEqual((await run()).planned.map((p) => p.device_id), [REDMI]);
     const saved = JSON.parse(fs.readFileSync(f.outFile, 'utf8')).devices;
     assertProtected(saved[REDMI]);
-    assert.equal(saved[REDMI].by, answer ? 'qwen3.8' : 'code');
+    assert.equal(saved[REDMI].by, answer ? 'qwen4' : 'code');
     assert.deepEqual(saved[OPPO], oppo);
     assert.equal((await run()).planned.length, 0, 'a protected plan is not planned again');
     assert.equal(calls, 1);
@@ -149,5 +149,7 @@ test('daily summary lists braked devices and stalled approved activities; the mo
   const isolated = require('../tools/watcher/brake_report').brakeReport(f.store.db, NOW, { devices: [{ id: REDMI, health: 'ready', quarantined: 1 }] });
   assert.equal(isolated.stalled_approved_activities.by_device[REDMI].blocked_by, 'quarantined', 'the brake ends by itself, this does not');
   assert.equal(await w.ask('s', 'u'), 'ok');
-  assert.equal(calls[0].headers['X-LLM-Lane'], 'batch');
+  const evening = new Date(NOW + 8 * HOUR).setUTCHours(23, 40, 0, 0) - 8 * HOUR;   // 23:40 in China
+  await w.summaries(evening);
+  assert.deepEqual(calls.map((c) => c.headers['X-LLM-Lane']), ['interactive', 'batch'], 'only what can wait lets others go first');
 });

@@ -1,0 +1,330 @@
+'use strict';
+// The brain of the watcher, in two tiers.
+//   Tier 0  what needs no model: the watcher's own steps, as soon as an event or the snapshot names a device.
+//   Tier 1  what code cannot tell apart: the local Qwen4 gets the snapshot, the evidence and what helped before, and may
+//           name one playbook. Code checks the answer, and the PlaybookExecutor runs it like any other: red lines, breaker,
+//           rate, state, and the checks 2 and 15 minutes later.
+// Without a usable answer (503, timeout, broken JSON) Tier 0 and a fixed rule are all that happens. What crosses a red line,
+// or failed twice already, goes to a person, once a day for each case.
+// BRAIN_QWEN4_AUTONOMOUS=0 turns Tier 1 off; BRAIN_SHADOW_MODE=1 has it only write down what it would do.
+//
+// ctx (tools/watcher/fast_loop.js builds it): { db, runtime, env, now(), healer, steps, playbook(tool,args,meta), brain(),
+//   recall(device,code,now), state, llm(), takeCall(), fetchImpl, look(device), alerted(device), escalate({…}) }
+const fs = require('node:fs');
+const path = require('node:path');
+const { PLAYBOOKS } = require('./playbooks');
+const { notReady } = require('./playbook_fleet');
+const { assertDirective, assertAdb, assertTap, safeLabel, refuse } = require('./red_lines');
+const { assertWritable } = require('./live_guard');
+const { devicePlatforms } = require('../../service/fleet_roles');
+const { REPAIRABLE_UI_CODES } = require('../../service/failure_codes');
+
+const MIN = 60000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+const DEDUPE_MS = 10 * MIN;     // one device and one code, however often it comes
+const STANDING_MS = 3 * HOUR;   // a state that stays just as it is
+const STORM_MS = 30 * MIN;
+const STORM = 3;                // this many of a kind in that time are more than bad luck
+const TIMEOUT_MS = 45000;
+const CODE = /^[A-Z][A-Z0-9_]{2,63}$/;
+const CAUSES = ['power', 'usb', 'network', 'platform_signal', 'app_or_observer', 'web_session', 'ui_popup', 'capacity', 'unknown'];
+
+const isAutonomous = (env) => env?.BRAIN_QWEN4_AUTONOMOUS !== '0';
+const isShadowMode = (env) => env?.BRAIN_SHADOW_MODE === '1';
+
+// ---- tier 0 ----
+// Each step (self_heal.js) looks at the device again itself and keeps its own waits, so asking every 15 seconds makes none
+// of them act more often. Returns the names of the steps that broke.
+async function runTier0(ctx, snapshot, events, now = ctx.now()) {
+  if (!ctx.healer) return [];
+  const { steps } = ctx;
+  const broken = [];
+  const step = async (name, ...args) => {
+    try { await steps[name](...args); } catch (error) { broken.push(name); process.stderr.write(`[brain] ${name}: ${error.code || error.message}\n`); }
+  };
+  await step('holdCollectors', now);                               // fleet.clear_backpressure, fleet.apply_collector_backpressure
+  const moved = new Set(events.filter((e) => e.type === 'device.presence').map((e) => e.device_id));
+  for (const seen of snapshot.devices) {
+    const d = ctx.db.prepare('SELECT * FROM devices WHERE id=?').get(seen.id);
+    if (d?.kind === 'web') await step('cleanSession', d, now);     // web.clean_stale_session
+    if (d?.kind !== 'android') continue;
+    if (moved.has(d.id)) await step('followPower', d, now);        // phone.degrade_flapping_usb
+    if (seen.network.wifi_enabled === false) await step('careForWifi', d, now);   // phone.wifi_enable_single
+    if (seen.power.status !== 'charging') await step('savePower', d, now);        // phone.idle_power_save
+    await step('coverFor', d);                                     // fleet.reroute_or_park_activities, and the standby
+  }
+  return broken;
+}
+
+// ---- what tier 1 is asked about ----
+const isMiss = (code) => REPAIRABLE_UI_CODES.has(code) || code === 'CONTROL_MISS' || code === 'UI_BLOCKED';
+const AT_ONCE = new Set(['OBSERVER_DETACHED', 'APP_MAIN_PROCESS_MISMATCH', 'CAPTURE_FAILED']);
+const WEB_STORM = /TIMEOUT|TIMEDOUT|HYDRAT|STATE_UNAVAILABLE|SESSION|WORKER|ECONN|PROFILE_BUSY/;
+const eventCode = (e) => [e.code, e.reason].find((c) => typeof c === 'string' && CODE.test(c)) || (e.kind === 'control_miss' ? 'CONTROL_MISS' : e.kind === 'ui_blocked' ? 'UI_BLOCKED' : null);
+const evidenceOf = (e) => ({ at: new Date(e.at).toISOString(), type: e.type, ...(e.kind ? { kind: e.kind } : {}), code: eventCode(e) });
+
+// What the phone's own log said when the App or our observer went away (adapters/xhs-phone/consumer.js): the lines that name
+// an end, or none. It is evidence of that failure and no failure of its own.
+const AN_END = /FATAL|AndroidRuntime|has died|Killing|Force stopping|signal \d|lowmemory|OutOfMemory|ANR in|frida/i;
+function crashLines(ctx, device_id, now) {
+  const row = ctx.db.prepare(`SELECT payload FROM events WHERE json_extract(payload,'$.device_id')=? AND type='device.incident'
+    AND json_extract(payload,'$.kind')='crash_tail' AND created>? ORDER BY seq DESC LIMIT 1`).get(device_id, now - STORM_MS);
+  const lines = row ? String(JSON.parse(row.payload).logcat_tail).split('\n').filter((l) => AN_END.test(l)).slice(-6) : [];
+  return lines.length ? [{ phone_log: lines.map((l) => l.trim().slice(0, 160)) }] : [];
+}
+
+// Cases for the model, the most urgent first. A state is a case when it is new or has changed, and again after three hours.
+function findAnomalies(ctx, snapshot, events, now = ctx.now()) {
+  const found = [];
+  const recent = (ctx.state.recent ??= {});
+  for (const e of events) {
+    const code = e.kind === 'crash_tail' ? null : eventCode(e);
+    const phone = String(e.device_id).startsWith('android:');
+    const group = !code ? null : phone && AT_ONCE.has(code) ? 'gone' : phone && isMiss(code) ? 'miss' : !phone && e.type === 'unit.failed' && WEB_STORM.test(code) ? 'web' : null;
+    if (group) (recent[`${e.device_id}|${group}`] ??= []).push({ ...evidenceOf(e), ms: e.at, labels: (e.labels || e.diagnostics?.ui_labels || []).slice(0, 12) });
+  }
+  for (const [key, list] of Object.entries(recent)) {
+    const kept = list.filter((e) => now - e.ms < STORM_MS).slice(-6);
+    if (!kept.length) { delete recent[key]; continue; }
+    recent[key] = kept;
+    const [device_id, group] = key.split('|');
+    if (kept.length < (group === 'gone' ? 1 : STORM)) continue;
+    const last = kept.at(-1);
+    found.push({
+      device_id, error_code: last.code, what: `${kept.length} time(s) in 30 minutes: ${[...new Set(kept.map((e) => e.code))].join(', ')}`,
+      evidence: [...kept.map(({ ms, labels, ...e }) => e), ...(group === 'gone' ? crashLines(ctx, device_id, now) : [])], labels: last.labels, clears: key,
+      ...(group === 'miss' ? { rule: { tool: 'vision.inspect_screen', args: { device_id } } } : {}),
+    });
+  }
+  const active = new Set();
+  const standing = (key, sig, anomaly) => {
+    const was = ctx.state.standing?.[key];
+    active.add(key);
+    if (was?.sig !== sig || now - was.at >= STANDING_MS) found.push({ ...anomaly, standing: { key, sig } });
+  };
+  for (const [platform, p] of Object.entries(snapshot.platforms)) {
+    const own = snapshot.devices.filter((d) => d.platform === platform);
+    const phones = own.some((d) => d.kind === 'android');
+    const code = { ANDROID_EXHAUSTED: phones && 'XHS_ANDROID_EXHAUSTED', ALL_EXHAUSTED: 'PLATFORM_EXHAUSTED', EXHAUSTED: 'PLATFORM_EXHAUSTED' }[p.tier_status];
+    if (code) standing('tier:' + platform, JSON.stringify([code, own.map((d) => [d.id, d.health, d.faults, d.pacing.brake_until])]), { device_id: 'fleet:' + platform, error_code: code, what: `no ready ${code === 'XHS_ANDROID_EXHAUSTED' ? 'phone' : 'device'} for ${platform}`, evidence: [p] });
+  }
+  for (const d of snapshot.devices.filter((x) => x.kind === 'android')) {
+    const power = [d.power.power_state, d.usb.flap_state].filter((s) => s !== 'NORMAL');
+    const platform = [...Object.values(d.faults), ...(d.pacing.brake_until ? [d.pacing.reason] : [])].filter(Boolean);
+    if (power.length && platform.length) standing('both:' + d.id, JSON.stringify([power, platform]), { device_id: d.id, error_code: 'POWER_AND_PLATFORM_FAILURE', what: `${power.join(', ')} together with ${platform.join(', ')}`, evidence: [{ power: d.power, usb: d.usb }] });
+  }
+  for (const f of ctx.findings?.() || []) if (CODE.test(f.code || '')) standing(`check:${f.device}|${f.code}`, f.kind, { device_id: f.device, error_code: f.code, what: f.what, evidence: [{ kind: f.kind }] });
+  for (const key of Object.keys(ctx.state.standing || {})) if (!active.has(key)) delete ctx.state.standing[key];
+  return found;
+}
+
+// ---- what it may answer ----
+// Who covers for whom is a fixed rule (coverFor), so the model is not offered it.
+const RULE_ONLY = new Set(['fleet.promote_hot_standby', 'fleet.demote_hot_standby']);
+const USE = {
+  'vision.inspect_screen': 'Look at the screen of one phone. Changes nothing.',
+  'device.dismiss_harmless_popup': 'Close an upgrade, rating or notification popup by its exact "Later" or "Close" label.',
+  'phone.adb_reconnect_single': 'Reconnect one phone that adb does not see.',
+  'phone.usb_port_power_cycle': 'Switch the USB port of one lost phone off and on.',
+  'phone.frida_recycle': 'Restart our own observer on one phone after an OBSERVER_* failure.',
+  'phone.proxy_restart_and_verify': 'Restart the proxy of one phone and prove its exit.',
+  'phone.thermal_charge_guard': 'Check the charge switch of one hot or full phone.',
+  'phone.wifi_enable_single': 'Switch the Wi-Fi of one phone on again.',
+  'phone.idle_power_save': 'Dim one resting phone that loses charge, and end an XHS that is busy unseen.',
+  'phone.degrade_flapping_usb': 'Mark a USB link that keeps dropping, so that nothing switches its port or charger.',
+  'device.recover_web_session': 'Return a web session after a transient failure; worker_restart also restarts its browser.',
+  'web.clean_stale_session': 'Remove the lock of a dead browser and return its web session.',
+  'device.soft_rest': 'Let a device that is out of service anyway rest longer.',
+  'fleet.reroute_or_park_activities': 'Move the waiting follows of a device that is out.',
+  'fleet.apply_collector_backpressure': 'Ask collectors to leave a platform alone while no device is ready for it.',
+  'fleet.clear_backpressure': 'Tell collectors at once that a device is ready again.',
+};
+const wire = (tool) => tool.replaceAll('.', '__');   // a function name has no dot
+const unwire = (name) => String(name || '').replaceAll('__', '.');
+
+function schemaOf(spec, values) {
+  const properties = {};
+  for (const [name, type] of Object.entries(spec.params)) {
+    if (Array.isArray(type)) properties[name] = typeof type[0] === 'number' ? { type: 'integer', minimum: type[0], maximum: type[1] } : { type: 'string', enum: type };
+    else if (type === 'dismiss_target') properties[name] = { type: 'string', description: 'the exact label of the close button' };
+    else if (values[type]?.length) properties[name] = { type: 'string', enum: values[type] };
+    else return null;
+  }
+  return { type: 'object', properties, required: Object.keys(spec.params).filter((n) => !spec.optional?.includes(n)), additionalProperties: false };
+}
+// The playbooks that can do something about this case, each with only the devices and codes of this case as its choices.
+// One with an open breaker is not offered. A rest is only for a device that is out: the model never slows one that works.
+function toolsFor(ctx, anomaly, now = ctx.now()) {
+  const fleet = /^fleet:(.+)$/.exec(anomaly.device_id)?.[1];
+  const rows = ctx.db.prepare('SELECT * FROM devices ORDER BY id').all().filter((d) => (fleet ? devicePlatforms(d).includes(fleet) : d.id === anomaly.device_id));
+  const platforms = fleet ? [fleet] : [...new Set(rows.flatMap(devicePlatforms))];
+  const codes = [...new Set([anomaly.error_code, ...(anomaly.evidence || []).map((e) => e.code).filter(Boolean)])];
+  return Object.entries(PLAYBOOKS).flatMap(([tool, spec]) => {
+    if (RULE_ONLY.has(tool)) return [];
+    const open = (id) => !!ctx.brain()?.isOpen(id, anomaly.error_code, tool, now);
+    const free = rows.filter((d) => !open(d.id));
+    const ids = (kind) => free.filter((d) => d.kind === kind).map((d) => d.id);
+    const parameters = schemaOf(spec, {
+      phone: ids('android'), web: ids('web'), serial: free.filter((d) => d.kind === 'android' && d.serial).map((d) => d.serial),
+      device: free.filter((d) => notReady(ctx.healer.ctx, d)).map((d) => d.id), platform: platforms.filter((p) => !open('fleet:' + p)), code: codes,
+    });
+    return parameters ? [{ type: 'function', function: { name: wire(tool), description: USE[tool] || tool, parameters } }] : [];
+  });
+}
+
+const say = (value, max = 300) => (typeof value === 'string' ? value.replace(/https?:\/\/\S+|[\w+/=-]{32,}/g, '…').replace(/\s+/g, ' ').trim().slice(0, max) : '') || null;
+const plain = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+// Both forms of an answer: native tool calls, and the JSON object the prompt describes. Only the first call counts.
+// null: neither, or broken.
+function parseDecision(message) {
+  const call = message?.tool_calls?.[0]?.function;
+  const text = String(message?.content || '').replace(/<think>[\s\S]*?<\/think>/g, '');
+  let body = null;
+  let action = null;
+  try { body = JSON.parse(/\{[\s\S]*\}/.exec(text)?.[0] || 'null'); } catch { if (!call) return null; }
+  if (call) {
+    try { action = { tool: unwire(call.name), args: typeof call.arguments === 'string' ? JSON.parse(call.arguments || '{}') : call.arguments }; } catch { return null; }
+  } else {
+    if (!plain(body) || !['diagnosis', 'action', 'escalate'].some((k) => Object.hasOwn(body, k))) return null;
+    if (body.action) action = { tool: unwire(body.action.tool), args: body.action.args ?? {} };
+  }
+  if (action && (!action.tool || !plain(action.args))) return null;
+  const confidence = Number(body?.confidence);
+  return {
+    diagnosis: say(body?.diagnosis) || (body ? null : say(text)), root_cause_class: CAUSES.includes(body?.root_cause_class) ? body.root_cause_class : 'unknown',
+    confidence: confidence >= 0 && confidence <= 1 ? confidence : null, action, code: body?.error_code ?? null,
+    escalate: body?.escalate === true, escalation_summary: say(body?.escalation_summary),
+  };
+}
+
+const no = (code) => { throw Object.assign(new Error(code), { code, refused: true }); };
+// Everything an answer may not contain, before anything runs. The playbook and its executor check again on their own.
+function checkAction(ctx, { action: { tool, args }, code }, anomaly, tools, now) {
+  const known = Object.hasOwn(PLAYBOOKS, tool);
+  assertDirective({ [tool]: args });                                         // no cap, pace or brake, by any name or depth
+  const line = [args.command, args.cmd, args.shell, args.argv, args.args].flat().filter((x) => typeof x === 'string').join(' ');
+  if (line || (!known && /adb|shell|exec/i.test(tool))) assertAdb(args.serial, line.replace(/^\s*adb\s+/, '').split(/\s+/));
+  if (/tap|click|swipe|input|dismiss/i.test(tool)) {
+    const target = args.label_or_box ?? args.label ?? args.box;
+    if (/captcha|login|verif|restrict/i.test(`${anomaly.vision?.screen_class} ${anomaly.vision?.subject}`)) refuse('RED_LINE_AUTH_SCREEN');
+    if (anomaly.labels?.length) assertTap(anomaly.labels.map((text) => ({ text })), target);
+    else if (!safeLabel(target)) refuse('RED_LINE_TAP_TARGET');
+  }
+  if (!known) no('PLAYBOOK_UNKNOWN');
+  if (code !== null && code !== anomaly.error_code) no('CODE_INVENTED');
+  const spec = PLAYBOOKS[tool];
+  const offered = tools.find((t) => t.function.name === wire(tool))?.function.parameters;
+  const device = (() => { try { return spec.device(args, ctx.healer.ctx); } catch { return null; } })();
+  if (device && ctx.brain()?.isOpen(device, anomaly.error_code, tool, now)) no('CIRCUIT_OPEN');
+  if (!offered) no('PLAYBOOK_NOT_OFFERED');
+  const { properties, required } = offered;
+  const fits = (p, v) => (p.enum ? p.enum.includes(v) : p.type === 'integer' ? Number.isInteger(v) && v >= p.minimum && v <= p.maximum : typeof v === 'string');
+  const bad = Object.keys(args).find((k) => !Object.hasOwn(properties, k) || !fits(properties[k], args[k])) || required.find((k) => args[k] === undefined);
+  if (bad) no(spec.params[bad] === 'code' ? 'CODE_INVENTED' : 'PLAYBOOK_ARGS_INVALID:' + bad);
+}
+
+// ---- asking ----
+const lean = (value) => {
+  if (Array.isArray(value)) return value.length ? value.map(lean) : undefined;
+  if (!plain(value)) return value === null || value === false ? undefined : value;
+  const kept = Object.entries(value).map(([k, v]) => [k, lean(v)]).filter(([, v]) => v !== undefined);
+  return kept.length ? Object.fromEntries(kept) : undefined;
+};
+function promptFor(ctx, anomaly, snapshot, tools, now) {
+  const system = `You keep a fleet of crawler devices (XHS phones, web sessions) at work. Code found the problem below. Its facts are correct: use only them and invent nothing.
+Choose at most one tool that can mend the cause, or none. Code enforces these rules, and an answer against them is thrown away:
+- Nothing is tapped or typed on a login, CAPTCHA, verification or restriction screen. That is for a person: escalate.
+- Pacing, caps, speed and brakes are never changed. A braked device waits for the end of its brake; there is nothing to mend.
+- No adb or shell command, no tool, device or error code that is not listed.
+- Set escalate only when a person has to do something that no tool can do.
+Call the tool, and write this JSON object as the content. If you cannot call tools, name the tool in "action":
+{"diagnosis":"one plain English sentence","root_cause_class":"${CAUSES.join('|')}","confidence":0.0,"action":{"tool":"name","args":{}} or null,"escalate":false,"escalation_summary":"what a person should do, or null"}`;
+  const { generated_at, platforms, devices, queue, directives, brain } = snapshot;
+  const user = JSON.stringify({
+    problem: { device: anomaly.device_id, code: anomaly.error_code, what: anomaly.what, evidence: anomaly.evidence, screen: anomaly.labels?.length ? anomaly.labels : undefined, vision: anomaly.vision || undefined },
+    fleet: lean({ generated_at, platforms, devices, queue, waits: directives.backpressure, standby: directives.standby, open_incidents: brain.active_incidents }),
+    memory: ctx.recall(anomaly.device_id, anomaly.error_code, now) || undefined,   // at most 600 tokens, with the blocked tools (episodes.js)
+    tools: Object.fromEntries(tools.map((t) => [unwire(t.function.name), Object.fromEntries(Object.entries(t.function.parameters.properties).map(([k, p]) => [k, p.enum || p.description || [p.minimum, p.maximum]]))])),
+  });
+  return [{ role: 'system', content: system }, { role: 'user', content: user }];
+}
+// The answer's message, or why there is none. A server that does not know `tools` is asked once more for the JSON object alone.
+async function askModel(ctx, messages, tools) {
+  const source = ctx.llm();
+  if (!source) return { error: 'MODEL_UNCONFIGURED' };
+  const post = (withTools) => ctx.fetchImpl(source.base_url.replace(/\/$/, '') + '/v1/chat/completions', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-LLM-Lane': 'interactive' }, signal: AbortSignal.timeout(TIMEOUT_MS),
+    body: JSON.stringify({ model: source.model, temperature: 0.1, max_tokens: 700, reasoning_effort: source.reasoning_effort || 'none', messages, ...(withTools ? { tools, tool_choice: 'auto' } : {}) }),
+  });
+  try {
+    if (!ctx.takeCall()) return { error: 'MODEL_BUDGET' };
+    let res = await post(tools.length > 0);
+    if ([400, 404, 422, 501].includes(res.status) && tools.length && ctx.takeCall()) res = await post(false);
+    if (!res.ok) return { error: 'HTTP_' + res.status };
+    const message = (await res.json())?.choices?.[0]?.message;
+    return message ? { message } : { error: 'MODEL_ANSWER_EMPTY' };
+  } catch (error) { return { error: error?.name === 'TimeoutError' ? 'MODEL_TIMEOUT' : error instanceof SyntaxError ? 'MODEL_ANSWER_UNUSABLE' : 'MODEL_UNREACHABLE' }; }
+}
+
+// ---- tier 1 ----
+const forget = (map, now, ms) => { for (const [key, at] of Object.entries(map)) if (now - at >= ms) delete map[key]; };
+function record(ctx, name, entry) {
+  const file = path.join(ctx.runtime, 'brain', name);
+  assertWritable(file);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.appendFileSync(file, JSON.stringify(entry) + '\n', { mode: 0o600 });
+}
+// Tier 2, a person: once a day for each case, and never beside an alert that is already out for the device.
+async function tellPerson(ctx, { device_id, error_code }, decision, reason, now) {
+  const told = (ctx.state.told ??= {});
+  const key = `${device_id}|${error_code}`;
+  forget(told, now, DAY);
+  if (told[key] !== undefined || ctx.alerted(device_id)) return false;
+  told[key] = now;
+  const sent = await ctx.escalate({ device_id, code: error_code, summary: decision.escalation_summary, why: decision.diagnosis, reason });
+  if (!sent) delete told[key];
+  return !!sent;
+}
+// One case, from the question to the action. Never throws: whatever goes wrong ends in the fixed rule of the case.
+async function runTier1(ctx, anomaly, snapshot, now = ctx.now()) {
+  const { device_id, error_code } = anomaly;
+  if (!isAutonomous(ctx.env) || !ctx.healer) return { status: 'off' };
+  if (!CODE.test(error_code || '')) return { status: 'refused', code: 'CODE_INVALID' };
+  const seen = (ctx.state.seen ??= {});
+  forget(seen, now, DEDUPE_MS);
+  if (seen[`${device_id}|${error_code}`] !== undefined) return { status: 'deduped' };
+  seen[`${device_id}|${error_code}`] = now;
+  const shadow = isShadowMode(ctx.env);
+  const out = { at: new Date(now).toISOString(), device_id, error_code, what: anomaly.what, status: 'fallback' };
+  const mark = () => { if (anomaly.standing) (ctx.state.standing ??= {})[anomaly.standing.key] = { sig: anomaly.standing.sig, at: now }; if (anomaly.clears) delete ctx.state.recent?.[anomaly.clears]; };
+  try {
+    const it = { ...anomaly, vision: anomaly.vision || ctx.look?.(device_id) || null };
+    const tools = toolsFor(ctx, it, now);
+    const answer = await askModel(ctx, promptFor(ctx, it, snapshot, tools, now), tools);
+    const decision = answer.message ? parseDecision(answer.message) : null;
+    if (!decision) out.reason = answer.error || 'MODEL_ANSWER_UNUSABLE';
+    else {
+      mark();
+      Object.assign(out, { status: decision.action ? 'proposed' : 'no_action', decision });
+      if (decision.action) try { checkAction(ctx, decision, it, tools, now); } catch (error) {
+        if (!error.redLine && !error.refused) throw error;
+        Object.assign(out, { status: 'refused', reason: error.code, ...(error.redLine ? { red_line: true } : {}) });
+      }
+      if (!shadow && out.status === 'proposed') {
+        out.result = await ctx.playbook(decision.action.tool, decision.action.args, { code: error_code, by: 'qwen4', why: decision.diagnosis });
+        out.status = out.result.ok ? 'acted' : 'refused';
+        if (!out.result.ok) Object.assign(out, { reason: out.result.code, ...(out.result.red_line ? { red_line: true } : {}) });
+      }
+      const stuck = out.red_line || out.reason === 'CIRCUIT_OPEN';
+      if (!shadow && (decision.escalate || stuck)) out.escalated = await tellPerson(ctx, it, decision, stuck ? out.reason : null, now);
+    }
+    // Nothing of the model's was started, but it was asked for something: the fixed rule of the case, if it has one.
+    if (!shadow && anomaly.rule && !out.result && out.status !== 'no_action') out.rule = await ctx.playbook(anomaly.rule.tool, anomaly.rule.args, { code: error_code, by: 'rule', why: out.reason });
+  } catch (error) { Object.assign(out, { status: 'fallback', reason: error.code || 'BRAIN_ERROR' }); }
+  try { record(ctx, shadow ? 'shadow-decisions.jsonl' : 'decisions.jsonl', out); } catch (error) { process.stderr.write(`[brain] ${error.code || error.message}\n`); }
+  if (out.status === 'fallback') process.stderr.write(`[brain] ${device_id} ${error_code}: ${out.reason}, fixed rules only\n`);
+  return out;
+}
+
+module.exports = { isAutonomous, isShadowMode, runTier0, runTier1, findAnomalies, toolsFor, parseDecision, checkAction, DEDUPE_MS };

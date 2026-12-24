@@ -7,6 +7,7 @@ const {XhsNavigation,SORT_LABELS}=require('./navigation');
 const {ObserverHost}=require('./capture');
 const {envelope,first,alteredNoteIds}=require('./projection');
 const {digest}=require('../../service/contract');
+const {redactLog}=require('../../service/redact');
 const VERSION='xhs_ui_response_v1';
 // A pause this long between profile reads starts a new session: new habits.
 const SESSION_GAP_MS=20*60000;
@@ -51,9 +52,11 @@ function makeTransport({gateway,store,claim,context,cleanup=false,drainOnStop=fa
  adb.humanize=context.random||Math.random;
  adb.logIncident=event=>{
   gateway.inputLog?.(device.id,event);
-  // Dismissed notices and platform signals are events too, for the watcher.
-  if(['dialog_dismissed','platform_signal','control_miss'].includes(event.kind))try{store.event(null,'device.incident',{device_id:device.id,...event});}catch{}
+  // Dismissed notices, platform signals and crashes are events too, for the watcher and the fixer.
+  if(['dialog_dismissed','platform_signal','control_miss','crash_tail'].includes(event.kind))try{store.event(null,'device.incident',{device_id:device.id,...event});}catch{}
  };
+ // The end of the phone's own log, without its secrets. Read only, and given up after 3 s.
+ adb.crashTail=async()=>redactLog((await gateway.executeTrusted(claim.lease,{args:['logcat','-d','-t','80'],serial:device.serial},{cleanup:true,timeoutMs:3000})).stdout).trim().slice(-4000);
  // Discovery and forward listing are host reads, but still bound to this lease.
  adb.devices=async()=>{store.assertLease(claim.lease);return [{serial:device.serial,state:device.health==='disconnected'?'offline':'device'}];};
  adb.command=async(args,options)=>{
@@ -100,6 +103,8 @@ const ATTACH_RETRY_MS=2000;
 // times in a burst (nothing observed, a cold restart 14 s later, the next batch), and XHS then
 // answered with altered note ids (XHS_NOTE_IDS_ALTERED).
 const RELINK_MS=30000;
+// The App or our observer went away under the read: only the phone's own log says why.
+const CRASHED=new Set(['OBSERVER_DETACHED','APP_MAIN_PROCESS_MISMATCH','CAPTURE_FAILED']);
 const APP_ONLY=new Set(['ProcessNotFound','ProcessNotFoundError','ProcessNotRespondingError']);
 const attachFailed=error=>error.diagnostics?.stage==='attachment'&&
  (['CAPTURE_FAILED','CAPTURE_OBSERVER_TIMEOUT'].includes(error.code)||error.code==='APP_MAIN_PROCESS_MISMATCH'&&error.diagnostics.exception_type==='ProcessNotFound');
@@ -450,6 +455,10 @@ class PhoneConsumer {
     if(error.diagnostics?.biz_code!==undefined&&error.diagnostics?.biz_code!==null)extraDiag.biz_code=error.diagnostics.biz_code;
     adb.logIncident({kind:'platform_signal',code:error.code,...(error.altered||{}),...extraDiag,...screen});
    }catch{}
+   if(CRASHED.has(error.code))try{
+    const logcat_tail=await cleanup.crashTail();
+    if(logcat_tail)adb.logIncident({kind:'crash_tail',code:error.code,logcat_tail});
+   }catch{/* the phone itself may be gone */}
    throw error;}
   finally{
    try{

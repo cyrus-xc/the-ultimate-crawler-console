@@ -199,7 +199,7 @@ test('Q2 weekly reflection distills 7-day watcher logs into curated lessons with
     }),
   });
   assert.equal(res.reflected, true);
-  assert.equal(res.record.by, 'qwen3.8');
+  assert.equal(res.record.by, 'qwen4');
   assert.equal(res.record.kept_lessons, 1);
   assert.ok(fs.existsSync(path.join(wdir, 'weekly-reflection.json')));
   const md = fs.readFileSync(path.join(wdir, 'lessons.md'), 'utf8');

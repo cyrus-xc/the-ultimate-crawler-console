@@ -121,6 +121,7 @@ function effectiveTargets(excluded) {
 
 function devicePlatform(deviceId) {
   const id = String(deviceId || '');
+  if (id.startsWith('fleet:')) return id.slice(6);
   if (id.startsWith('web:douyin:')) return 'douyin';
   if (id.startsWith('web:bili:') || id.startsWith('headless:bili')) return 'bili';
   if (id.startsWith('web:youtube:') || id.startsWith('headless:youtube')) return 'youtube';
@@ -523,7 +524,7 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
     const item = due[0];
     let answer = null;
     try {
-      answer = await ask(SYSTEM, JSON.stringify({ ...item.payload, fleet_share: fleetShare, fleet_mode: fleetMode }), { maxTokens: 350, timeoutMs: 60000 });
+      answer = await ask(SYSTEM, JSON.stringify({ ...item.payload, fleet_share: fleetShare, fleet_mode: fleetMode }), { maxTokens: 350, timeoutMs: 60000, lane: 'batch' });
     } catch { answer = null; }
     const allowedCodes = new Set([
       ...(item.tel.friction_codes || []).map(x => x.code),
@@ -540,14 +541,14 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
       seed: `${item.id}:${day}`,
     });
     if (plan) {
-      updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen3.8', ...plan };
+      updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen4', ...plan };
       planned.push({ device_id: item.id, ...updated.devices[item.id] });
     }
   } else if (due.length > 1) {
     // Single batched Qwen call for 5-device cross-device anti-correlation (1 LLM call/day!)
     let answer = null;
     try {
-      answer = await ask(BATCH_SYSTEM, JSON.stringify({ weekday, fleet_mode: fleetMode, fleet_share: fleetShare, devices: due.map(d => d.payload) }), { maxTokens: 260 * Math.max(5, due.length), timeoutMs: 90000 });
+      answer = await ask(BATCH_SYSTEM, JSON.stringify({ weekday, fleet_mode: fleetMode, fleet_share: fleetShare, devices: due.map(d => d.payload) }), { maxTokens: 260 * Math.max(5, due.length), timeoutMs: 90000, lane: 'batch' });
     } catch { answer = null; }
     const map = parseBatchMap(answer) || {};
     for (const item of due) {
@@ -567,7 +568,7 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
         seed: `${item.id}:${day}`,
       });
       if (plan) {
-        updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen3.8', ...plan };
+        updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen4', ...plan };
         planned.push({ device_id: item.id, ...updated.devices[item.id] });
       }
     }

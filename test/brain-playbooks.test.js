@@ -111,13 +111,13 @@ async function world(t, { answer = 'x' } = {}) {
   };
 }
 
-test('only the fifteen agreed playbooks exist (promote and demote are one pair)', () => {
+test('only the seventeen agreed playbooks exist (promote and demote are one pair)', () => {
   assert.deepEqual(Object.keys(PLAYBOOKS).sort(), [
     'device.dismiss_harmless_popup', 'device.recover_web_session', 'device.soft_rest',
-    'fleet.apply_collector_backpressure', 'fleet.demote_hot_standby', 'fleet.promote_hot_standby', 'fleet.reroute_or_park_activities',
+    'fleet.apply_collector_backpressure', 'fleet.clear_backpressure', 'fleet.demote_hot_standby', 'fleet.promote_hot_standby', 'fleet.reroute_or_park_activities',
     'phone.adb_reconnect_single', 'phone.frida_recycle', 'phone.proxy_restart_and_verify', 'phone.thermal_charge_guard', 'phone.usb_port_power_cycle',
     'phone.wifi_enable_single', 'phone.idle_power_save', 'phone.degrade_flapping_usb',
-    'vision.inspect_screen'].sort());
+    'vision.inspect_screen', 'web.clean_stale_session'].sort());
 });
 
 test('an OPPO proxy that dropped is restarted, its exit proven, and the episode ends as healed', async (t) => {
@@ -352,7 +352,7 @@ test('red line: adb serves one phone by serial with a fixed list of commands, an
     ['shell', redLines.SHELL.appStop + '; adb kill-server'], ['shell', "su 0 -c 'curl https://ipinfo.io/json'"], ['shell', redLines.exitCommand('10024') + ' x']]) refused(args);
   refused(['reconnect'], ''); refused(['reconnect'], null); refused(['reconnect'], 'a b');
   await assert.rejects(f.w.healer.ctx.adb('spare', ['kill-server']), { code: 'RED_LINE_ADB_COMMAND' });
-  const sources = ['playbooks', 'playbook_phone', 'playbook_phone_power', 'playbook_fleet', 'directives'].map((n) => fs.readFileSync(path.join(__dirname, '..', 'tools', 'brain', n + '.js'), 'utf8')).join('\n');
+  const sources = ['playbooks', 'playbook_phone', 'playbook_phone_power', 'playbook_fleet', 'playbook_web', 'directives', 'qwen_brain', 'health_snapshot'].map((n) => fs.readFileSync(path.join(__dirname, '..', 'tools', 'brain', n + '.js'), 'utf8')).join('\n');
   assert.doesNotMatch(sources, /child_process|kill-server|DROP TABLE|ALTER TABLE|new Database\(/);
 });
 

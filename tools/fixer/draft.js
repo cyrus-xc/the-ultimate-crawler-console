@@ -14,6 +14,7 @@ const playbook=require('../watcher/playbook');
 const deploy=require('./deploy');
 const {uiCode}=require('../../service/store');
 const {dayKey}=require('../../service/input_log');
+const {redactLog}=require('../../service/redact');
 
 const MIN=60000,DAY=24*60*MIN,OFFSET=8*60*MIN;
 const TURNS=80,LEFT=[35,10],MAX_MS=60*MIN,PER_DAY=2,FRESH=7*DAY;
@@ -30,7 +31,6 @@ const IS_PY_TEST=f=>/^test\/test_[\w.-]+\.py$/.test(f)||IS_PYTEST.test(f);
 const IS_TEST=f=>f.startsWith('test/')||IS_PYTEST.test(f);
 const parse=text=>{try{return JSON.parse(text);}catch{return null;}};
 const stamp=ms=>new Date(ms+OFFSET).toISOString().slice(0,16).replace('T',' ');
-const redactLog=text=>String(text||'').replace(/(Bearer\s+|(?:xsec_token|token|password|secret|cookie|authorization|sessionid)\s*[=:]\s*)[^\s&;,"']+/gi,'$1<redacted>');
 
 const SYSTEM_UCC=`You maintain a multi-platform crawler (Node.js + Python adapters for Android XHS phones, XHS/Douyin/Bilibili/YouTube web and headless adapters). You get the production record of one failure that keeps coming back (including sanitized error.diagnostics, request_meta flags, and adapter_log_tail) and must fix its cause in the code.
 Work like a careful engineer: find the code path with grep and read_file, understand why the failure happens, then make the smallest change that fixes the cause, in the style of the code around it.
@@ -219,12 +219,20 @@ function evidence(db,{device,failure,op,now,inputs=null,serviceLog=null}){
   .map(r=>{const e=parse(r.error);return {...r,e,code:e?uiCode(e):null};});
  const own=rows.filter(r=>r.device===device),hits=own.filter(r=>r.op===op&&r.state==='failed'&&r.code===failure);
  const brief=r=>r&&{operation:r.op,result:r.state==='succeeded'?'ok':r.code,seconds:Math.round((r.finished-r.started)/1000)};
- const seen=db.prepare("SELECT payload,created FROM events WHERE type='device.incident' AND created BETWEEN ? AND ? ORDER BY seq");
+ const seen=db.prepare("SELECT payload FROM events WHERE type='device.incident' AND created BETWEEN ? AND ? ORDER BY seq");
+ const incidents=r=>seen.all(r.started,r.finished+5000).map(x=>parse(x.payload)).filter(x=>x?.device_id===device);
  const latestHits=hits.slice(-5);
  const lastHit=latestHits.at(-1)||null;
  let adapterLogTail=null;
  if(lastHit&&typeof serviceLog==='function'){
   try{const raw=serviceLog(lastHit.started,lastHit.finished);adapterLogTail=raw?redactLog(raw).slice(-6000):null;}catch{adapterLogTail=null;}
+ }
+ // The phone's own log from the moment the App or our observer went away (adapters/xhs-phone/consumer.js): of the last
+ // failure, or of the newest one before it that has it, because a phone that is gone leaves none.
+ for(const r of latestHits.toReversed()){
+  const crash=incidents(r).findLast(x=>x.kind==='crash_tail')?.logcat_tail;
+  if(!crash)continue;
+  adapterLogTail=[adapterLogTail,`--- phone logcat, failure of ${stamp(r.finished)} ---\n${redactLog(crash).slice(-4000)}`].filter(Boolean).join('\n');break;
  }
  return {
   failure,meaning:GLOSSARY[failure]||null,operation:op,device:DEVICE_LABELS[device]||(/^web:xhs:(.+)$/.test(device||'')?`XHS Web (${device.slice(8)})`:device),
@@ -235,7 +243,7 @@ function evidence(db,{device,failure,op,now,inputs=null,serviceLog=null}){
    pages_already_read:!!r.pages,
    last_inputs_since_start:lastInputs(inputs,device,r.started,r.finished),
    before:own.slice(Math.max(0,i-2),i).map(x=>({...brief(x),minutes_before:Math.round((r.started-x.finished)/MIN)})),next:brief(own[i+1])||null,
-   recorded_on_screen:seen.all(r.started,r.finished+5000).map(x=>parse(x.payload)).filter(x=>x?.device_id===device).slice(-1).map(x=>JSON.stringify(x).slice(0,5000))[0]||null};}),
+   recorded_on_screen:incidents(r).filter(x=>x.kind!=='crash_tail').slice(-1).map(x=>JSON.stringify(x).slice(0,5000))[0]||null};}),
  };
 }
 

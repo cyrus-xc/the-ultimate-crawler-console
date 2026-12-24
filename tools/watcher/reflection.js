@@ -183,7 +183,7 @@ async function runWeeklyReflection({
       '- Authoritative Error Semantics (NEVER contradict): XHS_NOTE_IDS_ALTERED is an XHS anti-bot platform trust signal (discard list & rest — NOT a data integrity or payload bug); CRAWLER_TIMEOUT/ECONNRESET/ETIMEDOUT are transient network faults eligible for bounded WEB_SELF_FIX auto-recovery (NOT manual verification); VERIFICATION_REQUIRED/LOGIN_REQUIRED are platform auth/captcha faults requiring human verification & Resume.',
     ].join('\n');
     try {
-      const raw = await ask(sys, fitSummaryJson(summary, MAX_SUMMARY_CHARS), { maxTokens: 500, timeoutMs: 120000 });
+      const raw = await ask(sys, fitSummaryJson(summary, MAX_SUMMARY_CHARS), { maxTokens: 500, timeoutMs: 120000, lane: 'batch' });
       const m = raw && String(raw).replace(/```(?:json)?/gi, '').match(/\{[\s\S]*\}/);
       if (m) {
         const parsed = JSON.parse(m[0]);
@@ -192,7 +192,7 @@ async function runWeeklyReflection({
             .filter((x) => x && typeof x.rule === 'string' && x.rule.trim())
             .slice(0, 6)
             .map((x) => ({ scope: String(x.scope || 'crawler').slice(0, 30), rule: x.rule.trim().slice(0, 220) }));
-          by = 'qwen3.8';
+          by = 'qwen4';
         }
         if (typeof parsed.summary_en === 'string' && parsed.summary_en.trim()) {
           summaryEn = parsed.summary_en.trim().slice(0, 280);

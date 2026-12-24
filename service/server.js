@@ -23,10 +23,27 @@ async function body(req) {
   for await(const chunk of req){length+=chunk.length;if(length>1024*1024)throw problem('BODY_TOO_LARGE',413);chunks.push(chunk);}
   try{return JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw problem('INVALID_JSON');}
 }
-function cursor(url) {
-  const raw=url.searchParams.get('cursor')??url.searchParams.get('after')??'0';
-  if(!/^\d+$/.test(raw)||!Number.isSafeInteger(Number(raw)))throw problem('INVALID_CURSOR');
-  return Number(raw);
+// A reader that reconnects says in `Last-Event-ID` how far it came, also when its address still has the cursor it began with.
+// An empty header is one that has seen nothing yet.
+function cursor(url,lastEventId='') {
+  return Math.max(...[url.searchParams.get('cursor')??url.searchParams.get('after')??'0',String(lastEventId||'').trim()||'0'].map(raw=>{
+    if(!/^\d+$/.test(raw)||!Number.isSafeInteger(Number(raw)))throw problem('INVALID_CURSOR');
+    return Number(raw);
+  }));
+}
+const wantsStream=req=>(req.headers.accept||'').includes('text/event-stream');
+// Server-sent events. `read(after)` gives the next ones, and from where to go on after them. A reader that does not keep up is let go.
+function streamEvents(req,res,url,read) {
+  let after=cursor(url,req.headers['last-event-id']);
+  res.setHeader('Content-Type','text/event-stream');res.setHeader('X-Accel-Buffering','no');res.writeHead(200);res.flushHeaders();
+  const pump=()=>{
+    if(res.destroyed)return;
+    if(res.writableLength>1024*1024){res.destroy();return;}
+    try{const next=read(after);for(const event of next.events)res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);after=next.after;}
+    catch{res.end();}
+  };
+  const interval=setInterval(pump,250),heartbeat=setInterval(()=>{if(!res.destroyed)res.write(': heartbeat\n\n');},10000);
+  interval.unref();heartbeat.unref();res.on('close',()=>{clearInterval(interval);clearInterval(heartbeat);});pump();
 }
 function restoreModeIn(store,id,before){
  const left=before.until?(before.until-store.now())/3600000:null;
@@ -97,6 +114,16 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
       if(!authenticated(req,token))throw problem('UNAUTHORIZED',401);
       if(url.pathname==='/v1/capabilities'&&req.method==='GET')return send(200,{platforms:PLATFORMS,operations:OPERATIONS,devices:store.devices().map(d=>({device_id:d.id,capabilities:d.capabilities}))});
       if(url.pathname==='/v1/capacity'&&req.method==='GET')return send(200,store.capacity({scope}));
+      if(url.pathname==='/v1/events'&&req.method==='GET'){
+        const types=(url.searchParams.get('types')||'').split(',').map(t=>t.trim()).filter(Boolean),limit=url.searchParams.get('limit')??100;
+        const read=after=>store.globalEvents(after,{limit,types,scope});
+        if(!wantsStream(req)){const after=cursor(url),events=read(after);return send(200,{events,next_cursor:events.at(-1)?.seq??after});}
+        // Nothing of a rare type may come for hours: what was looked through once is not read again four times a second.
+        return streamEvents(req,res,url,after=>{
+          const newest=store.db.prepare('SELECT coalesce(max(seq),0) n FROM events').get().n,events=read(after);
+          return {events,after:events.at(-1)?.seq??Math.max(after,newest)};
+        });
+      }
       const diagDeviceRoute=url.pathname.match(/^\/v1\/diagnostics\/devices\/([^/]+)$/);
       if(diagDeviceRoute&&req.method==='GET'){
         const id=decodeURIComponent(diagDeviceRoute[1]);
@@ -428,18 +455,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         const items=store.results(id,cursor(url));return send(200,{items,next_cursor:items.at(-1)?.seq??cursor(url)});
       }
       if(req.method==='GET'&&action==='events'){
-        if((req.headers.accept||'').includes('text/event-stream')){
-          if(req.headers['last-event-id']&&!url.searchParams.has('after'))url.searchParams.set('after',req.headers['last-event-id']);
-          let after=cursor(url);res.setHeader('Content-Type','text/event-stream');res.setHeader('X-Accel-Buffering','no');res.writeHead(200);res.flushHeaders();
-          const pump=()=>{
-            if(res.destroyed)return;
-            if(res.writableLength>1024*1024){res.destroy();return;}
-            try{for(const event of store.events(id,after)){res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);after=event.seq;}}
-            catch{res.end();}
-          };
-          const interval=setInterval(pump,250),heartbeat=setInterval(()=>{if(!res.destroyed)res.write(': heartbeat\n\n');},10000);
-          interval.unref();heartbeat.unref();res.on('close',()=>{clearInterval(interval);clearInterval(heartbeat);});pump();return;
-        }
+        if(wantsStream(req))return streamEvents(req,res,url,after=>{const events=store.events(id,after);return {events,after:events.at(-1)?.seq??after};});
         const events=store.events(id,cursor(url));return send(200,{events,next_cursor:events.at(-1)?.seq??cursor(url)});
       }
       if(req.method==='POST'&&['pause','resume','cancel','retry'].includes(action))return send(200,store.transition(id,action));

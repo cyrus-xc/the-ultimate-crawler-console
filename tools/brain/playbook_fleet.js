@@ -1,6 +1,6 @@
 'use strict';
-// Playbooks that do not touch a phone's screen: a web session, a rest, and three directive files
-// under runtime/brain/ that others read and that all expire by themselves (directives.js):
+// Playbooks that do not touch a phone's screen: a web session (its stale lock: playbook_web.js), a rest, and three
+// directive files under runtime/brain/ that others read and that all expire by themselves (directives.js):
 //   standby.json       which standby covers for which phone      (service/pacer.js, config)
 //   reroute.json       whose follows may move, and where to      (service/activity_reroute.js)
 //   backpressure.json  which platform a collector should leave   (Loop 1 collectors)
@@ -50,6 +50,9 @@ function notReady(ctx, d) {
 }
 const serves = (d, platform) => parse(d.capabilities, []).some((c) => c.platform === platform);
 const devicesFor = (ctx, platform) => ctx.db.prepare('SELECT * FROM devices ORDER BY id').all().filter((d) => serves(d, platform));
+// The devices a wait is about: every one that serves the platform, or only its phones ('android_only').
+const heldTier = (ctx, platform, scope) => devicesFor(ctx, platform).filter((d) => scope !== 'android_only' || d.kind === 'android');
+const anyReady = (ctx, devices) => devices.some((d) => !notReady(ctx, d));
 
 const recoverWeb = {
   params: { device_id: 'web', mode: ['soft', 'worker_restart'] }, device: (a) => a.device_id, max: 3, per_ms: DAY,
@@ -149,23 +152,45 @@ const reroute = {
   },
 };
 
+const CLEAR_WAIT = 'fleet.clear_backpressure';
+const holds = (ctx) => readDirective(ctx, 'backpressure', 'platforms');
+// An entry from before there were scopes is about the whole platform.
+const scopeOf = (entry) => entry?.scope || 'all';
 const backpressure = {
-  params: { platform: 'platform', pause_min: [5, 60], reason: 'code' }, device: (a) => 'fleet:' + a.platform, max: 60, per_ms: DAY,
-  // The model cannot stop a collector: code counts the ready devices itself.
-  check({ platform }, ctx) {
-    const devices = devicesFor(ctx, platform);
-    return !devices.length ? 'NO_DEVICE_FOR_PLATFORM' : devices.some((d) => !notReady(ctx, d)) ? 'PLATFORM_HAS_READY_DEVICE' : null;
+  params: { platform: 'platform', pause_min: [5, 60], reason: 'code', scope: ['all', 'android_only'] }, optional: ['scope'],
+  device: (a) => 'fleet:' + a.platform, max: 60, per_ms: DAY,
+  // The model cannot stop a collector: code counts the ready devices itself. 'android_only' is for the XHS phones, while
+  // web:xhs goes on working; no other platform is read by phones and by a web session.
+  check({ platform, scope = 'all' }, ctx) {
+    if (scope === 'android_only' && platform !== XHS) return 'SCOPE_NOT_FOR_PLATFORM';
+    const devices = heldTier(ctx, platform, scope);
+    return !devices.length ? 'NO_DEVICE_FOR_PLATFORM' : anyReady(ctx, devices) ? 'PLATFORM_HAS_READY_DEVICE' : null;
   },
-  async run({ platform, pause_min, reason }, ctx) {
+  async run({ platform, pause_min, reason, scope = 'all' }, ctx) {
     const now = ctx.now();
     const expires_at = now + pause_min * MIN;
     // The same wait, asked for again while it lasts, only gets a later end: nothing new was done.
-    const before = readDirective(ctx, 'backpressure', 'platforms')[platform];
-    const again = before?.reason === reason;
-    writeDirective(ctx, 'backpressure', 'platforms', platform, { pause_min, reason, ready_devices: 0, since: again ? before.since : now, expires_at, until: new Date(expires_at).toISOString() });
+    const before = holds(ctx)[platform];
+    const again = before?.reason === reason && scopeOf(before) === scope;
+    writeDirective(ctx, 'backpressure', 'platforms', platform, {
+      pause_min, reason, scope, ready_devices: 0, ...(scope === 'android_only' ? { android_ready: 0 } : {}), since: again ? before.since : now, expires_at, until: new Date(expires_at).toISOString(),
+    });
     return again ? { ok: true, noop: true, refreshed: true, expires_at } : { ok: true, expires_at };
   },
-  verify: ({ platform }, ctx, { result }) => ctx.now() >= result.expires_at || !!readDirective(ctx, 'backpressure', 'platforms')[platform],
+  // A wait that was taken back early, because a device returned, did its work as well.
+  verify: ({ platform }, ctx, { since, result }) => ctx.now() >= result.expires_at || !!holds(ctx)[platform]
+    || ctx.brain().countActions('fleet:' + platform, CLEAR_WAIT, since - 1) > 0,
+};
+// The other end of it: collectors are told at once that they can go on, and not when the wait runs out.
+const clearBackpressure = {
+  params: { platform: 'platform' }, device: (a) => 'fleet:' + a.platform, max: 60, per_ms: DAY,
+  check({ platform }, ctx) {
+    const entry = holds(ctx)[platform];
+    return !entry ? 'NO_BACKPRESSURE' : anyReady(ctx, heldTier(ctx, platform, scopeOf(entry))) ? null : 'STILL_NO_READY_DEVICE';
+  },
+  async run({ platform }, ctx) { writeDirective(ctx, 'backpressure', 'platforms', platform, null); return { ok: true }; },
+  // Gone; or there again because the devices went out once more after it.
+  verify: ({ platform }, ctx, { since }) => !(holds(ctx)[platform]?.since <= since),
 };
 
 module.exports = {
@@ -176,6 +201,7 @@ module.exports = {
     'fleet.demote_hot_standby': demote,
     'fleet.reroute_or_park_activities': reroute,
     'fleet.apply_collector_backpressure': backpressure,
+    [CLEAR_WAIT]: clearBackpressure,
   },
-  readDirective, outReason, coverReason, notReady, devicesFor, serves, standbyProxySafe, XHS,
+  readDirective, outReason, coverReason, notReady, devicesFor, heldTier, anyReady, scopeOf, serves, standbyProxySafe, XHS,
 };

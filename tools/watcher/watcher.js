@@ -18,6 +18,7 @@
 // every recovery action is remembered and checked 2 and 15 minutes later
 // (memory.js, tools/brain). Neither can loosen a limit.
 // Records share one shape across watchers: agent, at, and status.json.
+// Between its five-minute rounds a quick loop acts on what the service reports (fast_loop.js).
 // It runs until WATCHER_UNTIL when set, otherwise permanently.
 const fs=require('node:fs'),path=require('node:path');
 const Database=require('better-sqlite3');
@@ -26,6 +27,8 @@ const {incidentFacts,enrichIncident,prompt:factPrompt,parseAnswer,fallback,factL
 const {REPAIRABLE_UI_CODES:SELF_FIX,APP_ENDED_CODES,uiCode,appEnds}=require('../../service/failure_codes');
 const {APP_ENDS_PER_DAY,phoneDay}=require('../../service/connection_recovery');
 const {heldUntil}=require('../../service/charge_hold');
+const {isTestProcess}=require('../brain/live_guard');
+const {brakedDevices,xhsPhones,outLines,XHS_FLEET}=require('./brake_report');
 const operator=require('./operator');
 const playbook=require('./playbook');
 const {runWebAuthHealthCheck}=require('./auth-health');
@@ -36,7 +39,9 @@ const {isQuietHours,resolveChatId,formatFeishuText,recordOvernightHeld,healOvern
 const {MIN,HOUR,DAY,OFFSET,localDay,stamp,nameOf,BAD_ACCOUNT_AUTH,DETECTION}=require('./common');
 const config=require('../settings');
 
-const AGENT='crawler',FIX_PER_DAY=3,WEB_FIX_PER_DAY=2,LLM_PER_HOUR=6;
+const AGENT='crawler',FIX_PER_DAY=3,WEB_FIX_PER_DAY=2,LLM_PER_HOUR=40,SAME_QUESTION_MS=10*MIN,FAST_MS=15000;
+// Out for hours, not only until the next repair (xhsPhones in brake_report.js).
+const LASTING=new Set(['BRAKED','STOPPED_TODAY','FAULTED','QUARANTINED']);
 const WEB_SELF_FIX=new Set(['ECONNRESET','ETIMEDOUT','ECONNREFUSED','CRAWLER_TIMEOUT','DOUYIN_WORKER_PROTOCOL','DOUYIN_READ_FAILED']);
 // Feishu readers must see who decided: the local model, or the fixed rule
 // while it gives no usable answer.
@@ -50,6 +55,8 @@ function explainAlert(code){
   CIRCUIT_OPEN:`stopped: every automatic fix for ${detail||'this failure'} failed twice within 24 hours, so none is tried again for up to 24 hours; a person needs to look.`,
   PHONE_LOCKED:'its screen is locked, and only a person can open it. Please unlock it on the phone itself; it goes back to work within 10 minutes.',
   PACING_STOPPED:`resting for the rest of the day after a platform signal (${detail}).`,
+  PACING_BRAKED:`resting after a platform signal (${detail||'unknown'}); the rest ends by itself.`,
+  XHS_ANDROID_EXHAUSTED:'no XHS phone can work now. The web session still reads what it can, and follows and DMs wait. A brake or a stopped day ends by itself; please look at the phones for a login, verification or restriction notice.',
   WARMUP_FAILED:`warm-up failed (${detail}).`,
   PHONE_DISCONNECTED:'not connected for 30+ minutes: the PC cannot see it over USB. Check the cable and power, and that USB is set to "File transfer" with USB debugging on (not MIDI / charging only).',
   DEVICE_FAULT:`platform/device fault (${detail||'unknown'}); human review or re-login needed.`,
@@ -70,8 +77,8 @@ const LEFT_BEHIND=new Set(['PHONE_OBSERVER_ACTIVE','PHONE_FORWARD_ACTIVE']);
 const NOT_YET=new Set([...LEFT_BEHIND,'PHONE_INPUT_ACTIVE','PHONE_PROCESS_LIST_UNAVAILABLE','PHONE_IDLE_CHECK_FAILED','DEVICE_BUSY','RECOVERY_SUPERSEDED']),NOT_YET_MAX=3;
 
 class Watcher {
- constructor({runtime,env=process.env,until=Infinity,intervalMs=5*MIN,now=Date.now,fetchImpl=fetch,startedAt,service}){
-  Object.assign(this,{runtime,settings:env,until,intervalMs,now,fetchImpl,serviceOverride:service});
+ constructor({runtime,env=process.env,until=Infinity,intervalMs=5*MIN,fastIntervalMs=FAST_MS,now=Date.now,fetchImpl=fetch,startedAt,service}){
+  Object.assign(this,{runtime,settings:env,until,intervalMs,fastIntervalMs,now,fetchImpl,serviceOverride:service});
   this.dir=path.join(runtime,'watcher');fs.mkdirSync(this.dir,{recursive:true,mode:0o700});
   this.stateFile=path.join(this.dir,'state.json');
   this.state={cursor:0,eventCursor:0,inputOffsets:{},alerts:{},heldAlerts:{},summaries:{},fixes:{},llm:[],startedAt:startedAt||now(),...this.load()};
@@ -84,8 +91,10 @@ class Watcher {
   // The first start watches from now: history is not re-analysed.
   if(this.state.cursor===0&&!fs.existsSync(this.stateFile)){
    this.state.cursor=this.db.prepare('SELECT coalesce(max(rowid),0) n FROM attempts').get().n;
-   try{for(const name of fs.readdirSync(path.join(runtime,'input-log')))this.state.inputOffsets[name]=fs.statSync(path.join(runtime,'input-log',name)).size;}catch{}
+   this.state.inputOffsets=this.logSizes();
   }
+  this._fastOffsets=this.logSizes();
+  if(this.has('events'))this.fastEvents();
  }
  has(table){return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);}
  load(){try{return JSON.parse(fs.readFileSync(this.stateFile,'utf8'));}catch{return {};}}
@@ -116,16 +125,21 @@ class Watcher {
   if(!this.has('activities'))return [];
   return this.db.prepare('SELECT id,kind,payload,state,done_at,result FROM activities WHERE device_id=? AND done_at BETWEEN ? AND ? ORDER BY done_at DESC LIMIT 10').all(device,at-30*MIN,at+2*MIN);
  }
- newIncidentsFromLog(){
+ // Where the input logs end now: only what comes after it is new.
+ logSizes(){
+  const dir=path.join(this.runtime,'input-log');
+  try{return Object.fromEntries(fs.readdirSync(dir).map(name=>[name,fs.statSync(path.join(dir,name)).size]));}catch{return {};}
+ }
+ newIncidentsFromLog(offsets=this.state.inputOffsets){
   const dir=path.join(this.runtime,'input-log'),found=[];
   let files=[];try{files=fs.readdirSync(dir).filter(f=>f.endsWith('.jsonl')).sort();}catch{return found;}
   for(const name of files){
-   const file=path.join(dir,name),size=fs.statSync(file).size,offset=this.state.inputOffsets[name]||0;
+   const file=path.join(dir,name),size=fs.statSync(file).size,offset=offsets[name]||0;
    if(size<=offset)continue;
    const fd=fs.openSync(file,'r'),buffer=Buffer.alloc(size-offset);fs.readSync(fd,buffer,0,buffer.length,offset);fs.closeSync(fd);
    const text=buffer.toString('utf8'),complete=text.lastIndexOf('\n')+1;
    for(const line of text.slice(0,complete).split('\n')){if(!line)continue;try{const e=JSON.parse(line);if(e.kind==='ui_blocked'||e.kind==='dialog_dismissed')found.push(e);}catch{}}
-   this.state.inputOffsets[name]=offset+Buffer.byteLength(text.slice(0,complete));
+   offsets[name]=offset+Buffer.byteLength(text.slice(0,complete));
   }
   return found;
  }
@@ -141,19 +155,28 @@ class Watcher {
 
  // ---- local model ----
  llmSource(){return config.localModel(this.settings);}
- async ask(system,user,{maxTokens=600,timeoutMs=300000,lane='batch'}={}){
-  const source=this.llmSource();if(!source)return null;
-  // The model is shared with other agent work; keep this watcher's share small.
+ // The model is shared with other agent work; keep this watcher's share small.
+ takeLlmCall(){
   const now=this.now();this.state.llm=this.state.llm.filter(t=>t>now-HOUR);
-  if(this.state.llm.length>=LLM_PER_HOUR)return null;
-  this.state.llm.push(now);
+  return this.state.llm.length<LLM_PER_HOUR&&!!this.state.llm.push(now);
+ }
+ // The same question about a device and its code within ten minutes gets the answer that is there.
+ async askOnce(key,ask){
+  const kept=(this.state.llmDedupe??={}),now=this.now();
+  for(const [k,e] of Object.entries(kept))if(now-e.at>=SAME_QUESTION_MS)delete kept[k];
+  return (kept[key]??={at:now,answer:await ask()}).answer;
+ }
+ // Lane "interactive" goes first at the proxy. What can wait (summaries, reflection, the day's rhythm) asks for "batch".
+ async ask(system,user,{maxTokens=600,timeoutMs=300000,lane='interactive'}={}){
+  const source=this.llmSource();if(!source||!this.takeLlmCall())return null;
   const started=Date.now();
   try{
-   const res=await this.fetchImpl(source.base_url.replace(/\/$/,'')+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json','X-LLM-Lane':lane},
+   const request=this.fetchImpl(source.base_url.replace(/\/$/,'')+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json','X-LLM-Lane':lane},
     // Reasoning per sources.json ('none' by default): the qwen3.8 served on 12-04
     // spent 400+ tokens thinking even at 'low', leaving these short budgets empty.
     body:JSON.stringify({model:source.model,temperature:0.2,max_tokens:maxTokens,reasoning_effort:source.reasoning_effort||'none',messages:[{role:'system',content:system},{role:'user',content:user}]}),
     signal:AbortSignal.timeout(timeoutMs)});
+   const res=await (lane==='batch'?this.meanwhile(request):request);
    if(!res.ok){process.stderr.write(`[watcher-llm] HTTP ${res.status} (${Date.now()-started}ms)\n`);return null;}
    const body=await res.json();
    return String(body.choices?.[0]?.message?.content||'').trim()||null;
@@ -260,7 +283,7 @@ class Watcher {
   const facts=operator.caseFacts(this.db,{device:d.id,seq,now,reconnectsToday,reconnectLimit:FIX_PER_DAY});
   const memory=this.recall(d.id,facts.failure,now);
   const {system,user}=operator.prompt(facts,options,this.playbookContext(),memory);
-  const decision=operator.parseDecision(await this.ask(system,user,{maxTokens:400,timeoutMs:60000,lane:'interactive'}),options,facts);
+  const decision=operator.parseDecision(await this.ask(system,user,{maxTokens:400,timeoutMs:60000}),options,facts);
   this.append('operator.jsonl',JSON.stringify({agent:AGENT,at:now,device:d.id,seq,options,facts,memory,decision,by:decision?this.state.model?.served||'local':'rule'})+'\n');
   // A failure that keeps coming back needs our code changed, not another
   // return: the request is kept once a week per failure and operation.
@@ -452,6 +475,9 @@ class Watcher {
     wanted[acc.device_id||acc.id]='ACCOUNT_AUTH:'+acc.auth_state;
    }
   }
+  // A brake alerts nobody, because it ends by itself. With every XHS phone out it is one message for all of them.
+  const phones=xhsPhones(this.db,now);
+  if(phones.length&&phones.every(p=>p.out&&(wanted[p.id]||LASTING.has(p.out)))&&phones.some(p=>!wanted[p.id]))wanted[XHS_FLEET]='XHS_ANDROID_EXHAUSTED';
   const held=(this.state.heldAlerts??={});
   const quiet=isQuietHours(now,this.env());
   // Phones lost in the same round have one cause, the hub or its power: one message for all of them.
@@ -460,13 +486,13 @@ class Watcher {
    if(this.state.alerts[id]===value)continue;
    if(quiet&&held[id]===value)continue;
    const ids=sameCause(id);
-   const lines=value.split(',').map(c=>`- ${explainAlert(c)} [${c}]`).join('\n')+(ids.length>1?'\n- They went at the same time: look at the USB hub, its power supply and its cable first.':'');
+   const lines=value.split(',').map(c=>`- ${explainAlert(c)} [${c}]`).join('\n')+(ids.length>1?'\n- They went at the same time: look at the USB hub, its power supply and its cable first.':'')+(id===XHS_FLEET?'\n'+outLines(this.db,now,nameOf).join('\n'):'');
    const x=explain[id],decision=x?await this.decide(x.d,x.seq,now,['person'],this.state.fixes[id]?.day===day?this.state.fixes[id].n:0):null;
    const reading=decision?`\n${this.modelName}: ${decision.why}`+(decision.code_change?`\nOur code to look at: ${decision.code_change}`:''):'';
    const incNote=incidentContext[id]?.detailBlock?`\n${incidentContext[id].detailBlock}`:'';
    this.lastFeishuResult=null;
    const told=held[id]===value;   // held overnight and only now sent: the same request for a person
-   if(await this.feishu(`Crawler watcher alert (person needed): ${ids.map(nameOf).join(', ')}\n${lines}${reading}${incNote}`,{tier:'action',all:true,key:`alert:${ids.join('+')}:${value}`,source:'crawler-watcher'})){
+   if(await this.feishu(`Crawler watcher alert (person needed): ${ids.map(nameOf).join(', ')}\n${lines}${reading}${incNote}`,{tier:'action',all:id!==XHS_FLEET,key:`alert:${ids.join('+')}:${value}`,source:'crawler-watcher'})){
     for(const each of ids)if(this.lastFeishuResult?.held)held[each]=value;
     else{this.state.alerts[each]=value;delete held[each];}
     if(!told)for(const each of ids){
@@ -521,7 +547,7 @@ class Watcher {
    // candidate (or "unknown") and words it; out-of-bounds answers are dropped.
    const result=incidentFacts(incident,seq,this.inputs(incident.device,incident.at-30*MIN,incident.at+MIN),this.pacingContext(incident.device,seq,incident.at));
    const {system,user}=factPrompt(incident,result,this.reviewedIncidents(),this.recall(incident.device,incident.code,now));
-   const picked=parseAnswer(await this.ask(system,user,{maxTokens:300,lane:'interactive'}),result);
+   const picked=parseAnswer(await this.askOnce(incident.device+'|'+incident.code,()=>this.ask(system,user,{maxTokens:300})),result);
    const analysis=picked?{...picked,by:'model'}:fallback(result);
    analysis.screen=codeScreen(result.facts)||analysis.screen;
    const review=reviewOf(analysis.cause,incident.device);
@@ -610,40 +636,42 @@ class Watcher {
   await this.refreshBehaviorPlan(now);this.save();
   // Save after each step so a stop never repeats a delivered alert or report.
   // Collect incident facts first so alerts() can emit 1 consolidated P0 alert per device with full context.
-  const inc=await this.incidents(now,{deferAlert:true});this.save();
+  // between() saves too, and lets the quick loop in when it is due.
+  const inc=await this.incidents(now,{deferAlert:true});await this.between();
   this.verifyEpisodes(now);await this.verifyPlaybooks(now);   // before alerts(): a second strike blocks the tool this very tick
   await this.alerts(now,{incidentContext:inc.byDevice});this.save();
-  await this.dispatchIncidents(inc.collected);this.save();
-  await this.selfHeal(now);this.save();
+  await this.dispatchIncidents(inc.collected);await this.between();
+  await this.selfHeal(now);await this.between();
   await this.batteryAlerts(now);this.save();
   await this.fixDrafts();this.save();
-  await this.webAuthHealth(now);this.save();
-  if(this.checkup){await this.checkup.cycle(now);this.save();}
-  await this.weeklyReflection(now);this.save();
-  await this.summaries(now);this.save();
-  if(this.guard){await this.guard.cycle(now);this.save();}
+  await this.webAuthHealth(now);await this.between();
+  if(this.checkup){await this.checkup.cycle(now);await this.between();}
+  await this.weeklyReflection(now);await this.between();
+  await this.summaries(now);await this.between();
+  if(this.guard){await this.guard.cycle(now);await this.between();}
+  // A test asks the model only for what it is about.
+  await this.brainReview(now,{ask:!isTestProcess()||this.settings.WATCHER_BRAIN_REVIEW==='1'});
   if(!fs.existsSync(this.dailySummaryFile)||now-(this.state.lastSummarySnapshotAt||0)>=15*MIN){this.writeDailySummarySnapshot(now);}
   this.state.lastCycle=now;this.save();
   // One small status file per watcher, the same shape for every agent.
-  const day=localDay(now);
-  const status={agent:AGENT,at:now,until:Number.isFinite(this.until)?this.until:null,open_alerts:this.state.alerts,
+  const day=localDay(now),braked=brakedDevices(this.db,now),phones=xhsPhones(this.db,now),out=phones.filter(p=>p.out);
+  const status={agent:AGENT,at:now,until:Number.isFinite(this.until)?this.until:null,
+   // With a brake it is never empty, although a brake alerts nobody.
+   open_alerts:{...Object.fromEntries(braked.map(b=>[b.device_id,'PACING_BRAKED:'+(b.reason||'UNKNOWN')])),...(phones.length&&out.length===phones.length?{[XHS_FLEET]:'XHS_ANDROID_EXHAUSTED'}:{}),...this.state.alerts},
+   braked_devices:braked.map(b=>({device_id:b.device_id,reason:b.reason,brake_until:b.brake_until,repeat:b.repeat})),xhs_android:{total:phones.length,ready:phones.length-out.length,out:Object.fromEntries(out.map(p=>[p.id,p.out]))},
    self_fixes_today:Object.fromEntries(Object.entries(this.state.fixes).filter(([,f])=>f.day===day).map(([id,f])=>[id,f.n])),
    llm_calls_last_hour:this.state.llm.filter(t=>t>now-HOUR).length,model:{name:this.state.model?.served||this.llmSource()?.model||null,up:this.state.model?.up??null,down_since:this.state.model?.downSince||null},
    ...(this.checkup?{checkup:this.state.checkup?.last||null}:{}),...(this.guard?{guard:this.guard.view(now)}:{}),rss_mb:Math.round(process.memoryUsage().rss/1048576)};
   fs.writeFileSync(path.join(this.dir,'status.json.tmp'),JSON.stringify(status));fs.renameSync(path.join(this.dir,'status.json.tmp'),path.join(this.dir,'status.json'));
  }
  async run({onError=()=>{}}={}){
-  this.journal('Watcher started',`Ends ${Number.isFinite(this.until)?stamp(this.until):'never (permanent)'}, every ${Math.round(this.intervalMs/MIN)} min, model ${this.llmSource()?.model||'none (evidence only)'}`);this.save();
-  while(this.now()<this.until){
-   try{await this.cycle();}catch(error){onError(error);}
-   // Alerts and incidents are checked every 5 minutes; heavier work is throttled by state.
-   await new Promise(resolve=>setTimeout(resolve,Math.min(this.intervalMs,Math.max(1000,this.until-this.now()))));
-  }
+  this.journal('Watcher started',`Ends ${Number.isFinite(this.until)?stamp(this.until):'never (permanent)'}, every ${Math.round(this.intervalMs/MIN)} min, events within ${Math.round(this.fastIntervalMs/1000)} s, model ${this.llmSource()?.model||'none (evidence only)'}`);this.save();
+  await this.drive(onError);
   this.journal('Watcher ended','The set period is over');this.save();
  }
 }
 
-Object.assign(Watcher.prototype,...['pacing_context','daily_summary','notices','vision_eye','memory','self_heal','battery_care'].map(name=>require('./'+name).methods));
+Object.assign(Watcher.prototype,...['pacing_context','daily_summary','notices','vision_eye','memory','self_heal','battery_care','fast_loop'].map(name=>require('./'+name).methods));
 
 if(require.main===module){
  const runtime=path.resolve(process.env.CRAWLER_RUNTIME_DIR||'runtime');

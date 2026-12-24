@@ -132,7 +132,7 @@ class DeviceGateway {
     const device=this.store.db.prepare('SELECT * FROM devices WHERE id=?').get(lease.device_id);
     if (!device || device.kind !== 'android' || !/^[\w.:-]+$/.test(device.serial || '')) throw problem('ANDROID_DEVICE_REQUIRED',409);
     if (device.quarantined && !cleanup && !readOnlyProbe) throw problem('DEVICE_QUARANTINED',409);
-    if (readOnlyProbe && row.attempt_id) throw problem('WORKER_STOP_REQUIRED',409);
+    if (readOnlyProbe && !cleanup && row.attempt_id) throw problem('WORKER_STOP_REQUIRED',409);
     if (row.attempt_id && !cleanup) {
       const work=this.store.db.prepare('SELECT u.state,r.state request_state FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.id=?').get(row.attempt_id);
       if (!work || work.state !== 'running' || work.request_state !== 'running') throw problem('WORKER_INPUT_NOT_ALLOWED',409);
@@ -148,9 +148,11 @@ class DeviceGateway {
   executeTrusted(lease, {args,serial}={}, {signal,cleanup=false,timeoutMs}={}) {
     if(timeoutMs!==undefined&&(!Number.isInteger(timeoutMs)||timeoutMs<1||timeoutMs>180000))return Promise.reject(problem('INVALID_GATEWAY_TIMEOUT',400));
     if (!Array.isArray(args) || args.some(a=>typeof a!=='string'||/[\x00\r\n]/.test(a))) return Promise.reject(problem('ADB_COMMAND_UNSUPPORTED',400));
+    // The end of the phone's log after a crash. It only reads, so one that is too slow is ended without a quarantine.
+    const logTail=cleanup&&args.length===4&&args[0]==='logcat'&&args[1]==='-d'&&args[2]==='-t'&&/^\d{1,3}$/.test(args[3]);
     if(cleanup){
       const words=args.map(a=>a.startsWith("'")&&a.endsWith("'")?a.slice(1,-1):a);
-      const safe=(args.length===1 && args[0]==='reconnect' && this.store.assertLease(lease).owner==='local:connection-repair')||
+      const safe=logTail||(args.length===1 && args[0]==='reconnect' && this.store.assertLease(lease).owner==='local:connection-repair')||
         (words[0]==='forward'&&words[1]==='--remove'&&/^tcp:\d+$/.test(words[2]||'')&&words.length===3)||
         (words[0]==='forward'&&words[1]==='--list'&&words.length===2)||
         (words[0]==='reverse'&&words[1]==='--remove'&&/^tcp:\d+$/.test(words[2]||'')&&words.length===3)||
@@ -158,7 +160,7 @@ class DeviceGateway {
         (words[0]==='shell'&&words[1]==='su'&&words[2]==='-c'&&/^(?:cat \/proc\/(\d+)\/stat 2>\/dev\/null \|\| test ! -d \/proc\/\1|kill (?:-KILL )?\d+)$/.test(words[3]||'')&&words.length===4);
       if(!safe)return Promise.reject(problem('RUNTIME_CLEANUP_UNSUPPORTED',400));
     }
-    return this.enqueue(lease,{args,serial},{signal,cleanup,trusted:true,timeoutMs});
+    return this.enqueue(lease,{args,serial},{signal,cleanup,trusted:true,timeoutMs,readOnlyProbe:logTail});
   }
   // Strictly bounded read-only UI inspection for PostControlProbe: only allows
   // uiautomator dump/cat on /sdcard/handygadgets-ui.xml, works on quarantined

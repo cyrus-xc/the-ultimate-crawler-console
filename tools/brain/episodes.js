@@ -213,9 +213,12 @@ class EpisodeStore {
       AND json_extract(verify_detail_json,'$.finalized_at')>? AND json_extract(verify_detail_json,'$.finalized_at')<=? GROUP BY 1`).all(from, to).map((r) => [r.s, r.n]));
     const idle = this.db.prepare(`SELECT count(*) n FROM episodes WHERE verify_status='healed' AND json_extract(verify_detail_json,'$.good_reads')=0
       AND json_extract(verify_detail_json,'$.finalized_at')>? AND json_extract(verify_detail_json,'$.finalized_at')<=?`).get(from, to).n;
+    // A directive written or taken back, or a mark on a plug, mended nothing by itself.
+    const marks = this.db.prepare(`SELECT count(*) n FROM episodes WHERE verify_status='healed' AND (tool_name GLOB 'fleet.*' OR tool_name='phone.degrade_flapping_usb')
+      AND json_extract(verify_detail_json,'$.finalized_at')>? AND json_extract(verify_detail_json,'$.finalized_at')<=?`).get(from, to).n;
     const trips = this.db.prepare('SELECT count(*) n FROM circuit_breakers WHERE open_until_ms>? AND open_until_ms<=?').get(from + BREAKER_MS, to + BREAKER_MS).n;
     return {
-      healed_count: by.healed || 0, healed_without_reads: idle, still_failing: by.still_failing || 0, regressed: by.regressed || 0,
+      healed_count: by.healed || 0, healed_without_reads: idle, healed_real: Math.max(0, (by.healed || 0) - idle - marks), still_failing: by.still_failing || 0, regressed: by.regressed || 0,
       breaker_trips: trips, escalations: by.escalated || 0,
       pending: this.db.prepare(`SELECT count(*) n FROM episodes WHERE verify_status='pending' AND ${ACTED}`).get().n,
       open_breakers: this.db.prepare('SELECT breaker_key FROM circuit_breakers WHERE open_until_ms>? ORDER BY 1').all(to).map((r) => r.breaker_key),

@@ -7,7 +7,9 @@
 //   hot or full battery   -> charge switch, and a pause above 42C (battery_care.js)
 //   brake, fault, stop    -> a standby covers, waiting follows move
 //   gone 10 min, 25%      -> a standby covers
-//   no device for a platform -> collectors are asked to wait
+//   no device for a platform -> collectors are asked to wait, and told at once when one is back
+//   web session down, dead browser's lock -> the lock is removed and the session comes back
+// Most steps also run between the rounds, as soon as an event names their device (qwen_brain.js, fast_loop.js).
 // WATCHER_PLAYBOOKS=0 turns all of it off; the watcher then works as before.
 const fs=require('node:fs'),path=require('node:path');
 const {promisify}=require('node:util');
@@ -15,7 +17,9 @@ const execFile=promisify(require('node:child_process').execFile);
 const {AndroidAdb}=require('../../android/android_adb');
 const {PlaybookExecutor}=require('../brain/playbooks');
 const {proxyHealthy,findUhubctl,inUse}=require('../brain/playbook_phone');
-const {readDirective,outReason,coverReason,notReady,devicesFor,serves,XHS}=require('../brain/playbook_fleet');
+const {readDirective,outReason,coverReason,notReady,heldTier,anyReady,scopeOf,serves,XHS}=require('../brain/playbook_fleet');
+const {leftovers,isStale,webProfileDir,pidAlive}=require('../brain/playbook_web');
+const {isTestProcess}=require('../brain/live_guard');
 const {readPower,markPower,clearPower,phonePower}=require('../brain/directives');
 const {POWER_RULES,updatePhonePowerState,isFlapping,shouldShedNonCampaign,shouldParkAll}=require('../brain/phone_power_fsm');
 const {DIMMED,BUSY_CPU_PCT,WIFI_OFF_MS,isRestingOrParked}=require('../brain/playbook_phone_power');
@@ -23,7 +27,7 @@ const {readTelemetry}=require('../../service/device_telemetry_view');
 const {inspectPhoneFaultVision,dismissPhonePopupWithVision}=require('./vision_triage');
 const {probePhoneProxy,loadPhoneProxies}=require('./phone_proxy');
 const {OFFLINE_MS}=require('../../service/usb_power');
-const {listConfiguredStandbys}=require('../../service/fleet_roles');
+const {listConfiguredStandbys,settledAway}=require('../../service/fleet_roles');
 const {isQuietHours}=require('./feishu_policy');
 const {MIN,HOUR,DAY,nameOf}=require('./common');
 
@@ -51,6 +55,8 @@ function createHealer(w,extra={}){
   setProxyClosed:(id,reason)=>w.setProxyClosed(id,reason),
   offlineSince:id=>w.state.disconnected?.[id]??null,standbys:()=>configuredStandbys(),findUhubctl,
   telemetry:serial=>w.phoneTelemetry(serial),powerState:id=>w.state.power?.[id]||null,wifiOffSince:id=>w.state.wifiOff?.[id]??null,
+  // A test sees only its own runtime, never the profile of a live browser.
+  webSessionDir:id=>webProfileDir(id,{env:isTestProcess()?{}:w.env(),runtime:w.runtime}),pidAlive,
   ...extra,
  });
 }
@@ -73,8 +79,16 @@ const methods={
  async playbook(tool,args,meta){
   if(!this.healer)return {ok:false,status:'refused',code:'PLAYBOOKS_OFF'};
   let r;try{r=await this.healer.execute(tool,args,meta);}catch(error){r={ok:false,status:'refused',tool,code:error.code||'PLAYBOOK_ERROR'};}
+  // The quick loop asks every 15 seconds: the same refusal is written down once in half an hour.
+  if(r.status==='refused'){
+   const key=JSON.stringify([tool,args,r.code]),refusals=(this._refusals??=new Map());
+   if(this.now()-(refusals.get(key)??-Infinity)<ASK_AGAIN_MS)return r;
+   refusals.set(key,this.now());
+  }
   this.append('playbooks.jsonl',JSON.stringify({agent:'crawler',at:this.now(),args,for:meta?.code,by:meta?.by||'rule',...r})+'\n');
-  if(!['refused','noop'].includes(r.status))this.journal(`Playbook ${tool} · ${r.device_id}`,`- Cause ${meta.code}\n- Result ${r.ok?'done, checked again in 2 and 15 minutes':`${r.status}: ${r.code}`}`);
+  if(['refused','noop'].includes(r.status))return r;
+  this.acted=(this.acted||0)+1;   // what the snapshot says may be old now (fast_loop.js)
+  this.journal(`Playbook ${tool} · ${r.device_id}`,`- Cause ${meta.code}\n- Result ${r.ok?'done, checked again in 2 and 15 minutes':`${r.status}: ${r.code}`}`);
   return r;
  },
  async verifyPlaybooks(now){
@@ -90,17 +104,18 @@ const methods={
  },
  async selfHeal(now){
   if(!this.healer)return;
-  const s=(this.state.heal??={thermal:{},covered:{}});
   // One phone's trouble must not cost the others, or the rest of the watcher's round.
   const step=async fn=>{try{await fn();}catch(error){process.stderr.write(`[watcher-heal] ${error.code||error.message}\n`);}};
-  for(const d of this.db.prepare("SELECT * FROM devices WHERE kind='android' ORDER BY id").all()){
+  for(const d of this.db.prepare("SELECT * FROM devices WHERE kind IN ('android','web') ORDER BY kind,id").all()){
+   if(d.kind==='web'){await step(()=>this.cleanSession(d,now));continue;}
    await step(()=>this.followPower(d,now));
-   await step(()=>d.health==='disconnected'?this.bringBack(d,now):this.careForBattery(d,now,s.thermal));
-   if(d.health!=='disconnected'){await step(()=>this.careForWifi(d,now));await step(()=>this.savePower(d,now));}
-   if(serves(d,XHS))await step(()=>this.coverFor(d,s.covered));
+   await step(()=>d.health==='disconnected'?this.bringBack(d,now):this.careForBattery(d,now,this.healState().thermal));
+   await step(()=>this.careForWifi(d,now));await step(()=>this.savePower(d,now));
+   await step(()=>this.coverFor(d));
   }
   await step(()=>this.holdCollectors(now));
  },
+ healState(){return this.state.heal??={thermal:{},covered:{}};},
  // A phone's last telemetry while it still counts, or null.
  phoneTelemetry(serial){
   const t=readTelemetry(path.join(this.dir,'device-telemetry.json'),{now:this.now()})[serial];
@@ -147,16 +162,16 @@ const methods={
   if(!was)this.rememberEscalation({device:d.id,code:'CRITICAL_BATTERY_PARK',why:`${entry.level_pct}%${rate}`},now);
  },
  // At most every half hour for one phone, whatever comes of it: a refusal at each round only fills the log.
- async askPlaybook(tool,d,code,now){
-  const asked=(this.state.heal.asked??={}),key=d.id+'|'+tool;
+ async askPlaybook(tool,d,code,now,args={serial:d.serial}){
+  const asked=(this.healState().asked??={}),key=d.id+'|'+tool;
   if(now-(asked[key]??-Infinity)<ASK_AGAIN_MS)return;
   asked[key]=now;
-  await this.playbook(tool,{serial:d.serial},{code});
+  await this.playbook(tool,args,{code});
  },
  // Wi-Fi that went off by itself (the Redmi at 24% battery) leaves the phone without a network. Ten minutes off, and
  // not in airplane mode, is nobody's wish.
  async careForWifi(d,now){
-  const off=(this.state.wifiOff??={}),seen=this.phoneTelemetry(d.serial);
+  const off=(this.state.wifiOff??={}),seen=d.health==='disconnected'?null:this.phoneTelemetry(d.serial);
   if(!seen?.network||seen.network.wifi_enabled===null)return;
   if(seen.network.wifi_enabled||seen.network.airplane_mode!==0){delete off[d.id];return;}
   off[d.id]??=Date.parse(seen.collected_at);
@@ -166,7 +181,7 @@ const methods={
  // A phone that empties while it rests: a dark screen, and no XHS at work behind it. Asked only when the telemetry
  // shows one of the two; the playbook looks again itself.
  async savePower(d,now){
-  const {ctx}=this.healer,seen=this.phoneTelemetry(d.serial),b=seen?.battery,power=phonePower(ctx,d.id);
+  const {ctx}=this.healer,seen=d.health==='disconnected'?null:this.phoneTelemetry(d.serial),b=seen?.battery,power=phonePower(ctx,d.id);
   if(!b||['charging','full'].includes(b.status)||!(b.powered===false||b.status==='discharging'||shouldShedNonCampaign(power)||power?.degraded===true))return;
   const bright=seen.display?.brightness>DIMMED,busy=seen.display?.xhs_foreground===false&&seen.runtime?.xhs_bg_cpu_pct>=BUSY_CPU_PCT;
   if((bright||busy)&&!inUse(ctx,d.id)&&isRestingOrParked(ctx,d,seen))await this.askPlaybook('phone.idle_power_save',d,'POWER_DISCHARGING',now);
@@ -182,8 +197,9 @@ const methods={
  },
  // Once when a phone goes out; undone when it is back. One that is only off USB or low on battery keeps its follows,
  // and a standby comes and goes for it no faster than coverReason allows (10 minutes away, 30 minutes back).
- async coverFor(d,covered){
-  const {ctx}=this.healer,stopped=outReason(ctx,d),out=stopped||(ctx.standbys().includes(d.id)?null:coverReason(ctx,d));
+ async coverFor(d){
+  if(!serves(d,XHS))return;
+  const {covered}=this.healState(),{ctx}=this.healer,stopped=outReason(ctx,d),out=stopped||(ctx.standbys().includes(d.id)?null:coverReason(ctx,d));
   const standbyOf=()=>Object.entries(readDirective(ctx,'standby','promoted')).find(([,e])=>e.for_device_id===d.id)?.[0];
   if(!out){
    if(!covered[d.id])return;
@@ -197,12 +213,32 @@ const methods={
   if(!standbyOf())for(const standby_id of free)if((await this.playbook('fleet.promote_hot_standby',{standby_id,for_device_id:d.id,reason:code},{code})).ok)break;
   if(stopped)await this.playbook('fleet.reroute_or_park_activities',{from_device_id:d.id},{code});
  },
+ // A web session that is down, with the lock of a dead browser in its profile. One in service is left alone: its next
+ // browser takes over such a lock by itself.
+ async cleanSession(d,now){
+  if(d.health==='ready')return;
+  const left=leftovers(this.healer.ctx,d.id);
+  if(left.alive||!isStale(left))return;
+  let code=null;try{code=JSON.parse(this.db.prepare("SELECT error FROM attempts WHERE device_id=? AND state='failed' ORDER BY rowid DESC LIMIT 1").get(d.id)?.error).code;}catch{/* it never failed a read */}
+  await this.askPlaybook('web.clean_stale_session',d,code||'WEB_SESSION_STALE',now,{device_id:d.id});
+ },
+ // Collectors wait while nothing serves a platform ('all'), or no phone serves XHS while its web session still does
+ // ('android_only'). The wait ends with the first device that is back, not when it runs out.
  async holdCollectors(now){
-  const {ctx}=this.healer,set=readDirective(ctx,'backpressure','platforms'),platforms=new Set();
+  const {ctx}=this.healer,held=readDirective(ctx,'backpressure','platforms'),platforms=new Set();
   for(const d of this.db.prepare('SELECT capabilities FROM devices').all())try{for(const c of JSON.parse(d.capabilities))platforms.add(c.platform);}catch{/* no capabilities */}
+  // A phone whose plug only blinks is not gone: a wait would come and go with it all day.
+  const gone=d=>d.health==='disconnected'&&!outReason(ctx,d)?settledAway(ctx.db,d,now):!!notReady(ctx,d);
   for(const platform of platforms){
-   if(set[platform]?.expires_at-now>5*MIN||devicesFor(ctx,platform).some(d=>!notReady(ctx,d)))continue;
-   await this.playbook('fleet.apply_collector_backpressure',{platform,pause_min:BACKPRESSURE_MIN,reason:'NO_READY_DEVICE'},{code:'NO_READY_DEVICE'});
+   const phones=platform===XHS?heldTier(ctx,platform,'android_only'):[],entry=held[platform];
+   const scope=heldTier(ctx,platform,'all').every(gone)?'all':phones.length&&phones.every(gone)?'android_only':null;
+   if(!scope){
+    if(entry&&anyReady(ctx,heldTier(ctx,platform,scopeOf(entry))))await this.playbook('fleet.clear_backpressure',{platform},{code:'DEVICE_READY_AGAIN'});
+    continue;
+   }
+   if(entry&&scopeOf(entry)===scope&&entry.expires_at-now>5*MIN)continue;
+   const reason=scope==='all'?'NO_READY_DEVICE':'ALL_XHS_PHONES_BRAKED';
+   await this.playbook('fleet.apply_collector_backpressure',{platform,pause_min:BACKPRESSURE_MIN,reason,scope},{code:reason});
   }
  },
 

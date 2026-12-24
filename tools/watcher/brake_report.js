@@ -2,18 +2,36 @@
 // Read-only daily-summary facts about work that is waiting: devices inside an
 // active platform brake, and approved activities (follow/DM/post) that cannot
 // run or have waited over a day. Counts only; no payloads or account names.
+// Also which XHS phones can work at all: with every one of them in a brake, each part looked fine on its own.
 const {heldUntil}=require('../../service/charge_hold');
-const HOUR=3600000,STALE_AFTER=24*HOUR;
+const {devicePlatforms,settledAway}=require('../../service/fleet_roles');
+const {outReason,XHS}=require('../brain/playbook_fleet');
+const {stamp}=require('./common');
+const HOUR=3600000,STALE_AFTER=24*HOUR,XHS_FLEET='fleet:'+XHS;
 const has=(db,table)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
 
 function brakedDevices(db,now,nameOf=id=>id){
  if(!has(db,'device_pacing'))return [];
- const last=has(db,'events')?db.prepare("SELECT payload FROM events WHERE type='device.pacing_brake' AND json_extract(payload,'$.device_id')=? ORDER BY created DESC LIMIT 1"):null;
+ const last=has(db,'events')?db.prepare("SELECT payload FROM events WHERE type='device.pacing_brake' AND json_extract(payload,'$.device_id')=? ORDER BY seq DESC LIMIT 1"):null;
  return db.prepare('SELECT device_id,brake_until,reason FROM device_pacing WHERE brake_until>? ORDER BY brake_until').all(now).map(r=>{
   let event=null;try{event=JSON.parse(last?.get(r.device_id)?.payload||'null');}catch{}
   return {device_id:r.device_id,name:nameOf(r.device_id),reason:r.reason||null,brake_until:new Date(r.brake_until).toISOString(),
    // Only the event of this very brake says whether it was a repeat.
    repeat:event&&event.until===r.brake_until?!!event.repeat:null,hours_remaining:Math.round((r.brake_until-now)/HOUR*10)/10};
+ });
+}
+
+// The phones that read XHS, each with why it cannot work now, or null. One whose plug only blinks is still there.
+function xhsPhones(db,now){
+ const ctx={db,now:()=>now},gone=d=>d.health==='ready'?null:d.health!=='disconnected'?'UNAVAILABLE':settledAway(db,d,now)?'DISCONNECTED':null;
+ return db.prepare("SELECT * FROM devices WHERE kind='android' ORDER BY id").all().filter(d=>devicePlatforms(d).includes(XHS)).map(d=>({id:d.id,out:outReason(ctx,d)||gone(d)}));
+}
+// One line for each phone that is out, for people.
+function outLines(db,now,nameOf=id=>id){
+ const braked=new Map(brakedDevices(db,now).map(b=>[b.device_id,b]));
+ return xhsPhones(db,now).filter(p=>p.out).map(({id,out})=>{
+  const b=braked.get(id);
+  return `- ${nameOf(id)}: ${b?`rests until ${stamp(Date.parse(b.brake_until))} (UTC+8) after ${b.reason||'a platform signal'}${b.repeat?', the second one in a row':''} [PACING_BRAKED]`:`${out.toLowerCase().replaceAll('_',' ')} [${out}]`}`;
  });
 }
 
@@ -38,4 +56,4 @@ function brakeReport(db,now,{devices=[],faulted=new Set(),nameOf}={}){
  for(const b of braked)if(!blocked.has(b.device_id))blocked.set(b.device_id,'brake');
  return {braked_devices:braked,stalled_approved_activities:stalledActivities(db,now,blocked)};
 }
-module.exports={brakedDevices,stalledActivities,brakeReport};
+module.exports={brakedDevices,stalledActivities,brakeReport,xhsPhones,outLines,XHS_FLEET};

@@ -6,6 +6,7 @@
 const { PLAYBOOKS: PHONE } = require('./playbook_phone');
 const { PLAYBOOKS: PHONE_POWER } = require('./playbook_phone_power');
 const { PLAYBOOKS: FLEET } = require('./playbook_fleet');
+const { PLAYBOOKS: WEB } = require('./playbook_web');
 const { SERIAL, safeLabel, assertAdb, assertServiceCall } = require('./red_lines');
 const { parseDismissBox } = require('../watcher/vision_triage');
 const { PLATFORMS } = require('../../service/contract');
@@ -13,7 +14,7 @@ const { PLATFORMS } = require('../../service/contract');
 const MIN = 60000;
 const FIRST_CHECK = 2 * MIN;
 const LAST_CHECK = 15 * MIN;
-const PLAYBOOKS = Object.freeze({ ...PHONE, ...PHONE_POWER, ...FLEET });
+const PLAYBOOKS = Object.freeze({ ...PHONE, ...PHONE_POWER, ...FLEET, ...WEB });
 const CODE = /^[A-Z][A-Z0-9_]{2,63}$/;
 // The action never started, so there is no outcome to remember and no strike to give.
 const NOT_STARTED = new Set(['DEVICE_BUSY', 'SERVICE_UNREACHABLE', 'SERVICE_UNCONFIGURED', 'NOTHING_TO_RECYCLE']);
@@ -29,13 +30,15 @@ const TYPES = {
   platform: (v) => PLATFORMS.includes(v),
   code: (v) => typeof v === 'string' && CODE.test(v),
 };
-// Exactly the named arguments, each of its type; [min, max] is a whole number, a list of words a choice.
+// Exactly the named arguments, each of its type; [min, max] is a whole number, a list of words a choice. Only what the
+// playbook calls `optional` may be left out.
 function badArgument(spec, args, ctx) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return 'args';
   const extra = Object.keys(args).find((k) => !Object.hasOwn(spec.params, k));
   if (extra) return extra;
   return Object.entries(spec.params).find(([name, type]) => {
     const v = args[name];
+    if (v === undefined && spec.optional?.includes(name)) return false;
     if (!Array.isArray(type)) return !TYPES[type](v, ctx);
     return typeof type[0] === 'number' ? !(Number.isInteger(v) && v >= type[0] && v <= type[1]) : !type.includes(v);
   })?.[0] || null;

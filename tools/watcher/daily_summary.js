@@ -180,7 +180,7 @@ const methods={
    const pb=this.playbookContext();
    const answer=await this.ask('You review a multi-platform crawler day (XHS phones/web, Douyin web, Bilibili web, YouTube) for partners, in English, at most 6 short lines: throughput per device against yesterday, actual XHS/Douyin/Bilibili platform share vs the 65/25/10 target, zero-warmup status (follow/DM/post preserved), auto-recovered Douyin/Bili/XHS web faults or Bilibili rate-limit backoffs, and anything to check tomorrow. '+
     'Platforms or devices with 0 items and 0 errors (no queued tasks, e.g. YouTube) are normal idle capacity — do not flag them as missing data or anomalies. '+
-    'Use only the numbers given; do not invent causes. If nothing stands out, say so in one line.'+(pb?'\n\n'+pb:''),JSON.stringify(input));
+    'Use only the numbers given; do not invent causes. If nothing stands out, say so in one line.'+(pb?'\n\n'+pb:''),JSON.stringify(input),{lane:'batch'});
    const pctStr=v=>v===null||v===undefined?'0%':`${v}%`;
    const p24=fleetShare.actual_24h.pct,p7=fleetShare.actual_7d.pct;
    const shareLine=`- Platform share (24h / 7d vs ${FLEET_TARGET_SHARE.xiaohongshu}/${FLEET_TARGET_SHARE.douyin}/${FLEET_TARGET_SHARE.bili} target): XHS ${pctStr(p24.xiaohongshu)} / ${pctStr(p7.xiaohongshu)}, Douyin ${pctStr(p24.douyin)} / ${pctStr(p7.douyin)}, Bilibili ${pctStr(p24.bili)} / ${pctStr(p7.bili)}`;
@@ -206,7 +206,7 @@ const methods={
    const due=this.state.startedAt+checkpoint*DAY,flag='report'+checkpoint;
    if(now>=due&&!this.state.summaries[flag]){
     const stats=this.dayStats(this.state.startedAt,now);
-    const answer=await this.ask('You review Xiaohongshu crawler pacing. Write a report in English: which sequence/number combinations preceded detections, the ranges that stayed safe, and up to 5 values in config/pacing.json human_v1 to change, with reasons. Make no claim without evidence.',JSON.stringify(stats));
+    const answer=await this.ask('You review Xiaohongshu crawler pacing. Write a report in English: which sequence/number combinations preceded detections, the ranges that stayed safe, and up to 5 values in config/pacing.json human_v1 to change, with reasons. Make no claim without evidence.',JSON.stringify(stats),{lane:'batch'});
     const text=`Crawler watcher day-${checkpoint} report\n- Items in period: ${Object.entries(stats.devices).map(([d,s])=>`${d} ${s.items}`).join(', ')}\n- Brakes ${stats.brakes}, detections ${stats.incidents.length}\n\n${answer||'(no local model answer)'}`;
     this.journal(`Day-${checkpoint} report`,text);
     if(this.env().WATCHER_DAILY_FEISHU==='1')await this.feishu(text,{tier:'action',key:`checkpoint:${checkpoint}`,source:'crawler-watcher',alreadyJournaled:true});

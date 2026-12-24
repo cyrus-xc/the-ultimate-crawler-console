@@ -707,6 +707,14 @@ class Store {
       .all(scope,operation,platform,target,Math.max(1,Math.min(50,Number(limit)||5)))};
   }
   results(id,after=0,limit=100){this.request(id);return this.db.prepare('SELECT seq,item_key,payload,attempt_id,unit_id FROM results WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit).map(r=>({...r,payload:parse(r.payload)}));}
+  // The whole service in one stream, oldest first: what belongs to no request, and of a request only what failed in it and how it ended.
+  globalEvents(after=0,{limit=100,types=null,scope=null}={}){
+    const n=Math.trunc(Number(limit));
+    return this.db.prepare(`SELECT seq,request_id,type,payload,created FROM events e WHERE seq>@after AND (@types IS NULL OR type IN (SELECT value FROM json_each(@types))) AND (request_id IS NULL
+      OR (type='unit.failed' OR type GLOB 'device.*' OR type GLOB 'activity.*' OR type GLOB 'discovery.*' OR type='request.state' AND json_extract(payload,'$.state') IN (SELECT value FROM json_each(@ended)))
+      AND (@scope IS NULL OR EXISTS(SELECT 1 FROM requests r WHERE r.id=e.request_id AND r.scope=@scope))) ORDER BY seq LIMIT @limit`)
+      .all({after,scope,types:types?.length?JSON.stringify(types):null,ended:JSON.stringify([...TERMINAL]),limit:Number.isFinite(n)?Math.max(1,Math.min(500,n)):100}).map(e=>({...e,payload:parse(e.payload)}));
+  }
   events(id,after=0,limit=100){return this.db.prepare('SELECT seq,type,payload,created FROM events WHERE request_id IS ? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit).map(e=>({...e,payload:parse(e.payload)}));}
   markAccountValid(deviceId,platform='xiaohongshu',at=this.now()) {
     if(!deviceId||!PLATFORMS.includes(platform))return;
@@ -892,7 +900,7 @@ class Store {
     const afterSeq=this.lastRecoveredSeq(deviceId);
     const inc=this.db.prepare(`SELECT seq,created,payload FROM events
       WHERE type='device.incident' AND json_extract(payload,'$.device_id')=? AND seq>?
-        AND coalesce(json_extract(payload,'$.kind'),'') NOT IN ('dialog_dismissed','ui_dump_retry','comment_composer_closed')
+        AND coalesce(json_extract(payload,'$.kind'),'') NOT IN ('dialog_dismissed','ui_dump_retry','comment_composer_closed','crash_tail')
       ORDER BY seq DESC LIMIT 1`).get(deviceId,afterSeq);
     const fail=this.db.prepare(`SELECT seq,created,payload FROM events
       WHERE type IN ('unit.failed','device.login_required') AND json_extract(payload,'$.device_id')=? AND seq>?

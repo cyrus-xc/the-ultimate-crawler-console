@@ -19,6 +19,8 @@ const {uiCode}=require('../../service/store');
 const {meaningOf,PLATFORM_SIGNALS}=require('./facts');
 const {collectFleetShare}=require('./behavior_planner');
 const {loadPhoneProxies,detectProxyCollisions}=require('./phone_proxy');
+const {brakedDevices,xhsPhones,outLines,XHS_FLEET}=require('./brake_report');
+const {stamp}=require('./common');
 const units=require('./checkup_units');
 const {parse,dayBucket,unitFindings,orchestratorFinding,classifyJobJournal,readUnits,readJobJournal,restartSystemdUnit,SOURCING_JOBS,ORCHESTRATOR_UNIT}=units;
 
@@ -239,6 +241,12 @@ function gather(db,{now,from,units=null,orchestratorJournal=null,audit=null,prox
   if(d.health==='ready'&&!d.quarantined&&d.kind!=='headless'&&!['web:douyin:default','web:bili:default','web:youtube:default'].includes(d.id)&&own.length&&!own.some(r=>r.at>now-DAY)&&rows.filter(r=>r.at>now-DAY).length>=20)
    findings.push({key:'idle:'+d.id,kind:'no_reads',what:`${nameOf(d.id)} is ready but has read nothing for 24 hours while the others worked`,numbers:{reads_by_others_24h:rows.filter(r=>r.at>now-DAY).length}});
  }
+ // A brake ends by itself and its device still reads as "ready": with both XHS phones in one, every check here was green.
+ const phones=xhsPhones(db,now),noPhone=phones.length>0&&phones.every(p=>p.out);
+ for(const b of brakedDevices(db,now,nameOf))findings.push({key:'brake:'+b.device_id,lasting:true,tier:noPhone&&phones.some(p=>p.id===b.device_id)?'action':'infra',kind:'device_braked',device:b.device_id,code:b.reason,
+  what:`${b.name} rests until ${stamp(Date.parse(b.brake_until))} (UTC+8) after ${b.reason||'a platform signal'}${b.repeat?', the second one in a row':''}`,numbers:{hours_remaining:b.hours_remaining}});
+ if(noPhone)findings.push({key:'xhs_android:exhausted',must:true,lasting:true,kind:'xhs_android_exhausted',device:XHS_FLEET,code:'XHS_ANDROID_EXHAUSTED',
+  what:`no XHS phone can work now (0 of ${phones.length}) — ${outLines(db,now,nameOf).map(l=>l.slice(2)).join('; ')}`,numbers:{phones:phones.length,out:Object.fromEntries(phones.map(p=>[p.id,p.out]))}});
  // v7 accounts table: flag any account whose auth_state needs human action (deduplicated 1 per device against fault:<device>:<platform>).
  const accounts={};
  const accountFaultedDevices=new Set();
@@ -320,7 +328,7 @@ function parseDecision(text,findings){
 // and account:<id> (via facts.accounts or the stored text) all resolve to a device id.
 function deviceOfKey(key,told={},facts={}){
  const k=String(key||'');
- let m=k.match(/^(?:web|headless):(.+)$/);if(m)return m[1];
+ let m=k.match(/^(?:web|headless|brake):(.+)$/);if(m)return m[1];
  m=k.match(/^fault:(.+):[^:]+$/);if(m)return m[1];
  m=k.match(/^external_lease:(.+)$/);if(m)return m[1];
  m=k.match(/^account:(.+)$/);if(m){const acc=facts.accounts?.[m[1]];if(acc?.device)return acc.device;}
@@ -329,8 +337,12 @@ function deviceOfKey(key,told={},facts={}){
 }
 
 function isCoveredByWatcherAlert(f,w){
+ const alertOf=id=>w?.state?.alerts?.[id]||w?.state?.heldAlerts?.[id];
+ // One alert stands for all the phones, unless each has its own (alerts() in watcher.js).
+ if(f?.kind==='xhs_android_exhausted')return !!alertOf(XHS_FLEET)||Object.keys(f.numbers.out).every(alertOf);
+ if(f?.kind==='device_braked')return !!alertOf(f.device)||f.tier==='action'&&!!alertOf(XHS_FLEET);
  if(!f||!f.device||!['device_auth_fault','account_auth','web_down','headless_down'].includes(f.kind))return false;
- const active=w?.state?.alerts?.[f.device]||w?.state?.heldAlerts?.[f.device];
+ const active=alertOf(f.device);
  if(!active)return false;
  return /(?:DEVICE_FAULT|ACCOUNT_AUTH|DEVICE_DOWN|PHONE_NEEDS_REPAIR|PHONE_VISION_CAPTCHA|VERIFICATION|CAPTCHA|LOGIN|RELOGIN|RESTRICT|BANNED)/i.test(String(active));
 }
@@ -462,7 +474,9 @@ class Checkup {
   for(const [k] of over)delete s.told[k];
   for(const [k,v] of Object.entries(s.told))if(!open.has(k)&&!v.lasting&&now-v.at>=DAY)delete s.told[k];
   for(const [k,v] of Object.entries(s.notes))if(now-v.at>=DAY)delete s.notes[k];
-  Object.assign(s,{slot,at:now,last:{at:now,findings:facts.findings.length,told:told.length,by}});
+  // What the brain may still mend (qwen_brain.js): our own failures that keep coming back, not what waits for a person.
+  const open_cases=facts.findings.filter(f=>f.device&&f.code&&/^repeated_failure$|_failed$/.test(f.kind)).slice(0,5).map(({device,code,kind,what})=>({device,code,kind,what}));
+  Object.assign(s,{slot,at:now,open:open_cases,last:{at:now,findings:facts.findings.length,told:told.length,by}});
   this.w.append('checkup.jsonl',JSON.stringify({agent:'crawler',at:now,from,by,...facts,decision,told:told.map(f=>f.key)})+'\n');
   if(allLines.length)this.w.journal('Overall check',allLines.join('\n'));
   if(typeof this.w.writeDailySummarySnapshot==='function')this.w.writeDailySummarySnapshot(now,{facts});
@@ -477,6 +491,8 @@ class Checkup {
    if(kind==='fault'){const d=device(rest.slice(0,-1).join(':'));return !!d&&!(parse(d.faults||'{}')||{})[rest.at(-1)];}
    if(kind==='account'){const a=db.prepare('SELECT auth_state FROM accounts WHERE id=?').get(id);return !!a&&!BAD_AUTH.has(a.auth_state);}
    if(kind==='web'||kind==='headless'){const d=device(id);return !!d&&d.health==='ready'&&!d.quarantined;}
+   if(kind==='brake')return !brakedDevices(db,this.w.now()).some(b=>b.device_id===id);
+   if(kind==='xhs_android')return xhsPhones(db,this.w.now()).some(p=>!p.out);
    if(kind==='idle')return !!db.prepare('SELECT 1 FROM attempts WHERE device_id=? AND finished>? LIMIT 1').get(id,note.at);
   }catch{}
   return false;
