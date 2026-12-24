@@ -20,6 +20,13 @@ const DIMMED = 15;     // 10 is written; some builds keep a value close to it
 const BUSY_CPU_PCT = 5;
 const idOf = (ctx, serial) => phoneBySerial(ctx, serial).id;
 const shell = async (ctx, serial, command) => String(await ctx.adb(serial, ['shell', command]));
+// Why a command failed, in one line: the exit code, and the exception the phone names or else the first thing it said.
+// The message of execFile alone only repeats the command.
+function reasonOf(error) {
+  const said = String(error.stderr || '').trim() || String(error.message).trim();
+  const line = /^\S+Exception: .*/m.exec(said)?.[0] ?? said.split('\n', 1)[0];
+  return `${error.code ?? error.signal ?? 'ERROR'}: ${line}`.slice(0, 160);
+}
 
 const wifiEnable = {
   params: { serial: 'serial' }, device: (a, ctx) => idOf(ctx, a.serial), max: 2, per_ms: DAY,
@@ -76,21 +83,31 @@ const idlePowerSave = {
     if (!emptying(ctx, serial)) return 'PHONE_HAS_POWER';
     return isRestingOrParked(ctx, device, ctx.telemetry?.(serial)) ? null : 'PHONE_ACTIVE';
   },
+  // Two steps that do not wait for each other: a ROM that refuses the brightness still has its busy XHS ended.
   run: ({ serial }, ctx) => withPhone(ctx, phoneBySerial(ctx, serial), async () => {
+    let dimmed = false, app_stopped = false, dim_error, stop_error;
     const was = Number.parseInt(await shell(ctx, serial, SHELL.brightnessRead).catch(() => ''), 10);
     const dim = !(was <= DIMMED);
-    if (dim) await shell(ctx, serial, SHELL.dimBrightness);
+    if (dim) {
+      try { await shell(ctx, serial, SHELL.dimBrightness); dimmed = true; } catch (error) { dim_error = reasonOf(error); }
+    }
     const seen = ctx.telemetry?.(serial);
     const cpu = await hiddenCpu(ctx, serial, seen?.display?.xhs_foreground === false ? seen.runtime?.xhs_bg_cpu_pct ?? null : null);
-    const app_stopped = cpu !== null && cpu >= BUSY_CPU_PCT;
-    if (app_stopped) await shell(ctx, serial, SHELL.appStop);
+    const shouldStop = cpu !== null && cpu >= BUSY_CPU_PCT;
+    if (shouldStop) {
+      try { await shell(ctx, serial, SHELL.appStop); app_stopped = true; } catch (error) { stop_error = reasonOf(error); }
+    }
     // `brightness_was`: what a person sets it back to.
-    return { ok: true, ...(dim || app_stopped ? {} : { noop: true }), brightness_was: Number.isFinite(was) ? was : null, app_stopped, app_cpu_pct: cpu };
+    const found = { brightness_was: Number.isFinite(was) ? was : null, app_stopped, app_cpu_pct: cpu };
+    if (!dim && !shouldStop) return { ok: true, noop: true, ...found };
+    const errors = { ...(dim_error ? { dim_error } : {}), ...(stop_error ? { stop_error } : {}) };
+    return dimmed || app_stopped ? { ok: true, dimmed, ...errors, ...found } : { ok: false, code: 'IDLE_POWER_SAVE_FAILED', ...errors, ...found };
   }),
+  // One step done does not make it healed: the screen must be dark, and the XHS that was ended, or could not be, quiet.
   async verify({ serial }, ctx, { result }) {
     if (!(Number.parseInt(await shell(ctx, serial, SHELL.brightnessRead), 10) <= DIMMED)) return false;
     // Work that came in since has started the App again, and that is as it should be.
-    if (!result?.app_stopped || inUse(ctx, idOf(ctx, serial))) return true;
+    if (!(result?.app_stopped || result?.stop_error) || inUse(ctx, idOf(ctx, serial))) return true;
     const cpu = await hiddenCpu(ctx, serial);
     return cpu === null || cpu < BUSY_CPU_PCT;
   },

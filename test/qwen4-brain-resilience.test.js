@@ -25,7 +25,7 @@ const { Guard } = require('../tools/watcher/guard');
 const { Checkup, gather } = require('../tools/watcher/checkup');
 const { createHealer } = require('../tools/watcher/self_heal');
 const { evidence } = require('../tools/fixer/draft');
-const { SHELL } = require('../tools/brain/red_lines');
+const { SHELL, assertAdb } = require('../tools/brain/red_lines');
 const { SCHEMA } = require('../tools/brain/health_snapshot');
 const { isAutonomous, isShadowMode, parseDecision } = require('../tools/brain/qwen_brain');
 
@@ -197,7 +197,7 @@ test('1 · loose charger: a flap storm on a sagging line is marked, dimmed and c
   assert.deepEqual([f.phones['7e9c701e'].brightness, f.phones['7e9c701e'].cpu], [10, null], 'dimmed, and the idle XHS ended');
   // Two hours more of it: nothing is done a second time, and the standby does not come and go.
   for (let i = 0; i < 24; i++) { f.drop(REDMI); f.telemetry(REDMI, { ...LOOSE, display: { wakefulness: 'Asleep', brightness: 10 }, cpu: 0 }); await f.look(5 * MIN); await f.w.verifyPlaybooks(f.now()); }
-  assert.deepEqual(touched(f, /force-stop|screen_brightness 10/), [`7e9c701e shell ${SHELL.dimBrightness}`, `7e9c701e shell ${SHELL.appStop}`]);
+  assert.deepEqual(touched(f, /force-stop|screen_brightness 10/), ["7e9c701e shell su -c 'settings put system screen_brightness 10'", '7e9c701e shell am force-stop com.xingin.xhs']);
   assert.deepEqual([f.episodes('fleet.promote_hot_standby').length, f.episodes('fleet.demote_hot_standby').length], [1, 0]);
   assert.equal(f.file('standby').promoted[SPARE].for_device_id, REDMI);
   // The five-minute rounds look after the chargers. At a level where a good one is switched off, a loose one stays on.
@@ -332,7 +332,7 @@ test('5 · Wi-Fi that went off by itself is switched on after ten minutes, on th
   for (const ms of [0, 4 * MIN, 4 * MIN]) { f.telemetry(REDMI, OFF); f.telemetry(OPPO); await f.look(ms); }
   assert.deepEqual(touched(f, /wifi/), [], 'eight minutes may be a person');
   for (let i = 0; i < 4; i++) { f.telemetry(REDMI, OFF); await f.look(MIN); }
-  assert.deepEqual(touched(f, /svc wifi/), ['7e9c701e shell svc wifi enable']);
+  assert.deepEqual(touched(f, /svc wifi/), ["7e9c701e shell su -c 'svc wifi enable'"]);
   f.telemetry(REDMI);
   for (const ms of [3 * MIN, 13 * MIN]) { f.pass(ms); await f.w.verifyPlaybooks(f.now()); }
   assert.deepEqual(f.episodes('phone.wifi_enable_single').map((e) => e.verify_status), ['healed']);
@@ -345,6 +345,11 @@ test('5 · Wi-Fi that went off by itself is switched on after ten minutes, on th
   phone.wifi = false;
   for (let i = 0; i < 13; i++) { f.telemetry(REDMI, { network: { ...OFF.network, airplane_mode: 1 } }); await f.look(MIN); }
   assert.equal(touched(f, /svc wifi/).length, 2);
+  // It and the dimming go as root, word for word. Without root Android may refuse them, and so do the red lines.
+  for (const [line, bare] of [[SHELL.wifiEnable, 'svc wifi enable'], [SHELL.dimBrightness, 'settings put system screen_brightness 10']]) {
+    assert.deepEqual(assertAdb('7e9c701e', ['shell', line]), ['-s', '7e9c701e', 'shell', `su -c '${bare}'`]);
+    assert.throws(() => assertAdb('7e9c701e', ['shell', bare]), { code: 'RED_LINE_ADB_COMMAND' }, bare);
+  }
 });
 
 // ---- 6 ----

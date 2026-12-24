@@ -23,10 +23,12 @@ const SHELL = Object.freeze({
   screenTimeout: 'settings get system screen_off_timeout',
   chargeStop: `su -c 'echo 1 > ${BATTERY}/input_suspend'`,
   chargeStart: `su -c 'echo 0 > ${BATTERY}/input_suspend'`,
-  wifiEnable: 'svc wifi enable',
+  // This one and the brightness as root: Android 11 and 12 refused the shell user the brightness (WRITE_SETTINGS), and
+  // may refuse it the Wi-Fi (CHANGE_WIFI_STATE).
+  wifiEnable: "su -c 'svc wifi enable'",
   wifiRead: 'dumpsys wifi',
   airplaneRead: 'settings get global airplane_mode_on',
-  dimBrightness: 'settings put system screen_brightness 10',
+  dimBrightness: "su -c 'settings put system screen_brightness 10'",
   brightnessRead: 'settings get system screen_brightness',
   xhsProcessRead: 'ps -A -o pcpu,pid,args',
   topWindowRead: 'dumpsys window',

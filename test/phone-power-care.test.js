@@ -14,7 +14,7 @@ const { Watcher } = require('../tools/watcher/watcher');
 const { Guard } = require('../tools/watcher/guard');
 const { createHealer } = require('../tools/watcher/self_heal');
 const { chargeWanted } = require('../tools/brain/playbook_phone');
-const { isRestingOrParked } = require('../tools/brain/playbook_phone_power');
+const { isRestingOrParked, PLAYBOOKS } = require('../tools/brain/playbook_phone_power');
 const { SHELL, assertAdb } = require('../tools/brain/red_lines');
 
 const MIN = 60000;
@@ -44,8 +44,8 @@ async function world(t) {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
 
-  // What the phone shows. `mv` is the charger's line, `cpu` that of an XHS in the background.
-  const phone = { level: 60, temp: 300, suspended: 0, timeout: 2147483647, brightness: 120, front: 'com.miui.home', cpu: 0, wifi: true, airplane: 0, rssi: -55 };
+  // What the phone shows. `mv` is the charger's line, `cpu` that of an XHS in the background, `refuses` the commands that fail.
+  const phone = { level: 60, temp: 300, suspended: 0, timeout: 2147483647, brightness: 120, front: 'com.miui.home', cpu: 0, wifi: true, airplane: 0, rssi: -55, refuses: {} };
   const commands = [];
   const adb = async ([flag, serial, verb, line = '', ...rest]) => {
     assert.deepEqual([flag, rest], ['-s', []]);
@@ -53,6 +53,7 @@ async function world(t) {
     if (verb === 'reconnect') return '';
     if (verb === 'get-state') return 'offline\n';
     assert.equal(verb, 'shell');
+    if (phone.refuses[line]) throw phone.refuses[line];
     switch (line) {
       case SHELL.batteryRead: return [phone.level, phone.temp, phone.suspended, phone.suspended ? 'Discharging' : 'Charging'].join('\n') + '\n';
       case SHELL.screenTimeout: return phone.timeout + '\n';
@@ -202,7 +203,7 @@ test('Wi-Fi that has been off for ten minutes is switched on, on that phone alon
   assert.deepEqual(touched(f, /wifi/), [], 'not after five minutes');
   assert.equal((await f.run('phone.wifi_enable_single')).code, 'WIFI_OFF_TOO_SHORT');
   await f.round(5 * MIN, off);
-  assert.deepEqual(touched(f, /svc wifi/), [`${SERIAL} shell svc wifi enable`]);
+  assert.deepEqual(touched(f, /svc wifi/), [`${SERIAL} shell su -c 'svc wifi enable'`]);
   f.pass(3 * MIN);
   await f.w.verifyPlaybooks(f.now());
   const [e] = f.episodes('phone.wifi_enable_single');
@@ -287,7 +288,7 @@ test('an emptying phone that is braked, dark or parked is dimmed, and its busy X
     rest?.(f);
     await f.round(5 * MIN, seen);
     assert.deepEqual([f.phone.brightness, f.phone.cpu], [10, null], why);
-    assert.deepEqual(f.commands.filter((c) => /put|force-stop/.test(c)), [`${SERIAL} shell settings put system screen_brightness 10`, `${SERIAL} shell am force-stop ${XHS}`], why);
+    assert.deepEqual(f.commands.filter((c) => /put|force-stop/.test(c)), [`${SERIAL} shell su -c 'settings put system screen_brightness 10'`, `${SERIAL} shell am force-stop ${XHS}`], why);
   }
 });
 
@@ -339,6 +340,62 @@ test('power is saved on no phone that works, charges, or shows XHS', async (t) =
   f.phone.cpu = 30;
   f.pass(16 * MIN);
   assert.deepEqual((await f.w.healer.verifyDue()).filter((v) => v.code === 'POWER_DISCHARGING').map((v) => v.status), ['still_failing']);
+});
+
+// As execFile throws it: the code is a number, the message only repeats the command, and the cause is somewhere in stderr.
+const refusal = (code, stderr) => Object.assign(new Error(`Command failed: adb -s ${SERIAL} shell ...\n${stderr}`), { code, stderr });
+const NO_WRITE_SETTINGS = refusal(255, "\nException occurred while executing 'put':\njava.lang.SecurityException: com.android.shell was not granted android.permission.WRITE_SETTINGS\n\tat android.os.Parcel.readException(Parcel.java)\n");
+const DIM_ERROR = '255: java.lang.SecurityException: com.android.shell was not granted android.permission.WRITE_SETTINGS';
+const PHONE_GONE = refusal(1, `adb: device '${SERIAL}' not found\n`);
+const STOP_ERROR = `1: adb: device '${SERIAL}' not found`;
+const held = (f, result) => PLAYBOOKS['phone.idle_power_save'].verify({ serial: SERIAL }, f.w.healer.ctx, { result });
+
+// The Redmi (Android 11) and the OPPO (Android 12) did this while the command ran without root.
+test('a phone that refuses the brightness still has its busy XHS ended, and is not called healed', async (t) => {
+  const f = await world(t);
+  Object.assign(f.phone, { cpu: 12, refuses: { [SHELL.dimBrightness]: NO_WRITE_SETTINGS } });
+  braked(f);
+  await f.round(5 * MIN, EMPTYING);
+  assert.deepEqual(touched(f, /screen_brightness 10|force-stop/), [`${SERIAL} shell ${SHELL.dimBrightness}`, `${SERIAL} shell ${SHELL.appStop}`]);
+  assert.deepEqual([f.phone.brightness, f.phone.cpu], [120, null]);
+  const r = f.playbooks().find((p) => p.tool === 'phone.idle_power_save');
+  assert.deepEqual([r.ok, r.status, r.dimmed, r.dim_error, r.app_stopped, r.stop_error, r.brightness_was, r.app_cpu_pct], [true, 'pending', false, DIM_ERROR, true, undefined, 120, 12.2]);
+  assert.equal(await held(f, r), false, 'the XHS is quiet, but the screen is as bright as before');
+  f.pass(3 * MIN); await f.w.verifyPlaybooks(f.now());
+  assert.deepEqual(f.episodes('phone.idle_power_save').map((e) => e.verify_status), ['still_failing']);
+  assert.equal(f.w.healScorecard(f.now()).healed_count, 0);
+});
+
+test('an XHS that cannot be ended leaves the screen dimmed all the same, and is not called healed while it works on', async (t) => {
+  const f = await world(t);
+  Object.assign(f.phone, { cpu: 12, refuses: { [SHELL.appStop]: PHONE_GONE } });
+  braked(f);
+  f.telemetry(EMPTYING);
+  const r = await f.run('phone.idle_power_save');
+  assert.deepEqual([r.ok, r.status, r.dimmed, r.dim_error, r.app_stopped, r.stop_error, f.phone.brightness], [true, 'pending', true, undefined, false, STOP_ERROR, 10]);
+  f.pass(3 * MIN);
+  assert.deepEqual((await f.w.healer.verifyDue()).map((v) => v.status), ['still_failing'], 'dark, but the XHS works on');
+  const lease = f.store.externalLease(REDMI, 'work');
+  assert.equal(await held(f, r), true, 'work that came in since may use it');
+  f.store.releaseExternal(lease);
+  assert.equal(await held(f, r), false);
+  f.phone.cpu = 1;
+  assert.equal(await held(f, r), true, 'it became quiet by itself');
+});
+
+test('power saving of which no step worked is a failure at once, with both reasons', async (t) => {
+  const f = await world(t);
+  Object.assign(f.phone, { cpu: 12, refuses: { [SHELL.dimBrightness]: NO_WRITE_SETTINGS, [SHELL.appStop]: PHONE_GONE } });
+  braked(f);
+  f.telemetry(EMPTYING);
+  const { episode_id, ...r } = await f.run('phone.idle_power_save');
+  assert.deepEqual(r, { ok: false, code: 'IDLE_POWER_SAVE_FAILED', status: 'failed', dim_error: DIM_ERROR, stop_error: STOP_ERROR, brightness_was: 120, app_stopped: false, app_cpu_pct: 12.2, tool: 'phone.idle_power_save', device_id: REDMI });
+  assert.deepEqual([f.phone.brightness, f.phone.cpu, f.device().owner], [120, 12, null], 'and its lease is given back');
+  // The brightness alone, with no XHS to end, is all there was to do.
+  f.phone.cpu = 0;
+  const alone = await f.run('phone.idle_power_save', { serial: SERIAL }, 'POWER_DISCHARGING');
+  assert.deepEqual([alone.ok, alone.code, alone.dim_error, 'stop_error' in alone, touched(f, /force-stop/).length], [false, 'IDLE_POWER_SAVE_FAILED', DIM_ERROR, false, 1]);
+  assert.deepEqual(f.episodes('phone.idle_power_save').map((e) => [e.verify_status, JSON.parse(e.verify_detail_json).reason]), [['still_failing', 'tool_failed'], ['still_failing', 'tool_failed']]);
 });
 
 test('a USB link that drops three times in half an hour is marked: its port and charge switch are left alone', async (t) => {
@@ -498,6 +555,8 @@ test('the new commands are allowed word for word, for one phone', () => {
     assert.deepEqual(assertAdb(SERIAL, ['shell', SHELL[name]]), ['-s', SERIAL, 'shell', SHELL[name]]);
     assert.throws(() => assertAdb('', ['shell', SHELL[name]]), { code: 'RED_LINE_ADB_SERIAL' });
   }
-  for (const line of ['svc wifi disable', 'settings put system screen_brightness 255', 'settings put system screen_off_timeout 1000', 'settings put global airplane_mode_on 1', 'dumpsys wifi; reboot', 'svc power shutdown'])
+  // These two as root only; red_lines.js says why.
+  assert.deepEqual([SHELL.wifiEnable, SHELL.dimBrightness], ["su -c 'svc wifi enable'", "su -c 'settings put system screen_brightness 10'"]);
+  for (const line of ['svc wifi enable', 'settings put system screen_brightness 10', "su -c 'svc wifi disable'", "su -c 'settings put system screen_brightness 255'", 'svc wifi disable', 'settings put system screen_brightness 255', 'settings put system screen_off_timeout 1000', 'settings put global airplane_mode_on 1', 'dumpsys wifi; reboot', 'svc power shutdown'])
     assert.throws(() => assertAdb(SERIAL, ['shell', line]), { code: 'RED_LINE_ADB_COMMAND' }, line);
 });
