@@ -10,6 +10,8 @@ const { Pacer } = require('../service/pacer');
 const { Scheduler } = require('../service/scheduler');
 const { pacedAccepts } = require('../service/worker');
 const { WebActivity } = require('../service/web_activity');
+const { PhoneWarmup } = require('../service/phone_warmup');
+const { readPowerBattery } = require('../service/fleet_roles');
 const { applyReroutes } = require('../service/activity_reroute');
 const { sharedExits } = require('../tools/watcher/phone_proxy');
 const planner = require('../tools/watcher/behavior_planner');
@@ -124,16 +126,208 @@ test('a process that stood still for longer than a lease isolates nobody, and a 
   assert.ok(store.devices().every((d) => !d.owner && d.quarantined), 'without a scheduler of its own the store trusts the clock');
 });
 
-test('a standby covers for a phone that stays away, not for one that comes back within three minutes', (t) => {
+test('a standby covers for a phone that stays away for ten minutes, and leaves once it has been back for thirty', (t) => {
   const f = fleet(t);
   f.store.setPresence(P1, false);
   assert.deepEqual(f.covers(), []);
-  f.clock.at += 2 * MIN;
+  f.clock.at += 9 * MIN;
   assert.deepEqual(f.covers(), []);
   f.clock.at += MIN;
   assert.deepEqual(f.covers(), [P4]);
   f.store.setPresence(P1, true);
+  assert.deepEqual(f.covers(), [P4], 'back for a moment is not back');
+  f.clock.at += 29 * MIN;
+  assert.deepEqual(f.covers(), [P4]);
+  f.clock.at += MIN;
   assert.deepEqual(f.covers(), []);
+});
+
+// The Redmi's loose charger: up to 30 disconnects a day, most of them for seconds.
+test('a loose plug that drops every few minutes brings no standby in, and does not send one away', (t) => {
+  const f = fleet(t);
+  const away = (gone, back) => { f.store.setPresence(P1, false); f.clock.at += gone * MIN; const seen = f.covers(); f.store.setPresence(P1, true); f.clock.at += back * MIN; return [seen, f.covers()]; };
+  for (let i = 0; i < 8; i++) assert.deepEqual(away(4, 2), [[], []], 'never ten minutes in a row');
+  assert.deepEqual(away(11, 5), [[P4], [P4]]);
+  for (let i = 0; i < 4; i++) assert.deepEqual(away(2, 20), [[P4], [P4]], 'never thirty minutes in a row');
+  f.clock.at += 10 * MIN;
+  assert.deepEqual(f.covers(), []);
+  // Other events of a busy phone in between change nothing about it.
+  f.store.setPresence(P1, false); f.clock.at += 10 * MIN;
+  for (let i = 0; i < 450; i++) f.store.event(null, 'lease.acquired', { device_id: P1, n: i });
+  assert.deepEqual(f.covers(), [P4]);
+});
+
+test('a brake, a fault and a phone out of service still bring the standby at once, and it leaves at once', (t) => {
+  const f = fleet(t);
+  const set = (sql) => f.store.db.prepare(`UPDATE devices SET ${sql} WHERE id=?`).run(P1);
+  for (const [out, back] of [["health='unavailable'", "health='ready'"], ['quarantined=1', 'quarantined=0'], ["faults='{\"xiaohongshu\":\"LOGIN_REQUIRED\"}'", "faults='{}'"]]) {
+    set(out);
+    assert.deepEqual(f.covers(), [P4], out);
+    set(back);
+    assert.deepEqual(f.covers(), [], back);
+  }
+});
+
+test('a phone whose plug went under a running item keeps its standby for half an hour after the repair', (t) => {
+  const f = fleet(t);
+  const lose = () => f.store.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(P1);
+  const repair = (extra) => { f.clock.at += 10 * MIN; f.store.db.prepare("UPDATE devices SET health='ready' WHERE id=?").run(P1); f.store.event(null, 'device.connection_verified', { device_id: P1, healthy: true, auto: 'ui_miss', ...extra }); f.clock.at += MIN; };
+  lose();
+  assert.deepEqual(f.covers(), [P4], 'out of service brings it in at once, as before');
+  repair({ usb_blip: true });
+  assert.deepEqual(f.covers(), [P4]);
+  f.clock.at += 28 * MIN;
+  assert.deepEqual(f.covers(), [P4]);
+  f.clock.at += MIN;
+  assert.deepEqual(f.covers(), []);
+  lose();
+  assert.deepEqual(f.covers(), [P4]);
+  repair({});
+  assert.deepEqual(f.covers(), [], 'a missed control on its screen says nothing about the plug');
+});
+
+test('a phone taken off USB on purpose brings no standby, not even in the half hour after it', (t) => {
+  const f = fleet(t);
+  f.store.db.exec('CREATE TABLE IF NOT EXISTS device_charge_hold(device_id TEXT PRIMARY KEY, reason TEXT, started INTEGER, until INTEGER, ended INTEGER, failed INTEGER DEFAULT 0)');
+  const hold = (started, until, ended) => f.store.db.prepare('INSERT OR REPLACE INTO device_charge_hold(device_id,reason,started,until,ended) VALUES (?,?,?,?,?)').run(P1, 'full', started, until, ended);
+  const from = f.clock.at;
+  hold(from, from + 2 * HOUR, null);
+  f.store.setPresence(P1, false);
+  f.clock.at += 2 * HOUR;
+  assert.deepEqual(f.covers(), []);
+  hold(from, from + 2 * HOUR, f.clock.at);
+  f.store.setPresence(P1, true);
+  f.clock.at += MIN;
+  assert.deepEqual(f.covers(), []);
+  // One that does not come back after its hold is away like any other.
+  f.clock.at += 3 * HOUR;
+  const again = f.clock.at;
+  hold(again, again + HOUR, null);
+  f.store.setPresence(P1, false);
+  f.clock.at += HOUR;
+  hold(again, again + HOUR, f.clock.at);
+  f.clock.at += 9 * MIN;
+  assert.deepEqual(f.covers(), []);
+  f.clock.at += MIN;
+  assert.deepEqual(f.covers(), [P4]);
+});
+
+// power-state.json as the watcher writes it, half an hour at a time. `states`: {phone: name of its power state}.
+function powered(t, options) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'power-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const f = fleet(t, options);
+  f.pacer.standbyFile = path.join(dir, 'standby.json');
+  const entries = (states = {}) => Object.fromEntries(Object.entries(states).map(([id, state]) => [id, { state, since: f.clock.at, expires_at: f.clock.at + 30 * MIN }]));
+  const say = (battery, { cover = battery, flapping } = {}) => fs.writeFileSync(path.join(dir, 'power-state.json'), JSON.stringify({ version: 1, battery: entries(battery), cover: entries(cover), flapping: entries(flapping) }));
+  // Which of these phones the queue would give a read of this priority.
+  const takes = (priority, ids = FIVE) => ids.filter((id) => f.pacer.ready(id) && pacedAccepts(f.pacer)(id, { operation: 'profile.posts', priority }));
+  return { ...f, say, takes };
+}
+
+test('a phone at 25 % keeps campaign work only, its other work goes to the healthy ones, and a standby comes in', (t) => {
+  const f = powered(t);
+  f.say({ [P1]: 'LOW_BATTERY_SHED' });
+  for (const priority of ['background', 'normal']) assert.deepEqual(f.takes(priority), [P2, P3, P4], priority);
+  assert.deepEqual(f.takes('campaign'), [P1, P2, P3, P4]);
+  assert.deepEqual(f.covers(), [P4]);
+  assert.equal(f.pacer.view(P4).promoted_reason, 'peer_low_battery:' + P1);
+  assert.deepEqual([f.pacer.view(P1).state, f.pacer.view(P1).battery_state], ['ready', 'LOW_BATTERY_SHED'], 'and it says why');
+  // The real queue: an ordinary read waits rather than going to it, a campaign read does not.
+  f.read({ priority: 'normal' });
+  assert.equal(f.claim([P1]), null);
+  assert.equal(f.claim([P2]).device_id, P2);
+  f.read({ priority: 'campaign' });
+  assert.equal(f.claim([P1]).device_id, P1);
+});
+
+test('a phone at 15 % takes nothing at all, not even a campaign read, an approved follow or browsing', (t) => {
+  const f = powered(t);
+  const activity = new WebActivity(f.store, new Map(FIVE.map((id) => [id, { activity: async () => ({}) }])), { pacer: f.pacer, plan: { devices: {} }, phoneActivity: true });
+  activity.due = () => 'an approved follow';
+  const warmup = new PhoneWarmup(f.store, {}, { browse: async () => {}, pacer: f.pacer });
+  const does = (id) => [activity.phoneJob(id, f.clock.at), warmup.inSession(id, { manual: 1 }, f.clock.at)];
+  assert.deepEqual(does(P1), ['an approved follow', true]);
+  f.say({ [P1]: 'CRITICAL_BATTERY_PARK' });
+  for (const priority of ['background', 'normal', 'campaign']) {
+    assert.equal(f.takes(priority).includes(P1), false, priority);
+    assert.equal(f.pacer.excludes(P1, 'profile.posts', f.clock.at, { priority, pinned: true }), true, priority);
+  }
+  const seen = f.pacer.view(P1);
+  assert.deepEqual([seen.state, seen.reason, seen.battery_state], ['rest', 'CRITICAL_BATTERY_PARK', 'CRITICAL_BATTERY_PARK']);
+  assert.deepEqual(does(P1), [null, false]);
+  f.read({ priority: 'campaign', routing: { device_ids: [P1] } });
+  assert.equal(f.claim([P1]), null);
+  assert.deepEqual(f.covers(), [P4]);
+  // At 25 % it still does its approved work, and no longer browses to pass the time.
+  f.say({ [P1]: 'LOW_BATTERY_SHED' });
+  assert.deepEqual(does(P1), ['an approved follow', false]);
+});
+
+test('a phone that charges or is back above the mark works again at once, while its standby stays for half an hour', (t) => {
+  const f = powered(t);
+  f.read({ priority: 'normal', routing: { device_ids: [P1] } });
+  for (const state of ['LOW_BATTERY_SHED', 'CRITICAL_BATTERY_PARK']) {
+    f.say({ [P1]: state });
+    assert.equal(f.claim([P1]), null, state);
+  }
+  // The watcher took the entry out: same second, same read.
+  f.say({}, { cover: { [P1]: 'CRITICAL_BATTERY_PARK' } });
+  assert.deepEqual([f.pacer.view(P1).state, 'battery_state' in f.pacer.view(P1)], ['ready', false]);
+  assert.equal(f.claim([P1]).device_id, P1);
+  assert.deepEqual(f.covers(), [P4]);
+  f.clock.at += 30 * MIN;
+  assert.deepEqual(f.covers(), []);
+  // A watcher that stopped renews nothing: the phone is not held for good.
+  f.say({ [P2]: 'CRITICAL_BATTERY_PARK' });
+  assert.equal(f.takes('normal').includes(P2), false);
+  f.clock.at += 30 * MIN;
+  assert.equal(f.takes('normal').includes(P2), true);
+});
+
+test('a bad charger, a loose plug or no file at all changes nothing for a phone', (t) => {
+  const f = powered(t);
+  const all = () => ['background', 'normal', 'campaign'].map((priority) => f.takes(priority));
+  const before = [all(), FIVE.map((id) => f.pacer.view(id)), f.covers()];
+  f.say({ [P1]: 'NORMAL', [P2]: 'POWER_DEGRADED', [P3]: 'USB_FLAPPING' }, { cover: {}, flapping: { [P1]: 'USB_FLAPPING' } });
+  assert.deepEqual([all(), FIVE.map((id) => f.pacer.view(id)), f.covers()], before);
+  f.say({}, { flapping: { [P1]: 'USB_FLAPPING', [P2]: 'USB_FLAPPING' } });
+  assert.deepEqual([all(), FIVE.map((id) => f.pacer.view(id)), f.covers()], before);
+  f.pacer.standbyFile = null;
+  assert.deepEqual(all(), before[0]);
+  assert.deepEqual([readPowerBattery(null), readPowerBattery(path.join(os.tmpdir(), 'none', 'standby.json'))], [{}, {}]);
+});
+
+test('a standby that is nearly empty itself covers for nobody, and a brake still comes before the battery', (t) => {
+  const f = powered(t);
+  f.say({ [P1]: 'CRITICAL_BATTERY_PARK', [P4]: 'LOW_BATTERY_SHED' });
+  assert.deepEqual(f.covers(), [P5]);
+  f.pacer.finished(P1, 'VERIFICATION_REQUIRED', f.clock.at, 'profile.posts');
+  const until = f.pacer.view(P1).brake_until;
+  assert.deepEqual([f.pacer.view(P1).state, f.pacer.view(P1).reason], ['brake', 'VERIFICATION_REQUIRED']);
+  f.say({});
+  assert.deepEqual([f.pacer.view(P1).state, f.pacer.view(P1).brake_until], ['brake', until], 'charging ends no brake');
+});
+
+test('a parked phone leaves its exit free for a standby, one that still works does not', (t) => {
+  const relay = { host: 'relay.example.net', port: 1080 };
+  const f = powered(t, { config: { [P1]: relay, [P4]: relay } });
+  f.say({ [P1]: 'LOW_BATTERY_SHED' });
+  assert.deepEqual(f.covers(), [P5], 'it reads campaigns there');
+  f.say({ [P1]: 'CRITICAL_BATTERY_PARK' });
+  assert.deepEqual(f.covers(), [P4]);
+  f.say({}, { cover: { [P1]: 'CRITICAL_BATTERY_PARK' } });
+  assert.deepEqual(f.covers(), [P5], 'it works again');
+});
+
+test('a phone that is just back works again, so no standby joins it on its own exit', (t) => {
+  const relay = { host: 'relay.example.net', port: 1080 };
+  const f = fleet(t, { config: { [P1]: relay, [P4]: relay } });
+  f.store.setPresence(P1, false);
+  f.clock.at += 10 * MIN;
+  assert.deepEqual(f.covers(), [P4], 'nobody works there now');
+  f.store.setPresence(P1, true);
+  assert.deepEqual(f.covers(), [P5], 'two working phones never share an exit');
 });
 
 test('two standbys behind one relay never work side by side, and neither blocks the other while both wait', (t) => {

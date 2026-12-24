@@ -5,6 +5,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { heldUntil } = require('./charge_hold');
+const { shouldParkAll, shouldShedNonCampaign } = require('../tools/brain/phone_power_fsm');
 
 const MIN = 60000;
 const HOUR = 60 * MIN;
@@ -249,16 +250,22 @@ function computeWarmIn({
   };
 }
 
-function readStandbyDirective(file, now = Date.now()) {
+// Entries of a file under runtime/brain/ (tools/brain/directives.js) that have not expired.
+function readEntries(file, field, now) {
   if (!file) return {};
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-    const promoted = parsed && typeof parsed.promoted === 'object' ? parsed.promoted : {};
-    return Object.fromEntries(Object.entries(promoted).filter(([, e]) => e && Number(e.expires_at) > now));
+    const entries = parsed && typeof parsed[field] === 'object' ? parsed[field] : {};
+    return Object.fromEntries(Object.entries(entries).filter(([, e]) => e && Number(e.expires_at) > now));
   } catch {
     return {};
   }
 }
+const readStandbyDirective = (file, now = Date.now()) => readEntries(file, 'promoted', now);
+// What the watcher says of the phones' power, next to the standby file. `battery`: {device id: entry} of the phones
+// that are nearly empty now (LOW_BATTERY_SHED, CRITICAL_BATTERY_PARK); it takes an entry out as soon as that is over.
+const readPowerField = (standbyFile, field, now) => (standbyFile ? readEntries(path.join(path.dirname(standbyFile), 'power-state.json'), field, now) : {});
+const readPowerBattery = (standbyFile, now = Date.now()) => readPowerField(standbyFile, 'battery', now);
 
 function hasTable(db, name) {
   try {
@@ -268,25 +275,68 @@ function hasTable(db, name) {
   }
 }
 
-// adb loses a phone for a few seconds now and then: hub trouble took both at once on 11-20, 11-26 and
-// 12-15. A charge hold also takes a sleeping phone off USB on purpose. Neither calls for a standby.
-const AWAY_MS = 3 * MIN;
-function awayForNow(db, row, now) {
-  if (row.health !== 'disconnected') return false;
-  if (heldUntil(db, row.id, now)) return true;
-  const last = db.prepare("SELECT created FROM events WHERE json_extract(payload,'$.device_id')=? AND type='device.presence' ORDER BY seq DESC LIMIT 1").get(row.id);
-  return Boolean(last) && now - last.created < AWAY_MS;
+// A loose plug takes a phone off USB up to 30 times a day (the Redmi), and hub trouble took both at once on
+// 11-20, 11-26 and 12-15. With a standby coming and going each time nobody works in peace, so a phone counts
+// as gone once it has been away for ten minutes in a row, and as back once it has stayed for thirty.
+const standbyPromoteAwayMs = 10 * MIN;
+const standbyDemoteDwellMs = 30 * MIN;
+// A charge hold takes a sleeping phone off USB on purpose. That absence calls for no standby, also not after it.
+function chargeHoldOf(db, id) {
+  try { return db.prepare('SELECT started,ended FROM device_charge_hold WHERE device_id=?').get(id) || null; } catch { return null; }
+}
+// This phone's events, newest first, read in small pieces: the walk below mostly ends within half an hour.
+function* eventsBack(db, id, size = 200) {
+  const page = db.prepare("SELECT seq,type,created,json_extract(payload,'$.present') present,json_extract(payload,'$.usb_blip') usb_blip FROM events WHERE json_extract(payload,'$.device_id')=? AND seq<? ORDER BY seq DESC LIMIT ?");
+  for (let before = Number.MAX_SAFE_INTEGER; ;) {
+    const rows = page.all(id, before, size);
+    yield* rows;
+    if (rows.length < size) return;
+    before = rows.at(-1).seq;
+  }
+}
+// Looks back from now, one stretch of being there or away after the other. The first that lasted decides.
+function walkPresence(db, row, now) {
+  if (heldUntil(db, row.id, now)) return false;
+  const hold = chargeHoldOf(db, row.id);
+  let there = row.health !== 'disconnected';
+  let end = now;
+  let found = false;
+  for (const e of eventsBack(db, row.id)) {
+    if (there && end - e.created >= standbyDemoteDwellMs) return false;
+    // The plug went under a running item, and a repair brought the phone back ten minutes later at the soonest.
+    if (there && e.usb_blip) return true;
+    if (e.type !== 'device.presence' || Boolean(e.present) !== there) continue;
+    // What began in a hold counts from its end: a phone that did not come back then is away like any other.
+    const inHold = !there && hold?.ended && e.created >= hold.started && e.created <= hold.ended;
+    if (!there && end - (inHold ? hold.ended : e.created) >= standbyPromoteAwayMs) return true;
+    there = !there;
+    end = e.created;
+    found = true;
+  }
+  // Away, and no event tells since when.
+  return row.health === 'disconnected' && !found;
+}
+// The pacer asks for every phone at each claim; an answer that turns on minutes may be half a minute old.
+const walked = new WeakMap();
+function settledAway(db, row, now) {
+  if (!['ready', 'disconnected'].includes(row.health)) return false;
+  if (!walked.has(db)) walked.set(db, new Map());
+  const seen = walked.get(db).get(row.id);
+  if (seen && seen.health === row.health && now >= seen.at && now - seen.at < 30000) return seen.away;
+  const away = walkPresence(db, row, now);
+  walked.get(db).set(row.id, { health: row.health, at: now, away });
+  return away;
 }
 
-// Why another phone may have to take over for this one, or null.
-function peerDegradedReason(db, row, sharedPlatforms, now) {
+// What stops a phone now, or null. A short absence is none: its work waits for it.
+function stoppedReason(db, row, sharedPlatforms, now) {
   if (!row) return 'unavailable';
   if (row.quarantined) return 'quarantined';
   const faults = parseJson(row.faults, {});
   if (sharedPlatforms.some((p) => Boolean(faults?.[p])) || (!sharedPlatforms.length && Object.keys(faults || {}).length > 0)) {
     return 'faulted';
   }
-  if (row.health !== 'ready' && !awayForNow(db, row, now)) return 'unavailable';
+  if (row.health !== 'ready' && (row.health !== 'disconnected' || settledAway(db, row, now))) return 'unavailable';
   if (hasTable(db, 'device_pacing')) {
     const p = db.prepare('SELECT brake_until, stopped_day FROM device_pacing WHERE device_id=?').get(row.id);
     if (p) {
@@ -299,6 +349,15 @@ function peerDegradedReason(db, row, sharedPlatforms, now) {
     if (m && m.mode === 'off' && (m.until === null || Number(m.until) > now)) return 'mode_off';
   }
   return null;
+}
+
+// Why another phone may have to take over for this one, or null: it is stopped, or it works and cannot be
+// relied on yet (just back from a long absence, or its battery is nearly empty).
+function peerDegradedReason(db, row, sharedPlatforms, now, nearlyEmpty = () => false) {
+  const stopped = stoppedReason(db, row, sharedPlatforms, now);
+  if (stopped) return stopped;
+  if (settledAway(db, row, now)) return 'unavailable';
+  return nearlyEmpty(row.id) ? 'low_battery' : null;
 }
 
 function evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig, now, standbyFile = null, sharedExits = () => [], asleep = () => false }) {
@@ -314,12 +373,17 @@ function evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig, now
   // each other out for good. `chosen`: standbys that go first.
   const exitGroups = sharedExits();
   const directives = readStandbyDirective(standbyFile, now);
+  const battery = readPowerBattery(standbyFile, now);
+  // A phone works again as soon as its battery entry is gone; its standby stays half an hour longer (`cover`).
+  const cover = readPowerField(standbyFile, 'cover', now);
+  const nearlyEmpty = (id) => shouldShedNonCampaign(battery[id]) || shouldShedNonCampaign(cover[id]);
   const sameExit = (a, b) => a !== b && exitGroups.some((group) => group.includes(a) && group.includes(b));
   const waits = (d) => configuredRole(profile, d.kind, d.id) === 'hot_standby' && !directives[d.id]
     && !configuredRoleConfig(profile, d.kind, d.id).standby_allow_idle_priorities.length;
   const exitTaken = (id, chosen) => chosen.some((other) => sameExit(id, other))
-    || allDevices.some((d) => sameExit(id, d.id) && !waits(d) && !peerDegradedReason(db, d, devicePlatforms(d), now));
-  const canCover = (row, chosen = []) => row.health === 'ready' && !asleep(row.id) && !peerDegradedReason(db, row, devicePlatforms(row), now) && !exitTaken(row.id, chosen);
+    || allDevices.some((d) => sameExit(id, d.id) && !waits(d) && !shouldParkAll(battery[d.id]) && !stoppedReason(db, d, devicePlatforms(d), now));
+  const canCover = (row, chosen = []) => row.health === 'ready' && !asleep(row.id) && !stoppedReason(db, row, devicePlatforms(row), now)
+    && !shouldShedNonCampaign(battery[row.id]) && !exitTaken(row.id, chosen);
 
   // A standby that is itself braked, faulted, quarantined, unavailable or asleep cannot cover peers.
   if (selfRow && !canCover(selfRow)) {
@@ -362,7 +426,7 @@ function evaluateStandbyPromotion({ db, profile, deviceId, kind, roleConfig, now
   const degraded = [];
   for (const peer of activePeers) {
     const shared = devicePlatforms(peer).filter((p) => selfPlats.includes(p));
-    const why = peerDegradedReason(db, peer, shared, now);
+    const why = peerDegradedReason(db, peer, shared, now, nearlyEmpty);
     if (why) degraded.push({ id: peer.id, reason: why });
     else healthy.push(peer.id);
   }
@@ -516,9 +580,13 @@ module.exports = {
   scaleCap,
   computeWarmIn,
   readStandbyDirective,
+  readPowerBattery,
   evaluateStandbyPromotion,
   resolveRoleStatus,
   listConfiguredStandbys,
   defaultStandbyFile,
+  settledAway,
+  standbyPromoteAwayMs,
+  standbyDemoteDwellMs,
 };
 

@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { SHELL, exitCommand, assertTap, TAP_REFUSED, refuse } = require('./red_lines');
 const { assertWritable } = require('./live_guard');
+const { phonePower } = require('./directives');
+const { isFlapping, isFlappingOrSagged } = require('./phone_power_fsm');
 const { expectedExit } = require('../watcher/phone_proxy');
 const { staysAwake } = require('../watcher/device_telemetry');
 const { loadPortMap, findUhubctl, OFFLINE_MS, EVENT: USB_EVENT } = require('../../service/usb_power');
@@ -108,6 +110,8 @@ const usbCycle = {
     const device = phoneBySerial(ctx, serial);
     const { ports, reason } = loadPortMap(ctx.env.UHUBCTL_MAP_FILE);
     if (reason) return reason;
+    // Its plug is loose: switching the port off and on is one more drop, and mends nothing.
+    if (isFlapping(phonePower(ctx, device.id))) return 'USB_FLAPPING';
     if (!ports[serial]) return 'USB_PORT_UNMAPPED';
     if (!ctx.findUhubctl(ctx.env)) return 'UHUBCTL_NOT_INSTALLED';
     const since = ctx.offlineSince(device.id);
@@ -217,9 +221,11 @@ const proxyRestart = {
 
 // With charging off Android sees no cable, so a phone whose screen is not set to stay on goes dark, and
 // with a PIN it locks (OPPO 12-23: off at 17:56 KST, locked from 19:02). Heat is worth that, a full
-// battery is not. null = leave the charger as it is.
-function chargeWanted({ level, temp_c, suspended, stays_awake }) {
-  if (temp_c >= BATTERY_RULES.pause_c || (stays_awake && level >= BATTERY_RULES.stop_pct)) return suspended ? null : 'stop';
+// battery is not. null = leave the charger as it is. A charger that is loose (`flapping`) or gives next to
+// nothing (`vbus_sag`) is not switched off either: nobody knows when it charges again.
+function chargeWanted({ level, temp_c, suspended, stays_awake, flapping = false, vbus_sag = false }) {
+  const spare = !flapping && !vbus_sag && level >= BATTERY_RULES.start_pct;
+  if (temp_c >= BATTERY_RULES.pause_c || (spare && stays_awake && level >= BATTERY_RULES.stop_pct)) return suspended ? null : 'stop';
   return suspended && temp_c <= BATTERY_RULES.resume_c && (!stays_awake || level <= BATTERY_RULES.start_pct) ? 'start' : null;
 }
 async function readBattery(ctx, serial) {
@@ -229,13 +235,15 @@ async function readBattery(ctx, serial) {
   const stays_awake = staysAwake(await ctx.adb(serial, ['shell', SHELL.screenTimeout]));
   return { level, temp_c: temp / 10, suspended: node === 1, status: lines[3] || null, stays_awake };
 }
+// One flag stands for both kinds of a charger that cannot be relied on; the watcher's power entry says which.
+const chargeFor = (ctx, id, battery) => chargeWanted({ ...battery, vbus_sag: isFlappingOrSagged(phonePower(ctx, id)) });
 const thermalGuard = {
   params: { serial: 'serial' }, device: (a, ctx) => phoneBySerial(ctx, a.serial).id, max: 24, per_ms: DAY,
   check: ({ serial }, ctx) => (phoneBySerial(ctx, serial).health === 'disconnected' ? 'PHONE_DISCONNECTED' : null),
   async run({ serial }, ctx) {
     const { id } = phoneBySerial(ctx, serial);
     const battery = await readBattery(ctx, serial);
-    const charge = chargeWanted(battery);
+    const charge = chargeFor(ctx, id, battery);
     let work = null;
     if (battery.temp_c >= BATTERY_RULES.pause_c) work = await ctx.guard?.restAtLeast(id, BATTERY_RULES.pause_min, ['THERMAL'], ctx.now());
     else if (battery.temp_c <= BATTERY_RULES.resume_c) work = await ctx.guard?.liftOwn(id, 'THERMAL', ctx.now());
@@ -244,12 +252,13 @@ const thermalGuard = {
       if ((await readBattery(ctx, serial)).suspended !== (charge === 'stop')) return fail('CHARGE_SWITCH_REFUSED', battery);
     }
     if (battery.temp_c >= BATTERY_RULES.pause_c && !work?.ok) return fail(work?.code || 'GUARD_UNAVAILABLE', battery);
+    if (charge === null && !work?.changed) return { ok: true, noop: true, ...battery, charge: null, work: null };
     return { ok: true, ...battery, charge, work: work?.changed || null };
   },
   // The switch alone proves nothing: with it off the OPPO went on running on USB power and stayed at 100% (12-23).
   async verify({ serial }, ctx, { last }) {
     const battery = await readBattery(ctx, serial);
-    if (chargeWanted(battery) !== null) return false;
+    if (chargeFor(ctx, phoneBySerial(ctx, serial).id, battery) !== null) return false;
     const same = battery.temp_c >= BATTERY_RULES.pause_c || (battery.stays_awake && battery.level >= BATTERY_RULES.still_full_pct && battery.status !== 'Discharging');
     return !same || (last ? false : null);
   },
@@ -265,5 +274,5 @@ module.exports = {
     'phone.proxy_restart_and_verify': proxyRestart,
     'phone.thermal_charge_guard': thermalGuard,
   },
-  BATTERY_RULES, findUhubctl, proxyHealthy, chargeWanted, withPhone, sameFailureSince, deviceById, phoneBySerial, has,
+  BATTERY_RULES, findUhubctl, proxyHealthy, chargeWanted, withPhone, inUse, sameFailureSince, deviceById, phoneBySerial, has,
 };

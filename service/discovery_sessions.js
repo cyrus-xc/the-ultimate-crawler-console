@@ -56,7 +56,7 @@ class DiscoverySessions {
   const operationSignal=seconds===null||budget?s.controller.signal:AbortSignal.any([s.controller.signal,AbortSignal.timeout(seconds*1000)]),guard=()=>{this.guard(s);if(this.now()>=operationDeadline||operationSignal.aborted)throw fail('DISCOVERY_OPERATION_EXPIRED');};const values=[],claim={session_id:s.id,device_id:s.device_id,lease:s.lease,target,payload:{platform:'xiaohongshu',operation,params,limits:{max_pages:maxPages,execution_timeout_seconds:Math.max(1,Math.ceil((until-this.now())/1000))},cache:{mode:'refresh'},continuation:{mode:'automatic'}}};
   const context={discovery:s.kind==='web'?undefined:s.navigation,claim,resume:{seen_ids:[],binding:s.id,cursor:null},signal:operationSignal,guard,input:async fn=>{guard();return fn();},commit:page=>{guard();for(const item of page.items||[]){const archived=persistResult(this.store.rawEvidence,claim,item.value);values.push({...item.value,archived_data:archived.data});}},waitForDecision:async()=>{this.guard(s);return budget&&this.now()>=until?'stop':'continue';}};
   this.pacer?.started(s.device_id,operation,this.now());
-  try{await s.adapter.execute(context);guard();this.pacer?.finished(s.device_id,null,this.now(),operation);return values;}catch(error){this.pacer?.finished(s.device_id,error.code||null,this.now(),operation);if(/^[A-Z][A-Z0-9_]{0,100}$/.test(error.code||''))error.status=error.status||409;
+  try{await s.adapter.execute(context);guard();this.pacer?.finished(s.device_id,null,this.now(),operation);return values;}catch(error){s.navigation.profileOpenedUid=null;this.pacer?.finished(s.device_id,error.code||null,this.now(),operation);if(/^[A-Z][A-Z0-9_]{0,100}$/.test(error.code||''))error.status=error.status||409;
    if(error.diagnostics){const d=error.diagnostics;error.discovery_diagnostics={operation,exception_type:typeof d.exception_type==='string'&&/^[A-Za-z_]+$/.test(d.exception_type)?d.exception_type:null,stage:['configuration','attachment','capture'].includes(d.stage)?d.stage:null,selected_note_type:s.navigation.card?._raw?.noteCard?.type??null,expected_path:d.expected_path??null,expected_method:d.expected_method??null,events:Object.fromEntries(Object.entries(d.events||{}).filter(([k,v])=>/^[a-z_]+$/.test(k)&&Number.isFinite(v))),observed_requests:(d.observed_requests||[]).slice(0,20).map(r=>({path:typeof r.path==='string'?r.path.split('?')[0]:null,host:typeof r.host==='string'&&/^[a-zA-Z0-9.-]+$/.test(r.host)?r.host:null,method:['GET','POST','PUT','HEAD'].includes(r.method)?r.method:null,status:r.status??null,response_shape:r.response_shape??null,target_id_paths:r.target_id_paths??[],query_names:(r.query_names||[]).filter(k=>typeof k==='string'&&/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(k)),note_id_query_matches:r.note_id_query_matches===true,response_note_identity_matches:r.response_note_identity_matches===true,requested_page_match:r.requested_page_match===true,target_match_without_pagination:r.target_match_without_pagination===true}))};}
    if(s.navigation.trace?.length)error.discovery_diagnostics={...(error.discovery_diagnostics||{operation}),navigation_trace:s.navigation.trace.slice(-20)};
    const d=error.discovery_diagnostics||{};
@@ -80,6 +80,8 @@ class DiscoverySessions {
   let target=s.query.mode==='count'?s.query.count:20,reason='page_limit',complete=false,endObserved=false;
   for(let batch=0;batch<50;batch++){
    const values=await this.run(s,'profile.posts',{user_id:s.query.user_id},{max_items:target,native_request:{...(s.kind==='web'?{kind:'profile',id:s.query.user_id,...(s.query.profile_end_policy?{profile_end_policy:s.query.profile_end_policy}:{})}:{}),target,seconds:90,comments:false}});
+   // The phone shows this profile now: the next batch reads on from there instead of sending its link again.
+   if(s.kind==='android')s.navigation.profileOpenedUid=s.query.user_id;
    let end=false,newCount=0;
    for(const value of values){const data=value.data||{},raw=data.raw||{},archived=value.archived_data,ref=archived.raw_ref||archived.response_ref;
     if(ref&&!s.raw_refs.some(prior=>prior.observation_id===ref.observation_id&&prior.pointer===ref.pointer))s.raw_refs.push(ref);
@@ -200,9 +202,17 @@ class DiscoverySessions {
   try{const result=await s.work;await this.release(s);s.state='completed';return s.result={session_id:id,state:'completed',details:result.details,...(returnPartial?{failures:result.failures}:{}),released:true};}
   catch(error){s.failure=error;await this.release(s).catch(()=>{});throw error;}
  }
+ // One Back off the profile this session read, so that the next link to it opens the page anew instead of finding it open.
+ // Not after a failure (run clears the mark then): the screen is unknown, and a warning on it stays for a person to see.
+ async leaveProfile(s){
+  if(s.kind!=='android'||!s.navigation.profileOpenedUid||typeof this.gateway?.execute!=='function')return;
+  const device=this.store.devices().find(d=>d.id===s.device_id);
+  if(!device?.serial||device.quarantined||device.health!=='ready')return;
+  try{this.store.assertLease(s.lease,{externalOnly:true});await this.gateway.execute(s.lease,{serial:device.serial,args:['shell','input','keyevent','4']});}catch{}
+ }
  async release(s){
   if(s.releasing)return s.releasing;
-  s.controller.abort(fail('DISCOVERY_SESSION_CLOSED'));s.releasing=(async()=>{clearInterval(s.timer);try{await this.gateway?.drain(s.lease);if(s.kind==='web')await s.adapter.close?.();await this.gateway?.drain(s.lease);this.store.releaseExternal(s.lease);this.gateway?.forgetReleased?.(s.lease);s.state='released';s.cards.clear();s.probes.clear();s.dates.clear();s.navigation={};s.returned=s.returned?.map(({_raw,...c})=>c);const retention=setTimeout(()=>this.sessions.delete(s.id),300000);retention.unref();}
+  s.controller.abort(fail('DISCOVERY_SESSION_CLOSED'));s.releasing=(async()=>{clearInterval(s.timer);try{await this.gateway?.drain(s.lease);await this.leaveProfile(s);if(s.kind==='web')await s.adapter.close?.();await this.gateway?.drain(s.lease);this.store.releaseExternal(s.lease);this.gateway?.forgetReleased?.(s.lease);s.state='released';s.cards.clear();s.probes.clear();s.dates.clear();s.navigation={};s.returned=s.returned?.map(({_raw,...c})=>c);const retention=setTimeout(()=>this.sessions.delete(s.id),300000);retention.unref();}
    catch(error){this.store.quarantine(s.device_id,'DISCOVERY_CLEANUP_FAILED');s.state='cleanup_failed';throw error;}})();return s.releasing;
  }
  async cancel(id,scope='pipeline',reason=fail('STOP_REQUESTED')){const s=this.get(id,scope);if(s.state==='completed'||s.state==='released')return {session_id:id,released:true};s.controller.abort(reason);let timer;try{await Promise.race([s.work?.catch(()=>{}),new Promise((_,reject)=>{timer=setTimeout(()=>reject(fail('DISCOVERY_STOP_TIMEOUT')),10000);})]);}catch(error){clearInterval(s.timer);this.store.quarantine(s.device_id,'DISCOVERY_STOP_TIMEOUT');s.state='cleanup_failed';throw error;}finally{clearTimeout(timer);}await this.release(s);return {session_id:id,released:true};}

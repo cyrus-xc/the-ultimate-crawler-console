@@ -1,13 +1,12 @@
 'use strict';
 // Playbooks that do not touch a phone's screen: a web session, a rest, and three directive files
-// under runtime/brain/ that others read and that all expire by themselves:
+// under runtime/brain/ that others read and that all expire by themselves (directives.js):
 //   standby.json       which standby covers for which phone      (service/pacer.js, config)
 //   reroute.json       whose follows may move, and where to      (service/activity_reroute.js)
 //   backpressure.json  which platform a collector should leave   (Loop 1 collectors)
-const fs = require('node:fs');
-const path = require('node:path');
-const { assertDirective } = require('./red_lines');
-const { assertWritable } = require('./live_guard');
+const { readDirective, writeDirective, readPower } = require('./directives');
+const { shouldParkAll, shouldShedNonCampaign } = require('./phone_power_fsm');
+const { settledAway } = require('../../service/fleet_roles');
 const { localDay, BAD_ACCOUNT_AUTH } = require('../watcher/common');
 const { has, deviceById, sameFailureSince } = require('./playbook_phone');
 const { detectProxyCollisions } = require('../watcher/phone_proxy');
@@ -24,24 +23,6 @@ const XHS = 'xiaohongshu';
 const parse = (text, fallback) => { try { return JSON.parse(text) ?? fallback; } catch { return fallback; } };
 const fail = (code, extra = {}) => ({ ok: false, code, ...extra });
 
-// ---- directive files: {"version":1,"<field>":{"<key>":{…,"expires_at":ms}}} ----
-const fileOf = (ctx, name) => path.join(ctx.runtime, 'brain', name + '.json');
-function readDirective(ctx, name, field) {
-  let entries = {};
-  try { entries = parse(fs.readFileSync(fileOf(ctx, name), 'utf8'), {})[field] || {}; } catch { /* none yet */ }
-  return Object.fromEntries(Object.entries(entries).filter(([, e]) => e?.expires_at > ctx.now()));
-}
-function writeDirective(ctx, name, field, key, entry) {
-  assertDirective(entry);
-  const entries = readDirective(ctx, name, field);
-  if (entry) entries[key] = entry; else delete entries[key];
-  const file = fileOf(ctx, name);
-  assertWritable(file);
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file + '.tmp', JSON.stringify({ version: 1, updated_at: ctx.now(), [field]: entries }, null, 1) + '\n', { mode: 0o600 });
-  fs.renameSync(file + '.tmp', file);
-}
-
 // ---- who can work ----
 const pacingOf = (ctx, id) => (has(ctx.db, 'device_pacing') ? ctx.db.prepare('SELECT brake_until,stopped_day,reason FROM device_pacing WHERE device_id=?').get(id) : null) || {};
 // Out for longer than the next self-fix: a brake, a platform fault, a quarantine or a stopped day.
@@ -53,10 +34,17 @@ function outReason(ctx, d) {
   if (p.brake_until > now) return 'BRAKED';
   return p.stopped_day === localDay(now) ? 'STOPPED_TODAY' : null;
 }
+// Why a standby may cover for this phone: it is out, or it cannot be relied on. Its USB link has been gone for ten
+// minutes and is not yet back for thirty, or its battery is nearly empty. Its follows stay with it in those cases.
+function coverReason(ctx, d) {
+  return outReason(ctx, d) || (settledAway(ctx.db, d, ctx.now()) ? 'DISCONNECTED' : null)
+    || (['battery', 'cover'].some((field) => shouldShedNonCampaign(readPower(ctx, field)[d.id])) ? 'LOW_BATTERY' : null);
+}
 function notReady(ctx, d) {
   const out = outReason(ctx, d);
   if (out) return out;
   if (d.health !== 'ready') return 'UNAVAILABLE';
+  if (shouldParkAll(readPower(ctx, 'battery')[d.id])) return 'BATTERY_PARKED';
   const mode = has(ctx.db, 'device_modes') ? ctx.db.prepare('SELECT mode,until FROM device_modes WHERE device_id=?').get(d.id) : null;
   return mode?.mode === 'off' && (mode.until === null || mode.until > ctx.now()) ? 'MODE_OFF' : null;
 }
@@ -118,9 +106,10 @@ const promote = {
   params: { standby_id: 'phone', for_device_id: 'phone', reason: 'code' }, device: (a) => a.for_device_id, max: 4, per_ms: DAY,
   check({ standby_id, for_device_id }, ctx) {
     if (standby_id === for_device_id || !ctx.standbys().includes(standby_id)) return 'NOT_A_STANDBY';
-    if (notReady(ctx, deviceById(ctx, standby_id))) return 'STANDBY_NOT_READY';
+    // The service lets no nearly empty standby cover (fleet_roles.js): the next one is asked instead.
+    if (notReady(ctx, deviceById(ctx, standby_id)) || shouldShedNonCampaign(readPower(ctx, 'battery')[standby_id])) return 'STANDBY_NOT_READY';
     if (!standbyProxySafe(ctx, standby_id, for_device_id)) return 'PROXY_IP_COLLISION';
-    return outReason(ctx, deviceById(ctx, for_device_id)) ? null : 'COVER_NOT_NEEDED';
+    return coverReason(ctx, deviceById(ctx, for_device_id)) ? null : 'COVER_NOT_NEEDED';
   },
   async run({ standby_id, for_device_id, reason }, ctx) {
     const expires_at = ctx.now() + STANDBY_TTL;
@@ -170,8 +159,11 @@ const backpressure = {
   async run({ platform, pause_min, reason }, ctx) {
     const now = ctx.now();
     const expires_at = now + pause_min * MIN;
-    writeDirective(ctx, 'backpressure', 'platforms', platform, { pause_min, reason, ready_devices: 0, since: now, expires_at, until: new Date(expires_at).toISOString() });
-    return { ok: true, expires_at };
+    // The same wait, asked for again while it lasts, only gets a later end: nothing new was done.
+    const before = readDirective(ctx, 'backpressure', 'platforms')[platform];
+    const again = before?.reason === reason;
+    writeDirective(ctx, 'backpressure', 'platforms', platform, { pause_min, reason, ready_devices: 0, since: again ? before.since : now, expires_at, until: new Date(expires_at).toISOString() });
+    return again ? { ok: true, noop: true, refreshed: true, expires_at } : { ok: true, expires_at };
   },
   verify: ({ platform }, ctx, { result }) => ctx.now() >= result.expires_at || !!readDirective(ctx, 'backpressure', 'platforms')[platform],
 };
@@ -185,5 +177,5 @@ module.exports = {
     'fleet.reroute_or_park_activities': reroute,
     'fleet.apply_collector_backpressure': backpressure,
   },
-  readDirective, outReason, notReady, devicesFor, serves, standbyProxySafe, XHS,
+  readDirective, outReason, coverReason, notReady, devicesFor, serves, standbyProxySafe, XHS,
 };

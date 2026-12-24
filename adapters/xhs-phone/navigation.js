@@ -67,6 +67,8 @@ function knownOplusWarning(nodes){
 // Dialogs with one known, harmless dismissal. Never accept an update/install/permission grant.
 const LATER=/^(?:稍后再说|以后再说|暂不更新|暂不升级|暂不开启|不再提示|下次再说|不用了|跳过|残忍拒绝|Not now|No thanks|No, thanks|Don't show again|Maybe later|Later|Skip|Dismiss|나중에|다시 보지 않기|건너뛰기)$/i;
 const NOTICE_OK=/^(?:知道了|我知道了|好的|Got it|OK|Ok|확인|알겠어요)$/;
+// The words of an offer to update the App, in both builds. Its "later" is tapped, the offer itself never.
+const UPDATE_OFFER=/^(?:免流量升级|发现新版本|版本更新|立即升级|立即更新|立即安装|Free upgrade|New version(?:\b.{0,60})?|(?:Install|Update|Upgrade) now)$/i;
 const NOTIF_PROMPT_RE=/Turn on personalized notifications|when people you follow post new content|开启(?:消息)?通知|打开(?:消息)?推送|接收(?:更新|直播)?通知/i;
 const NOTIF_DISMISS_RE=/^(?:Don't show again|Not now|No thanks|Cancel|Later|暂不开启|暂不|以后再说|稍后再说|不再提示|取消|关闭|不用了)$/i;
 function isFeedScreen(own){return own.filter(n=>FEED_CARD.test(String(n['content-desc']||label(n)))).length>=2;}
@@ -86,7 +88,7 @@ const KNOWN_DIALOGS=[
   dismiss:n=>n.package==='com.oplus.battery'&&label(n)==='取消'&&n.class==='android.widget.Button'},
  {id:'xhs_update_prompt',
   match:nodes=>{const own=nodes.filter(n=>n.package==='com.xingin.xhs');
-   return own.some(n=>/^(?:免流量升级|发现新版本|版本更新|立即升级|立即更新|立即安装)$/.test(label(n)))&&own.some(n=>LATER.test(label(n)));},
+   return own.some(n=>UPDATE_OFFER.test(label(n)))&&own.some(n=>LATER.test(label(n)))&&!hasAuthOrRiskNode(own);},
   dismiss:n=>n.package==='com.xingin.xhs'&&LATER.test(label(n))},
  // Post-follow / feature notification sheet ("Turn on personalized notifications... | Don't show again | Turn on").
  // Dismiss strictly through the negative/later control; never tap "Turn on" or "开启".
@@ -119,7 +121,7 @@ function overlayIn(nodes){
  if(riskOrAuth)return null;
  const harmlessEn=own.find(n=>/^(?:Got it|Not now|Don't show again|Maybe later|Skip)$/i.test(label(n)));
  if(harmlessEn)return 'prompt:'+label(harmlessEn);
- const prompt=own.find(n=>/^(?:立即安装|立即升级|立即更新|去开启|允许|同意|我知道了|知道了|去设置|开启通知|去评分)$/.test(label(n)));
+ const prompt=own.find(n=>/^(?:立即安装|立即升级|立即更新|Free upgrade|(?:Install|Update|Upgrade) now|去开启|允许|同意|我知道了|知道了|去设置|开启通知|去评分)$/i.test(label(n)));
  return prompt?'prompt:'+label(prompt):null;
 }
 const fingerprint=nodes=>nodes.map(n=>label(n)).filter(Boolean).join('|');
@@ -149,6 +151,12 @@ class XhsNavigation {
       return res.nodes||await this.adb.ui();
     }
     return null;
+  }
+  // A popup may be hiding the control that was not found. The vision eye looks only at a screen that is none of the
+  // pages we know, and never at one with login, verification or risk wording.
+  async uncover(code,nodes){
+    if(hasAuthOrRiskNode(nodes)||!overlayIn(nodes)&&(isProfileUi(nodes)||isNoteUi(nodes)||isFeedScreen(nodes)))return null;
+    return this.tryVisionDismiss(code,nodes);
   }
   async ui(){
     await this.guard();let nodes=await this.adb.ui();
@@ -221,7 +229,15 @@ class XhsNavigation {
     const searchBox=ns=>ns.filter(n=>this.locator.matches('search.input',n,ns));
     const onSearchPage=ns=>{const box=searchBox(ns);if(box.length!==1)return null;const y=box[0].center[1],tol=Math.max(20,(box[0].height||40)/2);
       return ns.some(n=>['搜索','Search'].includes(n.text)&&n.center&&Math.abs(n.center[1]-y)<tol)?box:null;};
-    const inputMiss=ns=>{this.controlMiss('search.input',{code:'SEARCH_INPUT_UNAVAILABLE'},ns);failed('SEARCH_INPUT_UNAVAILABLE');};
+    // One look per search at what may cover the page; the search goes on only from its input box.
+    let looked=false;
+    const uncover=async(code,ns)=>{if(looked)return null;looked=true;return this.uncover(code,ns);};
+    const inputMiss=async ns=>{
+      this.controlMiss('search.input',{code:'SEARCH_INPUT_UNAVAILABLE'},ns);
+      const clear=await uncover('SEARCH_INPUT_UNAVAILABLE',ns);
+      if(clear&&onSearchPage(clear))return clear;
+      failed('SEARCH_INPUT_UNAVAILABLE');
+    };
     let edits=onSearchPage(nodes)||[];
     if(!edits.length){
       let search;
@@ -247,30 +263,33 @@ class XhsNavigation {
         // A profile's own notes search is not an entry: go Back past it.
         if(depth===4||onHome||hasSearchLabel){
           this.controlMiss?.('search.open',{code:'SEARCH_CONTROL_UNAVAILABLE'},nodes);
-          failed('SEARCH_CONTROL_UNAVAILABLE');
+          const clear=await uncover('SEARCH_CONTROL_UNAVAILABLE',nodes);
+          if(!clear)failed('SEARCH_CONTROL_UNAVAILABLE');
+          nodes=clear;if(onSearchPage(nodes))break;
+          retriedHome=false;depth=-1;continue;
         }
         await this.shell('input','keyevent','4');await this.adb.wait(350);nodes=await this.ui();
       }
-      for(let attempt=0;attempt<2;attempt++){
+      for(let attempt=0;search&&attempt<2;attempt++){
         await this.tap(search.node);await this.adb.wait(350);nodes=await this.ui();
         if(onSearchPage(nodes)){
           this.locator.locate('search.input',nodes);this.locator.confirm(search,'search_input_visible');break;
         }
         // An open filter sheet may consume the first click to dismiss itself.
         // Re-resolve the query from the new tree; never repeat stale coordinates.
-        if(attempt===1)inputMiss(nodes);
-        try{search=this.locator.locate('search.query',nodes);}catch{inputMiss(nodes);}
+        if(attempt===1){nodes=await inputMiss(nodes);break;}
+        try{search=this.locator.locate('search.query',nodes);}catch{nodes=await inputMiss(nodes);break;}
       }
     }
     choose(nodes,n=>searchBox(nodes).includes(n),'SEARCH_INPUT_UNAVAILABLE');
     await this.action(()=>this.writeClipboard(this.adb,keyword,{port:this.clipboardPort}));
     await this.shell('monkey','-p','com.xingin.xhs','-c','android.intent.category.LAUNCHER','1');
-    nodes=await this.ui();if(!onSearchPage(nodes))inputMiss(nodes);
+    nodes=await this.ui();if(!onSearchPage(nodes))nodes=await inputMiss(nodes);
     const inputCandidate=this.locator.locate('search.input',nodes),input=inputCandidate.node;
     await this.tap(input);await this.shell('input','keyevent','123');
     await this.shell('input','keyevent',...Array(Math.min(280,label(input).length+8)).fill('67'));
     await this.shell('input','keyevent','279');
-    nodes=await this.ui();const box=searchBox(nodes);if(box.length!==1)inputMiss(nodes);const actual=label(box[0]).replace(/^(?:搜索|Search),\s*/i,'');
+    nodes=await this.ui();let box=searchBox(nodes);if(box.length!==1)box=searchBox(await inputMiss(nodes));const actual=label(box[0]).replace(/^(?:搜索|Search),\s*/i,'');
     if(actual!==keyword)failed('SEARCH_INPUT_MISMATCH');
     this.locator.confirm(inputCandidate,'search_text_verified');
     if(submit)await this.submitSearch();
@@ -514,7 +533,14 @@ class XhsNavigation {
     await this.guard();
     if(!isProfileUi(await this.adb.ui()))failed('PROFILE_RESTORE_UNCONFIRMED');
   }
-
+  // One Back off an open profile, so that its link opens the page anew. XHS answers a link to
+  // the profile it already shows from its own cache, with no request. False: none was open.
+  async leaveProfile(){
+    if(!isProfileUi(await this.ui()))return false;
+    await this.back();return true;
+  }
+  // One pull down on the grid of an open profile: XHS asks for its first page again, no link needed.
+  async pullToRefresh(control={}){return this.swipe(-1,control);}
   async restoreProfile(userId){
     await this.openProfile(userId);
     for(let attempt=0;attempt<8;attempt++){
@@ -614,4 +640,4 @@ class XhsNavigation {
     return {nodes};
   }
 }
-module.exports={XhsNavigation,SORT_LABELS,label,choose,discoveryTitle,searchUserRows,gridNotes,isNoteUi,RED_ID,fansCount,overlayIn,RISK_WORDS};
+module.exports={XhsNavigation,SORT_LABELS,label,choose,discoveryTitle,searchUserRows,gridNotes,isNoteUi,isProfileUi,RED_ID,fansCount,overlayIn,RISK_WORDS};

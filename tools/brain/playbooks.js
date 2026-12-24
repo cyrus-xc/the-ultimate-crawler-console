@@ -4,6 +4,7 @@
 // checks 2 and 15 minutes later whether it held. No shell, no code change, and no way past the
 // red lines (red_lines.js).
 const { PLAYBOOKS: PHONE } = require('./playbook_phone');
+const { PLAYBOOKS: PHONE_POWER } = require('./playbook_phone_power');
 const { PLAYBOOKS: FLEET } = require('./playbook_fleet');
 const { SERIAL, safeLabel, assertAdb, assertServiceCall } = require('./red_lines');
 const { parseDismissBox } = require('../watcher/vision_triage');
@@ -12,7 +13,7 @@ const { PLATFORMS } = require('../../service/contract');
 const MIN = 60000;
 const FIRST_CHECK = 2 * MIN;
 const LAST_CHECK = 15 * MIN;
-const PLAYBOOKS = Object.freeze({ ...PHONE, ...FLEET });
+const PLAYBOOKS = Object.freeze({ ...PHONE, ...PHONE_POWER, ...FLEET });
 const CODE = /^[A-Z][A-Z0-9_]{2,63}$/;
 // The action never started, so there is no outcome to remember and no strike to give.
 const NOT_STARTED = new Set(['DEVICE_BUSY', 'SERVICE_UNREACHABLE', 'SERVICE_UNCONFIGURED', 'NOTHING_TO_RECYCLE']);
@@ -87,6 +88,8 @@ class PlaybookExecutor {
 
   settle(brain, { id, tool, device, result }) {
     const out = { ...result, status: result.ok ? 'pending' : result.red_line ? 'blocked' : 'failed', tool, device_id: device, episode_id: id };
+    // It looked, and there was nothing to do: no outcome to check later, and nothing that counts as healed.
+    if (result.ok && result.noop) { brain.withdraw(id); return { ...out, status: 'noop', episode_id: null }; }
     if (result.ok) brain.deferVerification(id, this.ctx.now() + FIRST_CHECK, { result });
     else if (NOT_STARTED.has(result.code)) { brain.withdraw(id); return { ...out, status: 'refused', episode_id: null }; }
     else if (result.red_line) brain.finalizeVerification(id, 'escalated', { reason: 'red_line', result }, { now: this.ctx.now() });

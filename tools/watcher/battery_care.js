@@ -10,6 +10,7 @@ const {LIMITS}=require('./device_telemetry');
 const {readTelemetry}=require('../../service/device_telemetry_view');
 const {holdMissing}=require('../../service/usb_power');
 const {BATTERY_RULES,chargeWanted}=require('../brain/playbook_phone');
+const {isFlapping}=require('../brain/phone_power_fsm');
 const {isQuietHours}=require('./feishu_policy');
 const {MIN,HOUR,DAY,nameOf}=require('./common');
 
@@ -31,12 +32,14 @@ const RULES={
    `unplug it until it shows about ${BATTERY_RULES.stop_pct}%, plug it in again and unlock its screen, and look for a swollen back. A battery kept this full ages fast`]},
  BATTERY_LOW:{after:TWO_READINGS,over:b=>b.level_pct>=LIMITS.low_pct+5,
   say:(b,{lasted})=>[`At or below ${LIMITS.low_pct}% for ${lasted} although it is on USB`,
-   b.powered?'charging is on, but the phone uses more than the port gives':'charging is off inside the phone and could not be switched on','charge it with its own charger, then use a stronger USB port']},
+   b.powered?'charging is on, but the phone uses more than the port gives':noSupply(b)?'charging is allowed, but no power arrives: its cable or plug is loose':'charging is off inside the phone and could not be switched on','charge it with its own charger, then use a stronger USB port']},
  BATTERY_NOT_CHARGING:{after:2*HOUR,better:(b,was)=>b.level_pct>=was+STEP_PCT,
   say:(b,{lasted})=>[`Not charging for ${lasted} although it is on USB`,
    `nothing, charging is allowed${b.input_max_ma?`: the port gives ${b.input_max_ma} mA at most and the phone uses all of it`:''}`,'move it to a USB port that gives more power, or charge it with its own charger']},
 };
 const ruleOf=code=>RULES[code.startsWith('BATTERY_HEALTH_')?'BATTERY_HEALTH':code];
+// Android sees no power although our own switch is on: a cable, a plug or a charger, and nothing to switch.
+const noSupply=b=>b.powered===false&&b.charge_switch_suspended===false;
 
 const methods={
  // This phone's last reading, or null when it is old, incomplete or not from the phone itself.
@@ -44,12 +47,18 @@ const methods={
   const t=readTelemetry(path.join(this.dir,'device-telemetry.json'),{now})[d.serial],b=t?.battery;
   return t&&!t.stale&&Number.isFinite(b?.level_pct)&&Number.isFinite(b.temp_c)?{b:{...b,stays_awake:t.stays_awake===true},warnings:t.warnings||[],at:Date.parse(t.collected_at)}:null;
  },
- // The telemetry only says when to look; the playbook reads the phone itself.
+ // The telemetry only says when to look; the playbook reads the phone itself. "Not powered" is not "switched
+ // off": taken for it, the Redmi with its loose charger was looked at every 20 minutes for nothing.
  async careForBattery(d,now,last){
   const seen=this.batteryReading(d,now);if(!seen)return;
-  const {level_pct:level,temp_c:temp,powered,stays_awake}=seen.b,pause=this.guard?.state.pauses[d.id],ours=pause?.codes.includes('THERMAL');
-  const R=BATTERY_RULES,hot=temp>=R.pause_c,urgent=hot&&!(ours&&pause.until-now>15*MIN);
-  const due=hot||(ours&&temp<=R.resume_c)||!!chargeWanted({level,temp_c:temp,suspended:!powered,stays_awake});
+  const {b}=seen,{level_pct:level,temp_c:temp,stays_awake}=b,pause=this.guard?.state.pauses[d.id],ours=pause?.codes.includes('THERMAL');
+  const R=BATTERY_RULES,hot=temp>=R.pause_c,cooled=ours&&temp<=R.resume_c,urgent=hot&&!(ours&&pause.until-now>15*MIN);
+  // No charge switch mends a cable. Only the rest we gave it for its heat may end now.
+  if(noSupply(b)&&!hot){if(cooled)await this.guard.liftOwn(d.id,'THERMAL',now);return;}
+  // A switch the telemetry could not read may be off, so a phone without power is worth the look then.
+  const suspended=b.charge_switch_suspended===true||(b.charge_switch_suspended==null&&b.powered===false);
+  const vbus_sag=seen.warnings.includes('USB_VBUS_SAG')||noSupply(b),flapping=isFlapping(this.healer?.ctx.powerState?.(d.id));
+  const due=hot||cooled||!!chargeWanted({level,temp_c:temp,suspended,stays_awake,flapping,vbus_sag});
   if(!due||(!urgent&&now-(last[d.id]??-Infinity)<LOOK_EVERY_MS))return;
   last[d.id]=now;
   await this.playbook('phone.thermal_charge_guard',{serial:d.serial},{code:hot?'BATTERY_HOT':'BATTERY_CHARGE_RANGE'});
@@ -65,6 +74,8 @@ const methods={
    if(!rule||(!on&&(!rule.over||rule.over(b)))){delete s.open[code];continue;}
    if(rule.better?.(b,c.level))Object.assign(c,{since:at,level:b.level_pct});
    const held=!!rule.held&&b.stays_awake&&!holdMissing(this.env(),d.serial,this.healer?.ctx.findUhubctl);
+   // One message for one empty battery: the healer has told of it when it parked the phone (self_heal.js).
+   if(code==='BATTERY_LOW'&&this.state.powerAlerted?.[d.id])continue;
    if(on&&at-c.since>=(held?rule.held:rule.after)&&!(now-s.told[code]<TELL_AGAIN_MS))due.push({d,b,code,c,s,held,lasted:span(at-c.since)});
   }
   return due;

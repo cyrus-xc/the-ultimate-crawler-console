@@ -59,11 +59,33 @@ function profilePageMiss(error,platform,operation,kind){
   return error?.code==='PHONE_FIRST_PAGE_UNOBSERVED' && error.scope==='device' &&
     platform==='xiaohongshu' && operation==='profile.posts' && kind==='android';
 }
-// How often the App ended under one phone's work since `since`. Also asked by the watcher, over
-// its own read-only connection.
-function appEnds(db,id,since){
-  return db.prepare("SELECT error FROM attempts WHERE device_id=? AND state='failed' AND finished>=?").all(id,since)
-    .filter(a=>a.error&&APP_ENDED_CODES.has(uiCode(JSON.parse(a.error)))).length;
+// What an item fails with when the phone's USB link goes away under it: the command, the phone, or the observer.
+const USB_BLIP_CODES=new Set(['ADB_COMMAND_FAILED','DEVICE_UNAVAILABLE','OBSERVER_DETACHED']);
+// Did this phone's USB link drop around `finishedMs`? The inventory looks every 5 s and mostly notes the drop
+// after the failure, so the time counts both ways.
+function isUsbTransportBlip(db,deviceId,finishedMs,windowMs=15000){
+  if(!Number.isFinite(finishedMs))return false;
+  // Newest first by device and seq (events_device_seq). Events come in the order of their time, so the walk ends
+  // at the first one before the window instead of reading everything this phone ever did.
+  const page=db.prepare("SELECT seq,type,created,json_extract(payload,'$.present') present FROM events WHERE json_extract(payload,'$.device_id')=? AND seq<? ORDER BY seq DESC LIMIT 500");
+  for(let before=Number.MAX_SAFE_INTEGER;;){
+    const rows=page.all(deviceId,before);
+    for(const e of rows){
+      if(e.created<finishedMs-windowMs)return false;
+      if(e.type==='device.presence'&&e.present===0&&e.created<=finishedMs+windowMs)return true;
+    }
+    if(rows.length<500)return false;
+    before=rows.at(-1).seq;
+  }
 }
-module.exports={REPAIRABLE_UI_CODES,APP_ENDED_CODES,NOT_THE_ITEM,SEARCH_FILTER_MISSES,WEB_LONE_FAILURES,WEB_LONE_EXCLUDE_CODES,
-  uiCode,repairableUiMiss,profilePageMiss,appEnds};
+// How often the App ended under one phone's work since `since`. Also asked by the watcher, over
+// its own read-only connection. An observer that went with the USB link says nothing about the App.
+function appEnds(db,id,since){
+  return db.prepare("SELECT error,finished FROM attempts WHERE device_id=? AND state='failed' AND finished>=?").all(id,since)
+    .filter(a=>{
+      const code=a.error&&uiCode(JSON.parse(a.error));
+      return APP_ENDED_CODES.has(code)&&!(USB_BLIP_CODES.has(code)&&isUsbTransportBlip(db,id,a.finished));
+    }).length;
+}
+module.exports={REPAIRABLE_UI_CODES,APP_ENDED_CODES,NOT_THE_ITEM,SEARCH_FILTER_MISSES,WEB_LONE_FAILURES,WEB_LONE_EXCLUDE_CODES,USB_BLIP_CODES,
+  uiCode,repairableUiMiss,profilePageMiss,isUsbTransportBlip,appEnds};

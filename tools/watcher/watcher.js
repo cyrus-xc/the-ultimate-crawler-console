@@ -489,7 +489,8 @@ class Watcher {
    // Screen text captured by the phone adapter when the platform objected.
    if(code&&DETECTION.has(code))found.push({at:a.finished,device:a.device_id,code,op:a.op,labels:error.diagnostics?.ui_labels});
   }
-  for(const e of this.newIncidentsFromLog())if(e.kind==='ui_blocked')found.push({at:e.at,device:e.device_id,code:'UI_BLOCKED',overlay:e.overlay,panel:e.panel,loading:e.loading,end:e.end,lists:e.lists,labels:e.labels});
+  const misses={};
+  for(const e of this.newIncidentsFromLog())if(e.kind==='ui_blocked'){misses[e.device_id]='UI_BLOCKED';found.push({at:e.at,device:e.device_id,code:'UI_BLOCKED',overlay:e.overlay,panel:e.panel,loading:e.loading,end:e.end,lists:e.lists,labels:e.labels});}
   else this.append('digests.jsonl',JSON.stringify({agent:AGENT,at:e.at,device:e.device_id,dialog:e.dialog})+'\n');
   for(const e of this.newEvents()){
    // A notice the phone acknowledged, or a lost web login outside collection.
@@ -500,7 +501,8 @@ class Watcher {
     if(DETECTION.has(e.code)&&!near)found.push({at:e.at,device:e.device_id,code:e.code,op:'activity.'+e.kind});
     continue;
    }
-   if(e.type==='device.incident'&&e.kind==='dialog_dismissed'&&e.dialog==='xhs_notice')found.push({at:e.at,device:e.device_id,code:'XHS_NOTICE',labels:e.labels});
+   if(e.type==='device.incident'&&e.kind==='control_miss')misses[e.device_id]=e.reason||'CONTROL_MISS';
+   else if(e.type==='device.incident'&&e.kind==='dialog_dismissed'&&e.dialog==='xhs_notice')found.push({at:e.at,device:e.device_id,code:'XHS_NOTICE',labels:e.labels});
    else if(e.type==='device.login_required'&&!near)found.push({at:e.at,device:e.device_id,code:e.code||'LOGIN_REQUIRED'});
    else if(e.type==='discovery.failed'&&DETECTION.has(e.code)&&!near)found.push({at:e.at,device:e.device_id,code:e.code,op:e.operation||'discovery',labels:e.ui_labels});
   }
@@ -509,7 +511,7 @@ class Watcher {
    this.queueVisionFault({...found[i],source:'incident'});
   }
   this.save();
-  await this.inspectFaults(now);
+  await this.inspectFaults(now);await this.lookAtMisses(misses,now);
   const collected=[],byDevice={};
   for(const incident of found){
    const seq=this.sequence(incident.device,incident.at),seen=this.faultContextOf(incident.device,incident.code,now);

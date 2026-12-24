@@ -11,6 +11,7 @@ const {verifyPhoneIdle}=require('./phone_idle');
 const {PhoneRecoveryLog}=require('./phone_recovery_log');
 const {UsbPower}=require('./usb_power');
 const {heldUntil}=require('./charge_hold');
+const {USB_BLIP_CODES,isUsbTransportBlip}=require('./failure_codes');
 // A phone a UI miss left unavailable (an App that ended at attachment, a
 // missing filter control) used to wait for an operator: OPPO sat out 12-05
 // from 18:06 on. It is now repaired on its own, with the same incident check
@@ -51,8 +52,10 @@ class ConnectionRecovery {
   const device=this.store.devices().find(d=>d.id===id&&d.kind==='android');
   if(!device)throw problem('ANDROID_DEVICE_REQUIRED',404);
   const schedule=device.quarantined?this.log.schedule(id):null;
+  // Asked before the work starts: the repair itself leaves events behind.
+  const usbBlip=!!uiMiss&&this.usbBlip(id,this.store.profileFailureForRepair(id));
   const entry=this.log.start(id,manual,schedule,uiMiss?{auto:'ui_miss',failure_seq:uiMiss}:{});
-  try{return await this.reconnect(device,manual,schedule,!!uiMiss);}
+  try{return await this.reconnect(device,manual,schedule,!!uiMiss,usbBlip);}
   catch(error){
    const code=/^[A-Z][A-Z0-9_]{0,70}$/.test(error.code)?error.code:'CONNECTION_REPAIR_FAILED';
    this.log.failed(entry,code,this.offlineRetry(device));
@@ -66,7 +69,7 @@ class ConnectionRecovery {
  describe(device){
   return this.log.view(device,this.isRepairing(device.id),this.offlineRetry(device));
  }
- async reconnect(device,manual,schedule,uiMiss=false){
+ async reconnect(device,manual,schedule,uiMiss=false,usbBlip=false){
   const id=device.id;
   if(this.hasDisplay(id))throw problem('DEVICE_BUSY',409);
   this.gateway.beforeCommand();
@@ -77,6 +80,7 @@ class ConnectionRecovery {
   let verified=false,kept=null;
   try{
    let transport=await this.readTransport(device.serial),cycled=false;
+   const wasAway=device.health==='disconnected'||transport?.state!=='device';
    // Only a repair someone asked for may switch the USB port, once; this lease keeps every other use away.
    const powerCycle=async()=>{
     if(!manual||cycled||(transport&&transport.state!=='offline'))return;
@@ -101,10 +105,16 @@ class ConnectionRecovery {
    }
    requireOnline(transport);
    this.store.heartbeat(lease);
-   if(schedule){
-    // Its adapter first removes what it left there itself; whether that was all, the idle check says.
+   // The inventory takes a phone back at its second look in a row; the repair has it in hand and looks again now.
+   for(let look=1;look<(this.inventory.presenceThreshold||1)&&this.store.devices().find(d=>d.id===id)?.health==='disconnected';look++)
+    requireOnline(await this.readTransport(device.serial));
+   if(schedule||wasAway){
+    // Its adapter first removes what it left there itself: with the USB link went our end of the observer and of its
+    // forward, and the server on the phone runs on without either. Whether that was all, the idle check says.
     try{await this.finishCleanup(id,lease);}catch{}
     this.store.heartbeat(lease);
+   }
+   if(schedule){
     try{await this.verifyIdle(device.serial);}
     catch(error){throw problem(idleCode(error),409);}
    }
@@ -136,7 +146,7 @@ class ConnectionRecovery {
     if(schedule)this.gateway.recoverDevice(id,{stopped:true});
     const healthy=(!!schedule||current.health==='ready') && !Object.keys(current.faults).length;
     if(healthy)kept=null;
-    this.store.event(null,'device.connection_verified',{device_id:id,manual,healthy,...(uiMiss?{auto:'ui_miss'}:{}),...(kept?{code:kept}:{})});
+    this.store.event(null,'device.connection_verified',{device_id:id,manual,healthy,...(uiMiss?{auto:'ui_miss'}:{}),...(usbBlip?{usb_blip:true}:{}),...(kept?{code:kept}:{})});
    });
    verified=true;
   }finally{
@@ -190,21 +200,27 @@ class ConnectionRecovery {
    this.repair(device.id,{manual:false}).catch(()=>{});
   }
  }
+ // Did the phone's USB link drop under the item that failed? That says nothing about the App or its screen, so it
+ // neither rests the phone for the day nor uses up one of the day's repairs.
+ usbBlip(id,failure){
+  if(!failure||!USB_BLIP_CODES.has(failure.code))return false;
+  return isUsbTransportBlip(this.store.db,id,this.store.db.prepare('SELECT created FROM events WHERE seq=?').get(failure.seq)?.created);
+ }
  uiMissDue(device){
   const now=this.store.now();
   if(now-(this.uiChecked.get(device.id)??-Infinity)<UI_REPAIR_CHECK_MS)return null;
   this.uiChecked.set(device.id,now);
   const failure=this.store.profileFailureForRepair(device.id);
   if(!failure)return null;
-  const day=phoneDay(now);
-  if(failure.ended&&this.store.appEnds(device.id,day)>=APP_ENDS_PER_DAY){
+  const day=phoneDay(now),blip=this.usbBlip(device.id,failure);
+  if(!blip&&failure.ended&&this.store.appEnds(device.id,day)>=APP_ENDS_PER_DAY){
    if(!this.store.db.prepare("SELECT 1 FROM events WHERE type='device.day_rest' AND json_extract(payload,'$.device_id')=? AND created>=?").get(device.id,day))
     this.store.event(null,'device.day_rest',{device_id:device.id,code:failure.code,until:day+DAY});
    return null;
   }
   const restored=this.store.db.prepare(`SELECT count(*) n FROM events WHERE type='device.connection_verified' AND json_extract(payload,'$.device_id')=?
-   AND json_extract(payload,'$.auto')='ui_miss' AND json_extract(payload,'$.healthy')=1 AND created>=?`).get(device.id,now-86400000).n;
-  if(restored>=UI_REPAIRS_PER_DAY)return null;
+   AND json_extract(payload,'$.auto')='ui_miss' AND json_extract(payload,'$.healthy')=1 AND json_extract(payload,'$.usb_blip') IS NULL AND created>=?`).get(device.id,now-86400000).n;
+  if(!blip&&restored>=UI_REPAIRS_PER_DAY)return null;
   const tries=this.store.db.prepare(`SELECT count(*) n,max(created) last FROM events WHERE type='device.repair_started'
    AND json_extract(payload,'$.device_id')=? AND json_extract(payload,'$.failure_seq')=?`).get(device.id,failure.seq);
   if(tries.n>=UI_REPAIR_DELAYS_MS.length)return null;

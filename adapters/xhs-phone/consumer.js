@@ -96,6 +96,10 @@ const LATER_PAGE_SECONDS=150;
 // CAPTURE_FAILED (OPPO 12-08 11:19 and 12-14 09:38); another package under that pid
 // is no such case.
 const ATTACH_RETRY_MS=2000;
+// After a failure the link to one creator is not sent again within this time. OPPO sent it three
+// times in a burst (nothing observed, a cold restart 14 s later, the next batch), and XHS then
+// answered with altered note ids (XHS_NOTE_IDS_ALTERED).
+const RELINK_MS=30000;
 const APP_ONLY=new Set(['ProcessNotFound','ProcessNotFoundError','ProcessNotRespondingError']);
 const attachFailed=error=>error.diagnostics?.stage==='attachment'&&
  (['CAPTURE_FAILED','CAPTURE_OBSERVER_TIMEOUT'].includes(error.code)||error.code==='APP_MAIN_PROCESS_MISMATCH'&&error.diagnostics.exception_type==='ProcessNotFound');
@@ -103,6 +107,7 @@ class PhoneConsumer {
  constructor({store,gateway,deviceId,python,contractPath,binary,sha256,selectorRoot,verifiedOperations=[],runtimeFactory,navFactory,capture,observerFactory,transportFactory=makeTransport,timeoutSeconds=45,searchInput='clipboard',clipboardBrowser=null,stateFile=null,random=Math.random,now=()=>Date.now(),onProfileVisit=null}={}){
   if(!store||!gateway||!deviceId)throw failure('INVALID_PHONE_CONSUMER_CONFIG');
   this.random=random;this.now=now;this.onProfileVisit=onProfileVisit;this.readSession=null;
+  this.lastOpenedProfile=null; // {uid,at}: the creator this phone was last sent to
   this.store=store;this.gateway=gateway;this.deviceId=deviceId;this.python=python;this.contractPath=contractPath;this.contract=JSON.parse(fs.readFileSync(contractPath,'utf8'));
   this.binary=binary;this.sha256=sha256;this.selectorRoot=selectorRoot;
   // Production keeps one observer attached per App pid across units; the
@@ -137,6 +142,7 @@ class PhoneConsumer {
   const pacer=this.store.pacer;
   return !!pacer&&(pacer.deviceExcludes(this.deviceId,'search.posts')||!!pacer.probation(this.deviceId)?.exclude_ops?.includes('search.posts'));
  }
+ openedRecently(uid){const last=this.lastOpenedProfile;return last?.uid===uid&&this.now()-last.at<RELINK_MS;}
  // Nickname and 小红书号 from this user_id's own last profile read, or null.
  knownIdentity(userId){return require('./identity').knownIdentity(this.store,userId);}
  // Linger on the profile just read: 1-3 scrolls of its grid and sometimes one
@@ -191,17 +197,25 @@ class PhoneConsumer {
    // profile) and lingers there afterwards. Discovery walks have their own pace.
    const visit=['profile.get','profile.posts'].includes(operation)&&!context.discovery?{session:this.profileSession(),searchMs:0,openedAt:null,path:null}:null;
    if(visit)visit.bySearch=this.random()<visit.session.searchShare&&!this.searchExcluded();
+   const uid=claim.target.user_id,opened=()=>{this.lastOpenedProfile={uid,at:this.now()};};
+   // XHS answers a link to the profile it already shows from its cache, with no request to observe: leave it first.
+   const linkProfile=async()=>{
+    if(this.lastOpenedProfile?.uid===uid)await nav.leaveProfile?.();
+    try{await nav.openProfile(uid);}finally{opened();}
+   };
    const openProfile=async()=>{
-    if(!visit)return nav.openProfile(claim.target.user_id);
+    if(!visit)return linkProfile();
     if(visit.bySearch&&!visit.path){
-     const started=this.now(),identity=this.knownIdentity(claim.target.user_id);
-     const found=!!identity&&await nav.openProfileBySearch(claim.target.user_id,identity);
+     const started=this.now(),identity=this.knownIdentity(uid);
+     const found=!!identity&&await nav.openProfileBySearch(uid,identity);
      visit.searchMs=this.now()-started;
-     if(found){visit.path='search';visit.openedAt=this.now();return;}
+     if(found){opened();visit.path='search';visit.openedAt=this.now();return;}
      visit.fallback=identity?'search_unmatched':'identity_unknown';
     }
-    await nav.openProfile(claim.target.user_id);visit.path=visit.path||'link';visit.openedAt=this.now();
+    await linkProfile();visit.path=visit.path||'link';visit.openedAt=this.now();
    };
+   // The next batch of a discovery walk: the phone still shows this profile where the last batch stopped.
+   let held=operation==='profile.posts'&&!!context.discovery&&context.discovery.profileOpenedUid===uid;
    const capture=async(native,values,trigger,timeoutSeconds=this.timeoutSeconds)=>{
     const read=()=>this.capture({python:this.python,contractPath:this.contractPath,...session,operation:native,values,privateMedia:Boolean(context.discovery),trigger:control=>context.input(()=>trigger(control)),guard:context.guard,signal:context.signal,timeoutSeconds});
     try{return await read();}catch(error){
@@ -212,14 +226,31 @@ class PhoneConsumer {
      // and forward go first; adb and the other phones are never touched.
      if(!APP_ONLY.has(error.diagnostics.exception_type)){await this.observer?.close();await runtime.close();}
      await adb.wait(Math.round(ATTACH_RETRY_MS*(1+this.random())));context.guard();
-     session=await runtime.restartApp();context.guard();return read();
+     session=await runtime.restartApp();context.guard();
+     if(held)throw failure('PHONE_PAGE_RESPONSE_UNOBSERVED'); // the walk's place went with the old process
+     return read();
     }
    };
+   // A profile that is open and stayed silent is pulled down once, under the observer. Null: that did not help either.
+   let refreshed=false;
+   const refreshProfile=async(native,values,confirmed=false)=>{
+    if(refreshed||!nav.pullToRefresh)return null;
+    refreshed=true;
+    try{
+     if(!confirmed)await context.input(()=>nav.assertProfile());
+     return await capture(native,values,async control=>{await nav.pullToRefresh(control);await nav.waitForProfileFirstPage(control?.responseReady,control);});
+    }catch(error){
+     if(!['PROFILE_RESTORE_UNCONFIRMED','PHONE_FIRST_PAGE_UNOBSERVED','CAPTURE_TIMEOUT'].includes(error.code))throw error;
+     return null;
+    }
+   };
+   // Then a cold restart would only send the same link again. The failure stands and another device reads this creator.
+   const relinkTooSoon=()=>refreshed&&this.openedRecently(uid);
    let lastCommentPage,lastCommentCheckpoint;
    const seen=new Set(context.resume.seen_ids||[]),detailSeen=new Set(claim.checkpoint?.detail_seen_ids||[]),skipDetails=new Set(params.native_request?.profile_skip_ids||[]),anchors=new Set(params.native_request?.profile_anchor_ids||[]);let pages=0,noGrowth=0,profileOpened=false,profileNeedsRestore=false,firstPageRestarted=false,initialProfilePage=null,lastCursor=null,noteFailures=claim.checkpoint?.note_failures_in_row||0;
    read:{
    if(operation==='profile.posts'&&params.native_request?.kind==='profile'){
-    const readInfo=()=>capture('user_info',{query:{user_id:claim.target.user_id}},()=>openProfile());
+    const infoValues={query:{user_id:uid}},readInfo=()=>capture('user_info',infoValues,()=>openProfile());
     let info;
     try{info=await readInfo();}catch(error){
      const diagnostics=error.diagnostics,events=diagnostics?.events;
@@ -230,8 +261,12 @@ class PhoneConsumer {
      // condition and a read-only profile check allow the shared one-shot restart.
      if(error.code!=='CAPTURE_TIMEOUT'||firstPageRestarted||!silentObserver)throw error;
      await context.input(()=>nav.assertProfile());
-     firstPageRestarted=true;context.guard();session=await runtime.restartApp();context.guard();
-     info=await readInfo();
+     info=await refreshProfile('user_info',infoValues,true);
+     if(!info){
+      if(relinkTooSoon())throw error;
+      firstPageRestarted=true;context.guard();session=await runtime.restartApp();context.guard();
+      info=await readInfo();
+     }
     }
     initialProfilePage=info.related?.user_posted||null;
     const value=envelope(info,'profile.get',claim.target);value.phase='result';
@@ -243,7 +278,9 @@ class PhoneConsumer {
    if(operation==='post.detail'&&context.discovery)await nav.positionDiscoveryCard(context.discovery);
    const initialCommentPage=operation==='post.comments'&&context.discovery?.openNoteId===claim.target.post_id
     ?context.discovery.initialComments:null;
-   for(let page=0;page<limits.max_pages;page++){
+   if(held)try{await context.input(()=>nav.assertProfile());}catch(error){if(error.code!=='PROFILE_RESTORE_UNCONFIRMED')throw error;held=false;}
+   if(held){lastCursor=context.discovery.lastCursor||null;for(const card of context.discovery.cards||[])seen.add(card.note_id);}
+   for(let page=held?1:0;page<limits.max_pages;page++){
     context.guard();let trigger,values;
     if(operation==='search.posts'){
      values={query:{keyword:claim.target.keyword,sort,filters:'[]',...(page===0?{page:1}:lastCursor?.page?{page:Number(lastCursor.page)+1}:{})}};
@@ -258,7 +295,7 @@ class PhoneConsumer {
       // Detail deep links may return to Home, not the previous profile. Restore
       // under this page's observer so replay/prefetch responses remain visible.
       const restoring=profileNeedsRestore;
-      if(restoring){await nav.restoreProfile(claim.target.user_id);profileNeedsRestore=false;}
+      if(restoring){try{await nav.restoreProfile(uid);}finally{opened();}profileNeedsRestore=false;}
       await nav.nextPage(control?.responseReady,{maxSwipes:restoring?Math.min(12*(pages+1),120):12,guard:control?.guard});
      };
     }
@@ -280,6 +317,7 @@ class PhoneConsumer {
      if(page===0&&operation==='profile.posts'&&initialProfilePage)result=initialProfilePage;
      else if(page===0&&initialCommentPage)result=initialCommentPage;
      else result=await capture(NATIVE[operation],values,trigger,page>0?Math.max(this.timeoutSeconds,LATER_PAGE_SECONDS):undefined);
+     held=false;
     }
     catch(error){
      // The capture window closing on a later page is that page's response never
@@ -301,13 +339,20 @@ class PhoneConsumer {
      if(operation==='post.comments'&&context.discovery&&['CAPTURE_TIMEOUT','PHONE_PAGE_RESPONSE_UNOBSERVED'].includes(error.code)){
       await restoreDiscoveryProfile();error.discoveryProfileRestored=true;throw error;
      }
+     // A date probe scrolls the grid between two batches, and the next page may have loaded then, unobserved.
+     // The walk starts over from a fresh visit, as every batch did before.
+     if(held&&error.code==='PHONE_PAGE_RESPONSE_UNOBSERVED'&&!this.openedRecently(uid)){held=false;seen.clear();lastCursor=null;page=-1;continue;}
      // A warm profile may satisfy navigation from App cache without exposing a
-     // first-page response. One ordinary restart refreshes it; never use this
-     // recovery for login, verification, or later-page failures.
+     // first-page response. A pull down on the open profile asks for it again; else one
+     // ordinary restart does. Never for login, verification, or later-page failures.
      if(operation!=='profile.posts'||page!==0||firstPageRestarted||error.code!=='PHONE_FIRST_PAGE_UNOBSERVED')throw error;
-     firstPageRestarted=true;context.guard();session=await runtime.restartApp();context.guard();
-     profileOpened=false;initialProfilePage=null;
-     result=await capture(NATIVE[operation],values,trigger);
+     result=await refreshProfile(NATIVE[operation],values);
+     if(!result){
+      if(relinkTooSoon())throw error;
+      firstPageRestarted=true;context.guard();session=await runtime.restartApp();context.guard();
+      profileOpened=false;initialProfilePage=null;
+      result=await capture(NATIVE[operation],values,trigger);
+     }
     }
     if(operation==='search.posts'&&page===0)nav.confirmSortResponse(result.effective_sort);
     if(operation==='post.detail'&&context.discovery){
@@ -323,6 +368,7 @@ class PhoneConsumer {
      else await restoreDiscoveryProfile();
     }
     const {value,captures}=combinedEnvelope(result,operation,claim.target);value.phase='result';lastCursor=observedCursor(captures.at(-1));
+    if(operation==='profile.posts'&&context.discovery)Object.assign(context.discovery,{profileOpenedUid:uid,lastCursor});
     const records=value.data.raw.feeds||value.data.raw.comments?.list||[];
     // Before the commit: a list with altered ids is no result. Another device reads it.
     const altered=alteredNoteIds(value.data.raw.feeds).length;

@@ -540,6 +540,28 @@ class PostControlProbe {
               },
             };
           }
+          // The home screen or a clock says nothing about the XHS login: an XHS fault
+          // goes only when XHS itself is on screen, clear of login and risk wording.
+          const clearingXhs = platform === 'xiaohongshu' || (platform === null && Boolean(device.faults?.xiaohongshu));
+          if (clearingXhs && res.xhsForeground !== true) {
+            const probe = this.recordProbeEvent(deviceId, {
+              trigger: 'manual_probe',
+              had_user_input: false,
+              screen_clear: res.screenClear,
+              auth_ok: null,
+              action_taken: 'xhs_not_foreground',
+              note: res.note || 'non_xhs_foreground',
+              ui_labels: res.uiLabels,
+            });
+            return {
+              status: 409,
+              body: {
+                error: { code: 'XHS_NOT_FOREGROUND', scope: 'device' },
+                probe,
+                pacing: this.pacingFor(deviceId),
+              },
+            };
+          }
         }
 
         // Probe positively verified clear: clear faults, unquarantine, set health='ready',

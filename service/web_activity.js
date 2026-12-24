@@ -454,6 +454,7 @@ class WebActivity {
  // would pick it up anyway, and with the usage blocks drawn at random the two met
  // for only 48 of 330 active minutes on 12-23, less the 25 min after each crawl.
  phoneJob(id,now){
+  if(this.pacer.parked?.(id,now))return null;   // its battery is nearly empty: approved work waits for the charger too
   const {state}=this.pacer.state(id,now);
   if(['ready','gap','break','daily_cap'].includes(state))return this.due(id,now,{phone:true});
   if(['rest','hourly_cap','rate_cap'].includes(state)&&this.settingsFor(id)?.active&&this.active(id,now))return this.due(id,now,{phone:true,approvedOnly:true});

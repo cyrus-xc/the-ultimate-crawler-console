@@ -18,6 +18,8 @@ const TRIAGE_CODES = new Set([
   'FOLLOW_UNCONFIRMED',
   'UI_BLOCKED',
   'SEARCH_CONTROL_UNAVAILABLE',
+  'SEARCH_INPUT_UNAVAILABLE',
+  'CONTROL_MISS',
 ]);
 
 const CLASSES = new Set([
@@ -38,7 +40,7 @@ const FORBIDDEN_SCREEN_RE = /安全验证|安全限制|滑块|滑动验证|拼�
 const AUTH_WORDS = /验证|登录|滑块|手机号|密码|Verif|Log ?in|Sign ?in|captcha|password|인증|로그인/i;
 const RISK_WORDS = /异常|风险|频繁|违规|违反|禁言|限制|封禁|unusual|frequent|restrict|violat|suspend|abnormal|switch account|비정상|제한/i;
 const BARE_AUTH_BTN_RE = /^(?:log ?in|sign ?in|登录|立即登录|登录\/注册|注册\/登录|로그인)$/i;
-const FORBIDDEN_BUTTON_RE = /立即安装|立即升级|立即更新|去更新|去升级|下载更新|开启通知|去开启|去设置|允许|始终允许|仅使用期间允许|同意并继续|同意|去评分|立即登录|登录|注册|验证|去验证|支付|付款|购买|充值|确认付款|install|update now|upgrade|turn on|allow|enable|agree|accept|settings|rate now|log ?in|sign ?in|verify|pay now|buy|purchase/i;
+const FORBIDDEN_BUTTON_RE = /立即安装|免流量升级|立即升级|立即更新|去更新|去升级|下载更新|开启通知|去开启|去设置|允许|始终允许|仅使用期间允许|同意并继续|同意|去评分|立即登录|登录|注册|验证|去验证|支付|付款|购买|充值|确认付款|install|update now|upgrade|turn on|allow|enable|agree|accept|settings|rate now|log ?in|sign ?in|verify|pay now|buy|purchase/i;
 const SAFE_DISMISS_RE = /^(?:知道了|我知道了|好的|取消|关闭|跳过|暂不|以后再说|稍后再说|暂不更新|暂不升级|暂不开启|不再提示|不用了|下次再说|残忍拒绝|先不|不了|Got it|OK|Ok|Cancel|Close|Skip|Not now|No thanks|No, thanks|Dismiss|Later|Maybe later|Don't show again|확인|알겠어요|취소|닫기|나중에|다시 보지 않기|건너뛰기)$/i;
 const FEED_CARD_RE = /^(?:笔记|视频|图文|图片|Note|Video|Image|Photo|Post)(?:[,，]|\s{2,})[\s\S]+(?:来自|from )/i;
 

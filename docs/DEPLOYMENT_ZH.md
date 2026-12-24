@@ -96,7 +96,7 @@ Web 画面经控制台的带票据 WebSocket 代理连接 loopback WayVNC。原�
 - `adb-server.service`：adb 使用独立 cgroup，重启爬虫不再终止 adb。先安装并 enable 该单元，再更新 `ultimate-crawler.service`、执行 `daemon-reload`，最后在设备空闲时重启一次爬虫完成切换；不需要 `adb kill-server`。切换后用 `systemctl --user status adb-server.service` 确认 adb 属于该单元。
 - `deploy/udev/99-android-fleet-usb.rules`：root 安装到 `/etc/udev/rules.d/`，关闭手机与 USB hub 的自动挂起。
 - `deploy/phone/battery/95-charge-limit.sh`：安装到手机 `/data/adb/service.d/`。充电 50–70%，38°C 暂停，42°C 停止，36°C 恢复。日志 `/data/local/tmp/charge-limit.log` 出现 `NOT limited` 表示该机型没有可用的充电开关。暂停充电时 Android 视为未接电源，屏幕按超时熄灭，设有密码的手机随即锁屏；因此屏幕超时不足 1 天的手机只在 42°C 时暂停充电（watcher 与 USB 端口断电遵循同一规则）。
-- `crawler-device-telemetry.timer`：每 5 分钟只读采集 USB、电池、温度、存储，写入 `runtime/watcher/device-telemetry.json`；`/v1/devices` 的 `telemetry` 字段只读展示，超过 15 分钟标记 `stale`。
+- `crawler-device-telemetry.timer`：每 5 分钟只读采集 USB、电池、充电口电压、Wi-Fi、屏幕、XHS 后台 CPU、温度、存储，写入 `runtime/watcher/device-telemetry.json`；`/v1/devices` 的 `telemetry` 字段只读展示，超过 15 分钟标记 `stale`。
 
 ## 开机启动与队列重新分配
 
@@ -208,11 +208,13 @@ Douyin 地点采集通过 `locator.known_ids`（最多10,000个真实帖子ID）
 | 角色 | 行为 |
 | --- | --- |
 | `active` | 默认常规调度与限速行为。 |
-| `hot_standby` | 同平台活跃设备健康且未触发 brake 时抑制背景/常规流量；当同平台活跃同伴触发 brake 或不可用时自动故障转移接管，并在状态中标明提升原因。活跃设备掉线不足 3 分钟不接管；正在睡眠的备机不接管；共用同一中继的两台备机不会同时工作。 |
+| `hot_standby` | 同平台活跃设备健康且未触发 brake 时抑制背景/常规流量；当同平台活跃同伴触发 brake 或不可用时自动故障转移接管，并在状态中标明提升原因。活跃设备连续掉线满 10 分钟，或电量不高于 25% 且在放电时接管，手机恢复并稳定 30 分钟后才退出（brake、故障、隔离仍立即接管、立即退出）；正在睡眠的备机不接管；共用同一中继的两台备机不会同时工作。 |
 | `warm_in` | 新入网设备从第一条任务（或显式的 `warm_in_started_at`）起按默认 2 小时（`warm_in_ramp_hours: 2`）由保守系数平滑爬坡至 `1.0` 后自动转入 `active`；中途跨过一晚则重新爬坡；期间遵守稳态上限与 brake 重置，并可叠加保守操作限制（如排除 `search.posts`）。 |
 | 未登记 | `devices` 里没有条目（`PACING_ENTRY_MISSING`）或 `sleep` 里没有作息时间（`PACING_SLEEP_MISSING`）的手机不接任务，状态为 `standby`。 |
 
 全部可用手机同时掉线（集线器抖动）时，请求以 `DEVICE_DISCONNECTED` 等待手机回来，直到自身的 `queue_timeout`；已被隔离的手机对应 `DEVICE_QUARANTINED`。
+
+手机低电量（`tools/brain/phone_power_fsm.js`，经 `runtime/brain/power-state.json` 传给调度）：放电且电量不高于 25% 时只接 `campaign` 任务，不再刷首页；不高于 15% 时停止一切任务（`state: rest`，`reason: CRITICAL_BATTERY_PARK`），并通知人员一次。开始充电，或分别回到 35% / 25% 后立即恢复。仅充电口电压异常或 USB 抖动的手机不受任何限制。
 
 ### 4. 手机出口 IP / ASN 碰撞检查（`tools/watcher/phone_proxy.js` / `config/phone-proxies.json`）
 

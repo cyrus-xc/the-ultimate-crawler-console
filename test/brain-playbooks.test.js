@@ -111,11 +111,12 @@ async function world(t, { answer = 'x' } = {}) {
   };
 }
 
-test('only the twelve agreed playbooks exist (promote and demote are one pair)', () => {
+test('only the fifteen agreed playbooks exist (promote and demote are one pair)', () => {
   assert.deepEqual(Object.keys(PLAYBOOKS).sort(), [
     'device.dismiss_harmless_popup', 'device.recover_web_session', 'device.soft_rest',
     'fleet.apply_collector_backpressure', 'fleet.demote_hot_standby', 'fleet.promote_hot_standby', 'fleet.reroute_or_park_activities',
     'phone.adb_reconnect_single', 'phone.frida_recycle', 'phone.proxy_restart_and_verify', 'phone.thermal_charge_guard', 'phone.usb_port_power_cycle',
+    'phone.wifi_enable_single', 'phone.idle_power_save', 'phone.degrade_flapping_usb',
     'vision.inspect_screen'].sort());
 });
 
@@ -351,7 +352,7 @@ test('red line: adb serves one phone by serial with a fixed list of commands, an
     ['shell', redLines.SHELL.appStop + '; adb kill-server'], ['shell', "su 0 -c 'curl https://ipinfo.io/json'"], ['shell', redLines.exitCommand('10024') + ' x']]) refused(args);
   refused(['reconnect'], ''); refused(['reconnect'], null); refused(['reconnect'], 'a b');
   await assert.rejects(f.w.healer.ctx.adb('spare', ['kill-server']), { code: 'RED_LINE_ADB_COMMAND' });
-  const sources = ['playbooks', 'playbook_phone', 'playbook_fleet'].map((n) => fs.readFileSync(path.join(__dirname, '..', 'tools', 'brain', n + '.js'), 'utf8')).join('\n');
+  const sources = ['playbooks', 'playbook_phone', 'playbook_phone_power', 'playbook_fleet', 'directives'].map((n) => fs.readFileSync(path.join(__dirname, '..', 'tools', 'brain', n + '.js'), 'utf8')).join('\n');
   assert.doesNotMatch(sources, /child_process|kill-server|DROP TABLE|ALTER TABLE|new Database\(/);
 });
 
@@ -481,7 +482,7 @@ test('a phone whose screen would go dark is kept from charging by heat only, and
   assert.deepEqual(await at(100, 21), [0, 'start']);
   f.pass(3 * MIN); await f.w.verifyPlaybooks(f.now());
   f.pass(13 * MIN); await f.w.verifyPlaybooks(f.now());
-  assert.deepEqual(f.statuses('phone.thermal_charge_guard'), ['healed', 'healed'], 'full is no failure here');
+  assert.deepEqual(f.statuses('phone.thermal_charge_guard'), ['healed'], 'full is no failure here, and the look that changed nothing is no healing');
   assert.deepEqual(await at(100, 42), [1, 'stop'], 'heat is worth a dark screen');
   assert.deepEqual(await at(100, 37), [1, null]);
   assert.deepEqual(await at(100, 36), [0, 'start']);

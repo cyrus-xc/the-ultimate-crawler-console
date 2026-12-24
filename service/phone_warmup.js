@@ -68,6 +68,8 @@ class PhoneWarmup {
  // inside a planned session or while the pacer has this phone on a break.
  inSession(id,row,now){
   const modes=this.store.modes;
+  // Nearly empty: browsing would use up what is kept for campaign work. The phone is put down.
+  if(this.pacer?.batteryState?.(id,now))return false;
   if(modes?.nurturing(id))return !this.pacer?.sleepWindow(id,now);
   // With a daily usage plan the phone is picked up only inside its blocks.
   if(this.pacer?.usage?.(id,now))return !this.pacer.sleepWindow(id,now)&&this.pacer.inUse(id,now);

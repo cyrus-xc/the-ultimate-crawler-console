@@ -5,7 +5,8 @@
 // restart cannot reset caps or brakes. The queue still owns ordering/leases;
 // the pacer only decides which devices may receive their next item now.
 const fs=require('node:fs'),path=require('node:path');
-const {UNLISTED,resolveRoleStatus,scaleCap,defaultStandbyFile}=require('./fleet_roles');
+const {UNLISTED,resolveRoleStatus,scaleCap,defaultStandbyFile,readPowerBattery}=require('./fleet_roles');
+const {shouldParkAll,shouldShedNonCampaign}=require('../tools/brain/phone_power_fsm');
 
 const MIN=60000,HOUR=60*MIN,DAY=24*HOUR,OFFSET=8*HOUR;
 const localDay=now=>Math.floor((now+OFFSET)/DAY)*DAY-OFFSET;
@@ -232,6 +233,15 @@ class Pacer {
   const p=this.section(id)?.probation?.[id];
   return p&&now<Date.parse(p.until)?p:null;
  }
+ // LOW_BATTERY_SHED or CRITICAL_BATTERY_PARK while the watcher says so of this phone (runtime/brain/power-state.json),
+ // else null. What is left in such a battery is for campaign work, and below 15% for nobody. A phone that only has a bad
+ // charger or a loose plug is not in there and works as ever.
+ batteryState(id,now=this.now()){
+  const entry=readPowerBattery(this.standbyFile,now)[id];
+  return shouldShedNonCampaign(entry)?entry.state:null;
+ }
+ // Nobody gets work out of this phone until it charges: no item, no follow, no browsing.
+ parked(id,now=this.now()){return shouldParkAll({state:this.batteryState(id,now)});}
  // An operation a device on probation may not take yet (search: both phone
  // verifications came during searches).
  // A request routed to this one device (an operator's test of the fix) is
@@ -239,6 +249,8 @@ class Pacer {
  excludes(id,op,now=this.now(),{pinned=false,priority='normal'}={}){
   const rs=this.roleStatus(id,now);
   if(rs.role===UNLISTED)return true;
+  const battery=this.batteryState(id,now);
+  if(battery&&(priority!=='campaign'||shouldParkAll({state:battery})))return true;
   if(rs.role==='hot_standby'){
    const allowed=rs.standby_promoted?rs.standby_promoted_priorities:rs.standby_allow_idle_priorities;
    if(!allowed.includes(priority))return true;
@@ -448,6 +460,7 @@ class Pacer {
   const rs=this.roleStatus(id,now);
   if(rs.role===UNLISTED)return {state:'standby',until:null,reason:this.section(id).devices?.[id]?'PACING_SLEEP_MISSING':'PACING_ENTRY_MISSING'};
   if(rs.effective_role==='hot_standby'&&!rs.standby_promoted&&!rs.standby_allow_idle_priorities.length)return {state:'standby',until:null};
+  if(this.parked(id,now))return {state:'rest',until:null,reason:'CRITICAL_BATTERY_PARK'};
   // Outside today's usage blocks the phone is put down.
   const use=this.usage(id,now);
   if(use){
@@ -578,7 +591,7 @@ class Pacer {
  }
  view(id,now=this.now()){
   const row=this.row(id,now),state=this.state(id,now),dc=this.effectiveDailyCap(id,now),hour=this.hourly(id,now),rs=this.roleStatus(id,now);
-  const braked=state.state==='brake';
+  const braked=state.state==='brake',battery=this.batteryState(id,now);
   // A rhythm plan written during a brake explains itself with that brake; its
   // numbers stay for the day, the sentence ends with the brake.
   const plannedAt=Number(this.deviceRhythm(id,now)?.planned_at),outdated=!braked&&row.last_brake_at<=plannedAt&&plannedAt<row.brake_until;
@@ -586,7 +599,7 @@ class Pacer {
    hourly_cap:hour.cap,hourly_used:hour.used,hourly_remaining:hour.remaining,hourly_reset_at:hour.reset_at,
    role:rs.role,effective_role:rs.effective_role,warm_in_progress:rs.warm_in_progress,
    ramp_factor:rs.ramp_factor,standby_promoted:rs.standby_promoted,promoted_reason:rs.promoted_reason,
-   ...(rs.promoted_for?{promoted_for:rs.promoted_for}:{}),
+   ...(rs.promoted_for?{promoted_for:rs.promoted_for}:{}),...(battery?{battery_state:battery}:{}),
    ...(rs.warm_in_brake_reset?{warm_in_brake_reset:true}:{}),
    ...(dc.reason&&!outdated?{rhythm_reason:dc.reason}:{}),
    stopped:row.stopped_day===localDay(now),reason:state.reason??null,

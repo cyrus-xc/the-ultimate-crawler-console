@@ -36,9 +36,12 @@ scroll positions, and restores the list after the detail overlay closes.
 Android discovery goes directly to the existing profile.posts collector; it does
 not request the unused user_info header. It retains the normal App navigation,
 page response validation, and existing bounded first-page recovery. It adds no
-special loading-shell recovery or alternate collector. Expanding the profile
-reopens it and replays to a larger target, deduplicating observations; it does not
-pretend that pagination continued from a preserved scroll offset.
+special loading-shell recovery or alternate collector. Expanding the target reads
+on from the profile that is still open: the next page counts only when its request
+carries the cursor of the last one. If that page is not observed, the walk leaves
+the profile, opens it again and replays, deduplicating observations. A second link
+to a profile already on screen is never sent: the App answers it from its cache.
+When the session ends, one Back leaves the profile.
 
 Android waits for an observed profile tab and grid, then parses the App's actual
 combined accessibility card description to identify a unique complete title.

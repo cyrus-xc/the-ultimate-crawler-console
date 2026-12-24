@@ -2,15 +2,17 @@
 // Watcher part: the diagnostic eye. Every phone fault gets one look at the screen by the local
 // vision model, and one line in vision-triage.jsonl even when the look was skipped or failed.
 // It only looks (adb exec-out screencap): what it sees goes into facts and memory, and it can
-// never clear a brake, tap, or return a phone.
+// never clear a brake or return a phone. A popup it recognises is closed by one tap on a known
+// "later" or "close", after the red-line check of the screen (red_lines.js assertTap).
 const path=require('node:path');
 const {AndroidAdb}=require('../../android/android_adb');
 const {uiSig}=require('../brain/episodes');
 const {isTestProcess}=require('../brain/live_guard');
+const {assertTap}=require('../brain/red_lines');
 const {triagePhoneError,dismissPhonePopupWithVision,inspectPhoneFaultVision,appendTriageLog,TRIAGE_CODES}=require('./vision_triage');
 const {MIN,HOUR}=require('./common');
 
-const VISION_PER_HOUR=8,VISION_PER_CYCLE=3,SAME_FAULT_MS=20*MIN,STALE_MS=30*MIN,NEAR_MS=2*MIN,CONTEXT_MS=6*HOUR;
+const VISION_PER_HOUR=8,VISION_PER_CYCLE=3,MISS_LOOKS_PER_HOUR=4,SAME_FAULT_MS=20*MIN,STALE_MS=30*MIN,NEAR_MS=2*MIN,CONTEXT_MS=6*HOUR;
 // Not worth a look: a person's stop, a request that was wrong before it reached a screen, and a lock screen.
 const NOT_A_FAULT=new Set(['STOP_REQUESTED','INVALID_USER_ID','XHS_NOTICE','PHONE_LOCKED']);
 
@@ -72,10 +74,34 @@ const methods={
   if(isTestProcess())return null;
   try{
    const adb=new AndroidAdb(device.serial);
+   assertTap(await adb.ui(),triage.dismiss_label||triage.dismiss_box);
    const res=await dismissPhonePopupWithVision({adb,serial:device.serial,code,triage,logFile:this.visionLog(),now});
    if(res?.dismissed)this.journal(`Vision dismissed a popup · ${device.id}`,`- After ${code}\n- Qwen Vision: harmless_popup (${triage.reason||'-'})\n- Action: ${res.action} (${res.tapped_label||JSON.stringify(res.tapped_point)}) -> the screen changed`);
    return res;
   }catch{return null;}
+ },
+ // A control that was not found, on a phone that stays in service: a popup ("Free upgrade / Later") may be in
+ // front of it, and every item after this one meets it again. One look, and the tap if it is one; the phone
+ // does not have to fail for it. A phone at work is left alone: the playbook cannot get hold of it then.
+ async triageControlMiss(device,code,now){
+  if(!device?.serial||device.quarantined||device.health==='disconnected')return null;
+  let faults={};try{faults=typeof device.faults==='string'?JSON.parse(device.faults||'{}'):device.faults||{};}catch{}
+  if(Object.keys(faults).length)return null;   // a login or restriction waits for a person
+  const seen=TRIAGE_CODES.has(code)?code:'CONTROL_MISS',s=(this.state.controlMiss??={calls:[],last:{}});
+  // Its own small share of the model, so that these looks take none from the faults.
+  s.calls=s.calls.filter(t=>t>now-HOUR);
+  if(now-(s.last[device.id]??-Infinity)<SAME_FAULT_MS||s.calls.length>=MISS_LOOKS_PER_HOUR)return null;
+  s.last[device.id]=now;s.calls.push(now);
+  const triage=await this.triageIncidentVision(device,seen,now);
+  if(!triage)return null;
+  return {triage,dismissal:await this.dismissVisionPopup(device,seen,triage,now)};
+ },
+ // `misses`: the control each phone last missed since the previous round, {device id: code}.
+ async lookAtMisses(misses,now){
+  for(const [id,code] of Object.entries(misses)){
+   const device=this.db.prepare('SELECT * FROM devices WHERE id=?').get(id);
+   if(device?.health==='ready')await this.triageControlMiss(device,code,now);
+  }
  },
 };
 module.exports={methods,VISION_PER_HOUR,VISION_PER_CYCLE};

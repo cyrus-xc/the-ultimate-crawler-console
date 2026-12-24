@@ -1,6 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path');
-const {collect,parseProbe,parseThermal,warningsOf,writeAtomic}=require('../tools/watcher/device_telemetry');
+const {PROBE,collect,parseProbe,parseThermal,warningsOf,writeAtomic,xhsCpu}=require('../tools/watcher/device_telemetry');
 const {readTelemetry,STALE_MS}=require('../service/device_telemetry_view');
 const {Store}=require('../service/store'),{createServer}=require('../service/server');
 const NOW=Date.parse('2026-12-22T03:00:00Z');
@@ -106,4 +106,75 @@ test('/v1/devices shows telemetry on phones only, and null when there is none',a
  const got=await list();
  assert.equal(got['android:s1'].telemetry.battery.level_pct,60);assert.equal(got['android:s1'].telemetry.stale,false);
  assert.equal(got['android:s2'].telemetry,null);assert.ok(!('telemetry' in got['web:xhs:default']));
+});
+
+// ---- the charger, Wi-Fi, the screen and XHS (2026-12-24: the Redmi's loose charger, Wi-Fi off at 24 %) ----
+const WINDOWS={xhs:'  mCurrentFocus=Window{1f u0 com.xingin.xhs/com.xingin.xhs.index.v2.IndexActivityV2}',home:'  mCurrentFocus=Window{2a u0 com.miui.home/com.miui.home.launcher.Launcher}'};
+// By ARGS the list also shows the probe's own shell and grep, with the probe's text and its marks. XHS started after them.
+const PROCESSES=['%CPU   PID ARGS',' 7.5 12345 com.xingin.xhs',' 3.0 30001 sh -c '+PROBE,' 1.0 30002 grep -E ARGS|com.xingin.xhs',' 0.4 30500 com.xingin.xhs:pushservice',' 9.0 30501 com.xingin.xhsother',' 2.0 30502 app_process /system/bin com.xingin.xhs'].join('\n');
+const more=({supply={},wifi='Wi-Fi is enabled\nmWifiInfo SSID: "Office, 5G", BSSID: 02:00:00:00:00:00, MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, RSSI: -55, Link speed: 433Mbps',airplane='0',brightness='120',
+ front=WINDOWS.home+'\nmWakefulness=Awake\n    mKeyguardShowing=false',ps=PROCESSES}={},base={})=>{
+ const nodes={'battery/input_suspend':0,'usb/present':1,'usb/online':0,'usb/voltage_now':4000000,'usb/input_current_settled':50000,'battery/current_now':-350000,...supply};
+ return probe({level:24,status:3,...base})+['=====',...Object.entries(nodes).map(([k,v])=>`${k}=${v}`),'=====',wifi,'=====',airplane,'=====',brightness,'=====',front,'=====',ps].join('\n')+'\n';
+};
+const unpowered=text=>text.replace('USB powered: true','USB powered: false');
+test('the charger, Wi-Fi, the screen and the XHS process are read next to what was read before',()=>{
+ const got=parseProbe(unpowered(more()));
+ assert.deepEqual(got.battery,{level_pct:24,temp_c:31.2,voltage_mv:4050,input_max_ma:500,status:'discharging',health:'good',powered:false,
+  charge_switch_suspended:false,usb_present:true,usb_online:false,vbus_mv:4000,input_settled_ma:50,current_ma:-350});
+ assert.deepEqual(got.network,{wifi_enabled:true,ssid:'Office, 5G',rssi:-55,airplane_mode:0});
+ assert.deepEqual(got.display,{wakefulness:'Awake',brightness:120,locked:false,xhs_foreground:false});
+ assert.deepEqual(got.runtime,{xhs_bg_cpu_pct:7.9});
+ assert.equal(got.stays_awake,false);assert.equal(got.uptime_s,86400);
+ const other=parseProbe(more({supply:{'battery/input_suspend':1,'usb/voltage_now':5012,'usb/input_current_settled':500,'battery/current_now':120},airplane:'1',brightness:'null',
+  wifi:'Wi-Fi is disabled\nmWifiInfo SSID: <unknown ssid>, BSSID: <none>, RSSI: -127',front:WINDOWS.xhs+'\nmWakefulness=Dozing\n    mKeyguardShowing=true',ps:'%CPU   PID ARGS'}));
+ assert.deepEqual([other.battery.charge_switch_suspended,other.battery.vbus_mv,other.battery.input_settled_ma,other.battery.current_ma],[true,5012,500,120],'some kernels count in thousandths');
+ assert.deepEqual(other.network,{wifi_enabled:false,ssid:null,rssi:null,airplane_mode:1});
+ assert.deepEqual(other.display,{wakefulness:'Dozing',brightness:null,locked:true,xhs_foreground:true});
+ assert.equal(other.runtime.xhs_bg_cpu_pct,0,'XHS does not run');
+ assert.equal(parseProbe(more({wifi:'Wi-Fi is enabled\nmWifiInfo SSID: Plain, BSSID: 02:00'})).network.ssid,'Plain','Android 9 writes no quotes');
+});
+// toybox cuts a process NAME to 15 characters: "com.xingin.xhs:" for every child process.
+test('the CPU of XHS is counted by the full command line of each process, wherever it stands in the list',()=>{
+ for(const [line,cpu] of [['  7.5 12345 com.xingin.xhs',7.5],['7.5 1 com.xingin.xhs:pushservice',7.5],[' 7.5 12 com.xingin.xhs --flag value',7.5],['  7.5 12 com.xingin.xhs   ',7.5],['  7 12 com.xingin.xhs:p1 -x',7],
+  [' 9.0 12 com.xingin.xhsother',0],[' 9.0 12 sh -c am force-stop com.xingin.xhs',0],[' 9.0 12 /system/bin/sh com.xingin.xhs',0],[' 9.0 com.xingin.xhs',0]])assert.equal(xhsCpu('%CPU   PID ARGS\n'+line+'\n'),cpu,line);
+ assert.equal(xhsCpu(' 1.5 1 com.xingin.xhs\n 2.0 2 com.xingin.xhs:pushservice'),3.5);assert.equal(xhsCpu(' \n'),null);
+ const {SHELL}=require('../tools/brain/red_lines');
+ assert.equal(SHELL.xhsProcessRead,'ps -A -o pcpu,pid,args');assert.ok(PROBE.includes('ps -A -o pcpu,pid,args | grep -E "ARGS|com.xingin.xhs"'));assert.doesNotMatch(PROBE+SHELL.xhsProcessRead,/pid,name/);
+});
+test('what a phone does not have or does not say is null, and costs nothing else',()=>{
+ const got=parseProbe(more({supply:Object.fromEntries(['battery/input_suspend','usb/present','usb/online','usb/voltage_now','usb/input_current_settled','battery/current_now'].map(k=>[k,''])),
+  wifi:'',airplane:'null',brightness:'',front:'mCurrentFocus=null',ps:''}));
+ assert.equal(got.battery.level_pct,24);
+ for(const [name,value] of Object.entries({...got.network,...got.display,...got.runtime,s:got.battery.charge_switch_suspended,p:got.battery.usb_present,o:got.battery.usb_online,v:got.battery.vbus_mv,i:got.battery.input_settled_ma}))assert.equal(value,null,name);
+ // adb of the old protocol mixes the error text into the output.
+ assert.equal(parseProbe(more().replace('usb/online=0','cat: /sys/class/power_supply/usb/online: Permission denied\nusb/online=')).battery.usb_online,null);
+ // Nothing of it for a file written before.
+ assert.deepEqual(Object.keys(parseProbe(probe())).sort(),['battery','data_free_pct','mem_available_pct','stays_awake','thermal','uptime_s']);
+});
+test('a charger that gives nothing, and Wi-Fi that is off, are named; what we or a person switched off is not',()=>{
+ const of=(options={},base={})=>warningsOf({connection:'device',...parseProbe(unpowered(more(options,base))),data_free_pct:50}).filter(w=>!/^BATTERY/.test(w));
+ assert.deepEqual(of(),['USB_VBUS_SAG','POWER_DISCHARGING_ON_USB']);
+ assert.deepEqual(of({supply:{'battery/input_suspend':1}}),[],'our own switch');
+ assert.deepEqual(of({supply:{'battery/input_suspend':''}}),['USB_VBUS_SAG','POWER_DISCHARGING_ON_USB'],'an unreadable switch excuses nothing');
+ assert.deepEqual(of({supply:{'usb/voltage_now':4500000}}),['POWER_DISCHARGING_ON_USB']);
+ assert.deepEqual(of({supply:{'usb/online':1,'usb/voltage_now':4900000}},{status:2}),[]);
+ assert.deepEqual(of({supply:{'usb/present':0,'usb/voltage_now':0}}),[],'unplugged is not a bad charger');
+ const wifi='Wi-Fi is disabled';
+ assert.deepEqual(of({wifi,supply:{'usb/present':0}}),['WIFI_DISABLED']);
+ assert.deepEqual(of({wifi,airplane:'1',supply:{'usb/present':0}}),[]);
+ assert.deepEqual(of({wifi,airplane:'null',supply:{'usb/present':0}}),[],'not known to be off by itself');
+});
+test('the charger nodes are read as root only when the shell may not, and a phone without root keeps the rest',async()=>{
+ const closed=more({supply:{'battery/input_suspend':'','usb/online':''}}),calls=[];
+ const pass=async root=>{calls.length=0;return (await collect({listening:async()=>true,now:NOW,execute:async(_bin,args)=>{
+  if(args[0]==='devices')return {stdout:'List of devices attached\ns1 device usb:3-1\n'};
+  calls.push(args[3]);if(!args[3].startsWith('su -c '))return {stdout:closed};
+  if(!root)throw Error('su: not found');return {stdout:root};}})).devices.s1;};
+ let got=await pass('battery/input_suspend=1\nusb/online=1\nusb/voltage_now=\n');
+ assert.deepEqual([got.battery.charge_switch_suspended,got.battery.usb_online,got.battery.vbus_mv,got.error],[true,true,4000,undefined]);
+ assert.equal(calls.length,2);assert.doesNotMatch(calls[1],/>|echo [01]\b|input |settings|kill/,'root reads too, and does nothing else');
+ got=await pass(null);
+ assert.deepEqual([got.battery.charge_switch_suspended,got.battery.level_pct,got.network.ssid,got.error],[null,24,'Office, 5G',undefined]);
+ assert.doesNotMatch(PROBE,/\bsu\b|input |am |pm |settings put|>/);assert.match(PROBE,/; true$/,'an empty grep at the end is no failed probe');
 });
