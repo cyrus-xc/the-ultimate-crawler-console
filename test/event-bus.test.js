@@ -3,6 +3,7 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),{execFileSync}=require('node:child_process');
 const {Store}=require('../service/store'),{Scheduler}=require('../service/scheduler'),{createServer}=require('../service/server');
+const {Pacer,loadProfile}=require('../service/pacer');
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const TOKEN='fixture-event-bus-credential-00000000',NEVER=600000;
 const request=key=>({schema_version:'crawler.request.v1',idempotency_key:key,platform:'xiaohongshu',operation:'post.detail',effort:'full',targets:[{post_id:key}]});
@@ -40,6 +41,23 @@ test('a job from another process, and one whose event was lost, are found by the
  f.store.changed=()=>{};   // whatever may go wrong on the way
  f.store.submit(request('lost'));
  await until(()=>f.ran.includes('lost'),1500);
+});
+
+test('a phone whose brake is lifted gets the job that waited for it at once, over the route as well',async t=>{
+ const id='android:7e9c701e',noon=Date.UTC(2026,11,25,4)-performance.now(),now=()=>Math.round(noon+performance.now());   // 12:00 in China: it is awake
+ const store=new Store(':memory:',{now}),pacer=new Pacer(store,loadProfile('human_v1'),{now,rhythmPlanFile:null,standbyFile:null}),ran=[];
+ store.register({id,kind:'android',serial:'7e9c701e',capabilities:[{platform:'xiaohongshu',operation:'post.detail'}]});
+ const scheduler=new Scheduler(store,new Map([[id,{version:'1',execute:async({claim,commit})=>{ran.push(claim.target.post_id);commit({items:[{key:'n',value:{body:'x'}}]});}}]]),{pacer});
+ const server=createServer({store,token:TOKEN,scheduler,pacer,idleSweepMs:0});await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ t.after(async()=>{await scheduler.close();server.closeAllConnections();await new Promise(r=>server.close(r));store.close();});
+ scheduler.pollMs=NEVER;scheduler.start();
+ const braked=()=>pacer.brake(id,'VERIFICATION_REQUIRED',pacer.row(id,now()),now());
+ const lift=[()=>pacer.clearBrake(id),()=>fetch(`http://127.0.0.1:${server.address().port}/v1/devices/${encodeURIComponent(id)}/unbrake`,{method:'POST',headers:{authorization:'Bearer '+TOKEN,'content-type':'application/json'},body:'{"confirmed":true}'})];
+ for(const [i,free] of lift.entries()){
+  braked();store.submit(request('waits'+i));await sleep(250);assert.equal(ran.length,i,'it is in its brake');
+  store.db.prepare('UPDATE device_pacing SET next_at=0 WHERE device_id=?').run(id);   // the pause after the job before is not the point
+  await free();await until(()=>ran.length===i+1,1000);
+ }
 });
 
 test('by default it looks once a second when nothing happens, and ten times a second at most when much does',async t=>{
