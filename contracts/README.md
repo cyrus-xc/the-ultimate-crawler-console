@@ -107,7 +107,7 @@ Node read the same files and verify object and observation hashes before use.
 | Result source | Durable data |
 | --- | --- |
 | XHS Web | `data.raw_ref` replaces `data.raw` and points at that original raw body; its note/feeds/comments remain addressable by pointer. |
-| XHS native | `data.response_ref` replaces `data.response`. `data.raw` retains the explicit normalized business projection, with duplicate `_native_original` removed. `data.raw.native_profile_ref` replaces native_profile and points into the original response. Never append Web `/note` paths to this response reference. |
+| XHS native | `data.response_ref` replaces `data.response`, and `data.native_responses[].response_ref` each response of a visit that brought several; `data.native_evidence[].raw_ref` is the response that evidence belongs to. `data.raw` retains the explicit normalized business projection, with duplicate `_native_original` removed. `data.raw.native_profile_ref` replaces native_profile and points into the original response. Never append Web `/note` paths to this response reference. |
 | Douyin | `data.records[].raw_ref` replaces each record body. Endpoint, capture clock and request metadata remain. Duplicate `data.body` and `data.items` are omitted. A resolved link retains explicit `data.resolved_url`, `post_id` and `user_id` when observed. |
 
 Result reads return these references without automatic hydration. A consumer
@@ -119,3 +119,10 @@ history retain their existing semantics. Archive failures are item errors, never
 a phone/device fault. Removing a queue/run reference does not garbage-collect a
 shared original. Historical conversion is a separately verified migration;
 starting this service never silently rewrites historical rows.
+
+Results of a request that was over 14 days ago are made small
+([retention](../service/result_retention.js), `CRAWLER_RESULT_RETENTION_DAYS`):
+`data.raw` and `data.native_list_observations` are gone, and `data.pruned` says
+when and how big the row was. Only a phone read whose every response is in the
+archive is treated so; `data.native_responses[].response_ref` leads to each of
+them. A client that needs the views later than that keeps its own copy.

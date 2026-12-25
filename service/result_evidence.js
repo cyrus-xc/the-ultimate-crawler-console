@@ -35,7 +35,12 @@ function persistResult(store,claim,value){
     delete data.raw.native_profile;data.raw.native_profile_ref={...ref,pointer};
    }
   }
-  if(Array.isArray(data.native_evidence))data.native_evidence=data.native_evidence.map(e=>({...e,raw_ref:ref}));
+  // One visit can bring several responses (a page fetched ahead, a related one). Each is an original of its own, with its
+  // own evidence; until 12-25 only the first was archived, and all of them stayed in the queue as well.
+  const pages=Array.isArray(data.native_responses)?data.native_responses:[];
+  const refs=pages.map(page=>page.response===undefined?page.response_ref||ref:page.response===response?ref:capture(page.response,{stamp:page.observed_at}));
+  if(pages.length)data.native_responses=pages.map(({response:_,...page},i)=>({...page,response_ref:refs[i]}));
+  if(Array.isArray(data.native_evidence))data.native_evidence=data.native_evidence.map((e,i,all)=>({...e,raw_ref:all.length===refs.length?refs[i]:ref}));
  }else if(Object.hasOwn(data,'raw')){
   data.raw_ref=capture(data.raw);delete data.raw;
  }

@@ -372,7 +372,7 @@ test('combined comment pages count only projected comments while retaining surve
  f.worker.dispatch();await Promise.all(f.worker.active.values());const value=f.store.results(f.request.id)[0].payload;
  assert.equal(f.store.request(f.request.id).state,'succeeded');assert.deepEqual(value.data.raw.comments.list.map(c=>c.id),['c1','c2']);
  assert.equal(value.data.non_comment_count,2);assert.equal(value.data.native_evidence.length,2);assert.equal(value.data.end_observed,true);
- assert.equal(value.data.native_responses.reduce((total,r)=>total+r.response.data.comments.length,0),4);
+ assert.equal(value.data.native_responses.reduce((total,r)=>total+f.store.rawEvidence.readJson(r.response_ref).data.comments.length,0),4,'both responses, surveys included, are in the archive');
 });
 
 test('phone registry uses each device version contract independently',t=>{

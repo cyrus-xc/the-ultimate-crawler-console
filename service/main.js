@@ -12,7 +12,7 @@ async function start({env=process.env,listen=true}={}){
  const barrier=new LegacyBarrier(deviceControl?env.CRAWLER_LEGACY_ANDROID_LOCK_DIR:root,root);
  await barrier.acquire();
  require('../adapters/xhs-web/adapter').cleanupStaleSessionDirs(root);
- let store,gateway,inventory,scheduler,server,closing,displays,desktop,registrationTimer,provisioner,connectionRecovery,chargeHold,warmup,webActivity,pacer=null;
+ let store,gateway,inventory,scheduler,server,closing,displays,desktop,registrationTimer,provisioner,connectionRecovery,chargeHold,warmup,webActivity,retention,pacer=null;
  const telemetryFile=path.join(root,'watcher','device-telemetry.json');
  const close=()=>{
   if(closing)return closing;
@@ -21,6 +21,7 @@ async function start({env=process.env,listen=true}={}){
    // Stop accepting work and drain writers before returning their allocations.
    const stopped=server?.listening?new Promise(resolve=>server.close(resolve)):Promise.resolve();
    await attempt(()=>chargeHold?.close());
+   await attempt(()=>retention?.close());
    await attempt(()=>connectionRecovery?.close());
    await attempt(()=>warmup?.close());
    await attempt(()=>webActivity?.close());
@@ -118,6 +119,8 @@ async function start({env=process.env,listen=true}={}){
     // PHONE_ACTIVITY=1 for every phone, or a comma list of phone ids.
     phoneActivity,onError:error=>process.stderr.write((error.code||'WEB_ACTIVITY_FAILED')+String.fromCharCode(10))}).start();
   }
+  const {ResultRetention,retentionDays}=require('./result_retention');
+  retention=new ResultRetention(store,{days:retentionDays(env.CRAWLER_RESULT_RETENTION_DAYS),onError:error=>process.stderr.write((error.code||'RESULT_RETENTION_FAILED')+'\n')}).start();
   server=createServer({store,token,gateway,inventory,scheduler,barrier,displays,provisioner,connectionRecovery,warmup,pacer,webActivity,telemetryFile});
   const {DesktopControl}=require('./desktop_control');desktop=new DesktopControl(store,{token,port:Number(env.CRAWLER_VNC_PORT||15910)});desktop.attach(server);
   const port=Number(env.CRAWLER_PORT||18323);if(!Number.isInteger(port)||port<1||port>65535)throw Object.assign(Error('INVALID_PORT'),{code:'INVALID_PORT'});
