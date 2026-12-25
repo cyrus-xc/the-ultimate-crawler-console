@@ -621,7 +621,7 @@ class Watcher {
    const pacingCfg=JSON.parse(fs.readFileSync(path.join(__dirname,'..','..','config','pacing.json'),'utf8'));
    const outFile=path.join(this.dir,'rhythm-plan.json');
    const histFile=path.join(this.dir,'rhythm-history.jsonl');
-   const res=await planDailyRhythm({db:this.db,pacingCfg,ask:(s,u,o)=>this.ask(s,u,o),outFile,historyFile:histFile,now});
+   const res=await planDailyRhythm({db:this.db,pacingCfg,ask:(s,u,o)=>this.ask(s,u,o),model:this.state.model?.served||'local',outFile,historyFile:histFile,now});
    if(res?.planned?.length){
     this.journal('Qwen anti-bot rhythm plan',res.planned.map(p=>`- ${p.device_id} (${p.tier}): daily_cap=${p.daily_cap}, gap_x=${p.gap_multiplier}, style=${p.burst_style}, prebrake=${p.friction_prebrake} — ${p.reason}`).join('\n'));
    }

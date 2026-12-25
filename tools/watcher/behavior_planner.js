@@ -459,7 +459,8 @@ function deconflictPhonePeaks(devicesMap, day, sleepMap = PHONE_SLEEP_HOURS) {
 // Every device with a persona, and every phone in config/pacing.json: a new phone had no plan until its name was written here too.
 const plannedDevices = (pacingCfg) => [...new Set([...Object.keys(PERSONAS), ...Object.keys(pacingCfg?.human_v1?.android?.devices || {})])];
 
-async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null, deviceIds = plannedDevices(pacingCfg), now = Date.now(), force = false } = {}) {
+// `model`: the name of the model that is served, for the plan's `by`. A plan the rules made says 'code'.
+async function planDailyRhythm({ db, pacingCfg, ask, model = 'local', outFile, historyFile = null, deviceIds = plannedDevices(pacingCfg), now = Date.now(), force = false } = {}) {
   const day = localDay(now);
   let existing = { devices: {} };
   try { existing = JSON.parse(fs.readFileSync(outFile, 'utf8')); } catch {}
@@ -520,44 +521,23 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
     });
   }
 
-  if (due.length === 1) {
-    const item = due[0];
+  if (due.length) {
+    // One call for all that are due (1 LLM call/day), so that no two devices live the same day.
+    const alone = due.length === 1 ? due[0] : null;
     let answer = null;
     try {
-      answer = await ask(SYSTEM, JSON.stringify({ ...item.payload, fleet_share: fleetShare, fleet_mode: fleetMode }), { maxTokens: 350, timeoutMs: 60000, lane: 'batch' });
+      answer = await (alone
+        ? ask(SYSTEM, JSON.stringify({ ...alone.payload, fleet_share: fleetShare, fleet_mode: fleetMode }), { maxTokens: 350, timeoutMs: 60000, lane: 'batch' })
+        : ask(BATCH_SYSTEM, JSON.stringify({ weekday, fleet_mode: fleetMode, fleet_share: fleetShare, devices: due.map(d => d.payload) }), { maxTokens: 260 * Math.max(5, due.length), timeoutMs: 90000, lane: 'batch' }));
     } catch { answer = null; }
-    const allowedCodes = new Set([
-      ...(item.tel.friction_codes || []).map(x => x.code),
-      ...(item.tel.last_brake_reason ? [item.tel.last_brake_reason] : []),
-    ]);
-    const plan = parseBehaviorAnswer(answer, item.bounds, {
-      frictionCount: item.tel.friction_24h,
-      yesterdayCount: item.tel.last_3_days[0]?.items ?? null,
-      hoursSinceBrake: item.tel.hours_since_brake,
-      brakeActive: item.tel.brake_active,
-      allowedCodes,
-      shareStatus: item.shareStatus,
-      sleepHours: item.sleepHours,
-      seed: `${item.id}:${day}`,
-    });
-    if (plan) {
-      updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen4', ...plan };
-      planned.push({ device_id: item.id, ...updated.devices[item.id] });
-    }
-  } else if (due.length > 1) {
-    // Single batched Qwen call for 5-device cross-device anti-correlation (1 LLM call/day!)
-    let answer = null;
-    try {
-      answer = await ask(BATCH_SYSTEM, JSON.stringify({ weekday, fleet_mode: fleetMode, fleet_share: fleetShare, devices: due.map(d => d.payload) }), { maxTokens: 260 * Math.max(5, due.length), timeoutMs: 90000, lane: 'batch' });
-    } catch { answer = null; }
-    const map = parseBatchMap(answer) || {};
+    const each = alone ? null : parseBatchMap(answer) || {};
     for (const item of due) {
-      const sub = map[item.id];
+      const own = alone ? answer : each[item.id] ? JSON.stringify(each[item.id]) : null;
       const allowedCodes = new Set([
         ...(item.tel.friction_codes || []).map(x => x.code),
         ...(item.tel.last_brake_reason ? [item.tel.last_brake_reason] : []),
       ]);
-      const plan = parseBehaviorAnswer(sub ? JSON.stringify(sub) : null, item.bounds, {
+      const plan = parseBehaviorAnswer(own, item.bounds, {
         frictionCount: item.tel.friction_24h,
         yesterdayCount: item.tel.last_3_days[0]?.items ?? null,
         hoursSinceBrake: item.tel.hours_since_brake,
@@ -568,7 +548,7 @@ async function planDailyRhythm({ db, pacingCfg, ask, outFile, historyFile = null
         seed: `${item.id}:${day}`,
       });
       if (plan) {
-        updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: 'qwen4', ...plan };
+        updated.devices[item.id] = { day, planned_at: now, tier: item.bounds.tier, by: model, ...plan };
         planned.push({ device_id: item.id, ...updated.devices[item.id] });
       }
     }

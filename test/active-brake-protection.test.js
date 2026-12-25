@@ -82,11 +82,11 @@ test("today's unprotected plan is replaced once while braked, even with the mode
     const oppo = { day, daily_cap: 76, peak_hours: [8, 9], quiet_hours: [15], friction_prebrake: true };
     fs.writeFileSync(f.outFile, JSON.stringify({ devices: { [REDMI]: { day, ...LAX }, [OPPO]: oppo } }));
     let calls = 0;
-    const run = () => bp.planDailyRhythm({ db: f.store.db, pacingCfg, outFile: f.outFile, deviceIds: [REDMI, OPPO], now: NOW, ask: async () => { calls++; return answer; } });
+    const run = () => bp.planDailyRhythm({ db: f.store.db, pacingCfg, outFile: f.outFile, deviceIds: [REDMI, OPPO], now: NOW, model: 'served-model-9b', ask: async () => { calls++; return answer; } });
     assert.deepEqual((await run()).planned.map((p) => p.device_id), [REDMI]);
     const saved = JSON.parse(fs.readFileSync(f.outFile, 'utf8')).devices;
     assertProtected(saved[REDMI]);
-    assert.equal(saved[REDMI].by, answer ? 'qwen4' : 'code');
+    assert.equal(saved[REDMI].by, answer ? 'served-model-9b' : 'code', 'the model that was asked, or the rules');
     assert.deepEqual(saved[OPPO], oppo);
     assert.equal((await run()).planned.length, 0, 'a protected plan is not planned again');
     assert.equal(calls, 1);
@@ -100,6 +100,25 @@ test('a batch answer that omits the braked device still protects it; without a b
   assert.deepEqual(res.planned.map((p) => p.device_id), [REDMI]);
   assertProtected(res.planned[0]);
   assert.equal(bp.parseBehaviorAnswer(null, REC, {}), null);
+});
+
+test('the plan of each device names the model that is served now, whatever it is called', async (t) => {
+  const f = fixture(t);
+  f.brake(REDMI, NOW - 38 * HOUR, NOW + 10 * HOUR);
+  const asked = [];
+  const answer = JSON.stringify({ devices: { [OPPO]: { ...LAX, daily_cap: 80 }, [DOUYIN]: { ...LAX, reason: 'Steady.' } } });
+  const w = new Watcher({ runtime: f.runtime, env: { LOCAL_LLM_URL: 'http://127.0.0.1:18199', WATCHER_ENABLE_RHYTHM_PLAN: '1' }, now: () => NOW,
+    fetchImpl: async (url, o) => { asked.push(o.headers['X-LLM-Lane']); return { ok: true, json: async () => ({ choices: [{ message: { content: answer } }] }) }; } });
+  t.after(() => w.db.close());
+  const by = async (state) => {
+    w.state.model = state;
+    fs.rmSync(path.join(w.dir, 'rhythm-plan.json'), { force: true });
+    return Object.fromEntries((await w.refreshBehaviorPlan(NOW)).planned.map((p) => [p.device_id, p.by]));
+  };
+  // The Redmi is in a brake and the model said nothing of it: that plan is the rules' own.
+  assert.deepEqual(await by({ up: true, served: 'served-model-9b' }), { [OPPO]: 'served-model-9b', [REDMI]: 'code', [DOUYIN]: 'served-model-9b' });
+  assert.deepEqual(await by({ up: true, served: null }), { [OPPO]: 'local', [REDMI]: 'code', [DOUYIN]: 'local' });
+  assert.deepEqual(asked, ['batch', 'batch'], 'one call for all of them');
 });
 
 test('facts name the platform and surface of the device', () => {
