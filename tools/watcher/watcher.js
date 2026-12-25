@@ -37,6 +37,7 @@ const {probePhoneProxy,auditFleetProxyIsolation,NETWORK_SUSPECT_CODES}=require('
 const {planDailyRhythm}=require('./behavior_planner');
 const {isQuietHours,resolveChatId,formatFeishuText,recordOvernightHeld,healOvernightHeld,defaultHoldKey}=require('./feishu_policy');
 const {MIN,HOUR,DAY,OFFSET,localDay,stamp,nameOf,BAD_ACCOUNT_AUTH,DETECTION}=require('./common');
+const {isAuthCode}=require('../../service/auth_risk');
 const config=require('../settings');
 
 const AGENT='crawler',FIX_PER_DAY=3,WEB_FIX_PER_DAY=2,LLM_PER_HOUR=40,SAME_QUESTION_MS=10*MIN,FAST_MS=15000;
@@ -432,7 +433,7 @@ class Watcher {
     }
    }
    }else if(Object.keys(faults).length){
-    const authVal=Object.values(faults).find(v=>/(?:VERIFICATION|CAPTCHA|LOGIN|RELOGIN|RESTRICT|BANNED)/i.test(String(v||'')));
+    const authVal=Object.values(faults).find(isAuthCode);
     if(!d.quarantined||authVal)codes.push('DEVICE_FAULT:'+(authVal||Object.values(faults)[0]));
    }
    // Not seen by adb at all (unplugged, off, or USB switched away from file

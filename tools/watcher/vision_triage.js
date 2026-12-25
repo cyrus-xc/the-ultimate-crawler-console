@@ -9,6 +9,7 @@ const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
 const { localModel } = require('../settings');
 const { assertWritable, storedNow } = require('../brain/live_guard');
+const { FORBIDDEN_SCREEN_RE, FEED_CARD_RE, AUTH_WORDS, RISK_WORDS, nodeLabel, hasAuthOrRiskNode, tapBlock } = require('../../service/auth_risk');
 
 const TRIAGE_CODES = new Set([
   'APP_WARNING_CANCEL_UNAVAILABLE',
@@ -31,18 +32,10 @@ const CLASSES = new Set([
   'unknown',
 ]);
 
-// Permanent Red Line #1 code guards: NEVER tap when security/auth/risk text is on screen
+// Permanent Red Line #1 code guards: NEVER tap when security/auth/risk text is on screen (service/auth_risk.js holds the words)
 // or when the suggested button would grant permissions, install updates, log in, or pay.
-// FORBIDDEN_SCREEN_RE also stops the phone, so it names only what XHS shows when it refuses us, with the wordings
-// the follow and browse code stops for (adapters/xhs-phone/social.js DENIED, warmup.js). "该账号…" is about the other side.
-const FORBIDDEN_SCREEN_RE = /安全验证|安全限制|滑块|滑动验证|拼图验证|图形验证|短信验证|验证码|手机号登录|扫码登录|请先登录|访问(?:已被|被|受)限制|检测到异常访问|账号(?:异常|违规|封禁|已退出登录|下线提示)|(?<!该|此|对方)账号(?:存在|已被|被)(?:异常|违规|限制|封禁|冻结)|(?:操作|访问|发送)(?:过于|太)?频繁|频繁操作|请完成验证|slide to verify|security (?:check|verification|restrictions?)|captcha|verification (?:code|required)|log ?in to|sign ?in to|please (?:log ?in|sign ?in)|logged out|access (?:is )?restricted|account (?:restricted|suspended|banned|abnormal)|your account (?:is|was|has been) (?:temporarily )?(?:restricted|suspended|banned|abnormal)|switch account|unusual (?:access|activity)|보안 인증|인증 코드/i;
-// Wider lists for one question only: may something on this screen be tapped away without a person? The text may be of any length.
-const AUTH_WORDS = /验证|登录|滑块|手机号|密码|Verif|Log ?in|Sign ?in|captcha|password|인증|로그인/i;
-const RISK_WORDS = /异常|风险|频繁|违规|违反|禁言|限制|封禁|unusual|frequent|restrict|violat|suspend|abnormal|switch account|비정상|제한/i;
-const BARE_AUTH_BTN_RE = /^(?:log ?in|sign ?in|登录|立即登录|登录\/注册|注册\/登录|로그인)$/i;
 const FORBIDDEN_BUTTON_RE = /立即安装|免流量升级|立即升级|立即更新|去更新|去升级|下载更新|开启通知|去开启|去设置|允许|始终允许|仅使用期间允许|同意并继续|同意|去评分|立即登录|登录|注册|验证|去验证|支付|付款|购买|充值|确认付款|install|update now|upgrade|turn on|allow|enable|agree|accept|settings|rate now|log ?in|sign ?in|verify|pay now|buy|purchase/i;
 const SAFE_DISMISS_RE = /^(?:知道了|我知道了|好的|取消|关闭|跳过|暂不|以后再说|稍后再说|暂不更新|暂不升级|暂不开启|不再提示|不用了|下次再说|残忍拒绝|先不|不了|Got it|OK|Ok|Cancel|Close|Skip|Not now|No thanks|No, thanks|Dismiss|Later|Maybe later|Don't show again|확인|알겠어요|취소|닫기|나중에|다시 보지 않기|건너뛰기)$/i;
-const FEED_CARD_RE = /^(?:笔记|视频|图文|图片|Note|Video|Image|Photo|Post)(?:[,，]|\s{2,})[\s\S]+(?:来自|from )/i;
 
 const VISION_SYSTEM = `You inspect a Xiaohongshu Android app screenshot taken when automation encountered a popup or UI stall.
 Classify the visible screen strictly into ONE category and return JSON only:
@@ -75,31 +68,11 @@ subject says what the problem on screen is about:
 - normal_page: an ordinary page with no error or prompt.
 - unknown: you cannot tell. Prefer unknown with low confidence over a guess.`;
 
-const nodeLabel = n => String(n?.text || n?.['content-desc'] || '').trim();
 const screenFingerprint = nodes => (nodes || []).map(nodeLabel).filter(Boolean).join('|');
 
 // The only labels a model may name for a tap: a known close, cancel or later button, word for word.
 // "确定", "删除" or "关注" passed here while only the forbidden list was asked.
 const isSafeDismissLabel = text => SAFE_DISMISS_RE.test(String(text || '').trim().replace(/[.!。！]+$/, ''));
-
-function hasAuthOrRiskNode(nodes) {
-  if (!Array.isArray(nodes) || !nodes.length) return false;
-  for (const n of nodes) {
-    const lbl = nodeLabel(n);
-    if (!lbl) continue;
-    // Ignore ordinary feed cards whose titles might mention words like "login" or "异常"
-    if (FEED_CARD_RE.test(lbl)) continue;
-    if (lbl.length <= 120 && (FORBIDDEN_SCREEN_RE.test(lbl) || BARE_AUTH_BTN_RE.test(lbl))) return true;
-  }
-  return false;
-}
-
-// Why nothing on this screen may be tapped away: it could not be read, or it shows login, verification or risk wording.
-function tapBlock(nodes) {
-  if (!Array.isArray(nodes) || !nodes.length) return 'screen_unreadable';
-  const risky = l => !FEED_CARD_RE.test(l) && (AUTH_WORDS.test(l) || RISK_WORDS.test(l));
-  return hasAuthOrRiskNode(nodes) || nodes.map(nodeLabel).some(risky) ? 'auth_or_risk_node' : null;
-}
 
 function parseDismissBox(rawBox) {
   if (!Array.isArray(rawBox) || rawBox.length !== 2) return null;

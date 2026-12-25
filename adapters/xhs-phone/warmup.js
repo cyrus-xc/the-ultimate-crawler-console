@@ -2,9 +2,9 @@
 const {problem}=require('../../service/contract');
 const {makeTransport}=require('./consumer');
 const {XhsNavigation,label}=require('./navigation');
+const {deniedIn}=require('../../service/auth_risk');
 
 const XHS='com.xingin.xhs';
-const denied=/访问已被限制|检测到异常访问|安全验证|验证码|请先登录|账号已退出登录|Security Restrictions|Account abnormal|Verification required/i;
 const feedTabs=/^(?:已选定\s*)?(首页|Home|홈)$/i;
 const discoverTabs=/^(?:已选定\s*)?(发现|Discover|Explore|발견)$/i;
 const cardKind=/^(视频|图文|图片|笔记|Video|Note|Image|Photo)(?:[,，]|\s+)/i;
@@ -77,7 +77,7 @@ async function browseFeed(adb,{guard,dwell,random,motion=Math.random,likeOk=()=>
   guard();
   // Navigation's reader dismisses only listed harmless dialogs (update prompt).
   const nodes=await nav.ui();
-  if(nodes.some(n=>denied.test(label(n))))fail('XHS_ACCESS_RESTRICTED');
+  if(deniedIn(nodes))fail('XHS_ACCESS_RESTRICTED');
   const app=own(nodes);
   if(!app.length)fail('APP_NOT_READY');
   return app;

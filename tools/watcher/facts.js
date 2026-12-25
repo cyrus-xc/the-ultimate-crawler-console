@@ -6,6 +6,8 @@
 // pacing value every time, so it always produced both, evidence or not.)
 const {summarize,HUMAN_BASELINE}=require('./guard');
 const {devicePlatform}=require('./behavior_planner');
+const {codesOf}=require('../../service/outage_codes');
+const {PLATFORM_SIGNALS}=require('../../service/auth_risk');
 
 const MIN=60000;
 const SITES={xiaohongshu:['XHS','Xiaohongshu'],douyin:['Douyin','Douyin'],bili:['Bilibili','Bilibili'],youtube:['YouTube','YouTube']};
@@ -49,14 +51,17 @@ const GLOSSARY={
  PLATFORM_RATE_LIMITED:'The platform rate-limited requests on this device; back off instead of retrying immediately.',
  CRAWLER_TIMEOUT:'A page or API read exceeded its timeout without completing.',
  ACCOUNT_LOGIN_EXPIRED:'The logged-in platform account session expired; human re-login required.',
+ LOGIN_EXPIRED:'The logged-in platform account session expired; human re-login required.',
+ CRAWLER_RELOGIN_REQUIRED:'The XHS web session was logged out: a person has to scan its QR code again.',
+ ACCOUNT_REQUIRED:'The App on the phone shows a login or verification page.',
+ AUTH_REQUIRED:'The platform refused the read without a login.',
+ XHS_ACCOUNT_RESTRICTED:'The XHS account is held until a person has checked it.',
  DOUYIN_WORKER_PROTOCOL:'The Douyin web worker wrote unexpected output on its protocol stream; transient worker glitch, auto-recoverable.',
  DOUYIN_READ_FAILED:'The Douyin web worker failed a read cleanly without a platform verification/login wall; transient worker glitch, auto-recoverable.',
  IP_COLLISION:'Two or more fleet phones share the same exit IP, proxy relay endpoint, or direct-Wi-Fi egress group: high cross-account correlation risk.',
  ASN_COLLISION:'Two or more active fleet phones share the same carrier ASN: moderate carrier correlation warning.',
 };
 const meaningOf=(code,device)=>SITE_MEANING[code]?.(deviceContext(device).site)??GLOSSARY[code]??null;
-const PLATFORM_SIGNALS=new Set(['VERIFICATION_REQUIRED','CRAWLER_VERIFICATION_REQUIRED','LOGIN_OR_VERIFICATION_REQUIRED',
- 'XHS_ACCESS_RESTRICTED','XHS_NOTE_IDS_ALTERED','CRAWLER_ACCESS_RESTRICTED','ACCESS_RESTRICTED','PHONE_CAPTCHA']);
 const STALL_CODES=new Set(['SEARCH_NEXT_PAGE_UNAVAILABLE','PHONE_PAGE_RESPONSE_UNOBSERVED']);
 const SEARCH_OPS=new Set(['search.posts','place.search']);
 // Labels of an ordinary search result page (tabs), in both XHS builds.
@@ -81,7 +86,7 @@ const REVIEW={
  shared_exit_ip:'config/phone-proxies.json (dedicate a unique exit IP/relay/ASN per phone)',
  session_expiry:null,notice_only:null,our_ui_miss:null,
 };
-const RESTRICTED=new Set(['XHS_ACCESS_RESTRICTED','CRAWLER_ACCESS_RESTRICTED','ACCESS_RESTRICTED']);
+const RESTRICTED=codesOf('restriction'),LOGGED_OUT=codesOf('auth');
 // XHS words a notice about another user as "that account", and one about us as "your account".
 const TARGET_NOTICE=/^(?:该(?:账号|帐号|用户)|this (?:account|user)\b)/i;
 // REVIEW is worded for phones; a web device has its own pacing section and no phone activity.
@@ -158,7 +163,7 @@ function incidentFacts(incident,seq,inputs,ctx={}){
  const candidates=[];
  const add=(id,evidence)=>candidates.push({id,evidence,review:reviewOf(id,incident.device)});
  if(code==='XHS_NOTICE')add('notice_only','a notice the phone dismissed; work went on');
- else if(code==='LOGIN_REQUIRED'&&facts.failed_30min===0)add('session_expiry',`logged out with ${facts.items_30min} items and no failure in the 30 min before`);
+ else if(LOGGED_OUT.has(code)&&facts.failed_30min===0)add('session_expiry',`logged out with ${facts.items_30min} items and no failure in the 30 min before`);
  else if(!facts.platform_signal&&!['UI_BLOCKED','UI_BLOCKED_BY_OVERLAY'].includes(code))add('our_ui_miss',meaning||code);
  // The look at the screen counts only when it was sure and soon after the failure.
  const notice=(incident.labels||[]).map(l=>String(l).trim()).find(l=>TARGET_NOTICE.test(l)),eye=incident.vision;

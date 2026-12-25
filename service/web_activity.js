@@ -9,6 +9,7 @@
 // Proposals and decisions live in SQLite (table activities).
 const fs=require('node:fs'),path=require('node:path');
 const {problem}=require('./contract');
+const {isAuthCode}=require('./auth_risk');
 const {seeded}=require('./pacer');
 const {applyReroutes}=require('./activity_reroute');
 
@@ -30,7 +31,6 @@ const REAL="coalesce(json_extract(payload,'$.dry_run'),0)=0";
 const MAYBE_POSTED="(kind='post' AND state='failed' AND json_extract(result,'$.code')='PUBLISH_UNCONFIRMED')";
 const clock=t=>{const [h,m]=String(t).split(':').map(Number);return (h*60+m)*MIN;};
 function loadPlan(file=path.join(__dirname,'..','config','activity.json')){try{return JSON.parse(fs.readFileSync(file,'utf8'));}catch{return {devices:{}};}}
-const accountFault=/LOGIN|VERIFICATION|ACCOUNT|RELOGIN|RESTRICTED/;
 // Reply flow columns on dm_threads. reply_for = the last_in_at the reading is
 // for; status 'no_response' = the creator stayed silent NO_RESPONSE_MS after
 // our last message: nothing more is ever sent to that creator (any account)
@@ -611,9 +611,9 @@ class WebActivity {
     this.store.event(null,'activity.failed',{device_id:device.id,kind:job.kind,code});
     if(error.scope==='platform'){
      // The same signals that brake collection brake this device.
-     if(this.pacer.brakeCodes.has(code)||accountFault.test(code))
+     if(this.pacer.brakeCodes.has(code)||isAuthCode(code))
       try{this.pacer.brake(device.id,code,this.pacer.row(device.id),this.now());}catch(e){this.onError(e);}
-     if(accountFault.test(code)){
+     if(isAuthCode(code)){
       const faults=this.store.devices().find(x=>x.id===device.id).faults;
       this.store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(JSON.stringify({...faults,xiaohongshu:code}),device.id);
       this.store.event(null,'device.login_required',{device_id:device.id,platform:'xiaohongshu',code});

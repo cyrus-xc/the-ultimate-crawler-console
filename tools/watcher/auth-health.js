@@ -6,6 +6,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
+const { isAuthCode } = require('../../service/auth_risk');
 
 const DAY_MS = 24 * 3600e3;
 const CST_OFFSET_MS = 8 * 3600e3;
@@ -90,7 +91,6 @@ function inspectCookieDb(cookiePath, { domainLike, anyRequired = [], allRequired
   }
 }
 
-const ACTIVE_AUTH_FAULT_RE = /(?:VERIFICATION|CAPTCHA|LOGIN|RESTRICT|BANNED)/i;
 const PROTECTED_AUTH_STATES = new Set(['verification_required', 'restricted', 'banned']);
 
 function readActiveDeviceFault(db, deviceId, platform) {
@@ -99,8 +99,8 @@ function readActiveDeviceFault(db, deviceId, platform) {
     const dev = db.prepare('SELECT faults FROM devices WHERE id=?').get(deviceId);
     if (dev?.faults) {
       const faults = JSON.parse(dev.faults);
-      const code = faults?.[platform] || Object.values(faults || {}).find((v) => ACTIVE_AUTH_FAULT_RE.test(String(v || '')));
-      if (code && ACTIVE_AUTH_FAULT_RE.test(String(code))) return String(code);
+      const code = faults?.[platform] || Object.values(faults || {}).find(isAuthCode);
+      if (isAuthCode(code)) return String(code);
     }
   } catch { /* ignore */ }
   return null;

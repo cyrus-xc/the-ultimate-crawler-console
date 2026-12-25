@@ -5,7 +5,7 @@
 // this same probe read as clear (returnHome).
 // Permanent Red-Line #2: NEVER clears device_pacing.brake_until or loosens pacing/caps.
 const { nodesFromXml } = require('../android/android_adb');
-const { hasAuthOrRiskNode } = require('../tools/watcher/vision_triage');
+const { hasAuthOrRiskNode } = require('./auth_risk');
 const { problem, PLATFORMS } = require('./contract');
 
 const PROBE_OWNER = 'local:post-control-probe';

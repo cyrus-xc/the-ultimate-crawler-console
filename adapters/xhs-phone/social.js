@@ -10,7 +10,8 @@ const {writeAndroidClipboard}=require('../../android/android_clipboard');
 const {XhsNavigation,label}=require('./navigation');
 const {knownIdentity}=require('./identity');
 const {wakeScreen}=require('./screen');
-const {XHS,fail,rect,viewport,DENIED,targetBanner,riskLabels,tabBar,isHome,clickable,isProfile,profileName,userRows,profileControls,followState,noteCards,onProfile,isNote,isInbox,isEditor,isPicker}=require('./social_screen');
+const {deniedIn,stopsPhonePlatform}=require('../../service/auth_risk');
+const {XHS,fail,rect,viewport,targetBanner,riskLabels,tabBar,isHome,clickable,isProfile,profileName,userRows,profileControls,followState,noteCards,onProfile,isNote,isInbox,isEditor,isPicker}=require('./social_screen');
 const {withFollow}=require('./social_follow');
 const {withDm,parseXhsTime,inboxThreads,isChat,chatMessages,inChat,sendButton}=require('./social_dm');
 const {withPublish,pickerTiles,topicViews,topicRows,publishButton,editorFields,noteText,textDiff}=require('./social_publish');
@@ -80,7 +81,8 @@ class SocialBase {
  async pause(min,max){this.guard();const ms=Math.round(this.between(min,max));await this.sleep(ms);this.guard();return ms;}
  async ui(){
   this.guard();const nodes=await this.nav.ui();
-  if(nodes.some(n=>DENIED.test(label(n))))fail('XHS_ACCESS_RESTRICTED','platform');
+  // Shown by XHS itself; the transport already stops on login/verification.
+  if(deniedIn(nodes))fail('XHS_ACCESS_RESTRICTED','platform');
   return nodes;
  }
  // Short feedback (toast/dialog) after one of our own actions: risk wording that
@@ -185,11 +187,10 @@ class XhsSocial extends withPublish(withDm(withFollow(SocialBase))) {
 }
 
 // ---- errors and lease -------------------------------------------------------
-const PLATFORM=/^(?:ACCOUNT_REQUIRED|LOGIN_OR_VERIFICATION_REQUIRED|LOGIN_REQUIRED|VERIFICATION_REQUIRED|XHS_ACCESS_RESTRICTED|XHS_ACCOUNT_RESTRICTED|APP_VERSION_MISMATCH)$/;
 const DEVICE=new Set(['DEVICE_UNAVAILABLE','DEVICE_REQUIRED','ADB_MISSING','INPUT_PERMISSION_REQUIRED','CLIPBOARD_REQUIRED','CLIPBOARD_PORT_BUSY','DEVICE_IDENTITY_MISMATCH','LEASE_LOST','DEVICE_CONTROL_LOST','UI_BLOCKED_BY_OVERLAY','APP_WARNING_DISMISS_FAILED','APP_WARNING_CANCEL_UNAVAILABLE']);
 function normalize(error){
  const code=/^[A-Z][A-Z0-9_]+$/.test(error?.code||'')?error.code:'ACTIVITY_FAILED';
- const scope=PLATFORM.test(code)?'platform':error?.scope&&['platform','device','item'].includes(error.scope)?error.scope:DEVICE.has(code)?'device':'item';
+ const scope=stopsPhonePlatform(code)?'platform':error?.scope&&['platform','device','item'].includes(error.scope)?error.scope:DEVICE.has(code)?'device':'item';
  const e=Object.assign(Error(code),{code,scope});
  const detail=error?.detail||(error?.pause&&error.message!==code?error.message:null);
  if(typeof detail==='string')e.detail=detail.slice(0,300);

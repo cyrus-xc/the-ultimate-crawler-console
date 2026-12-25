@@ -28,8 +28,6 @@ function viewport(nodes){
 const sameName=(a,b)=>String(a||'').replace(/\s+/g,' ').trim()===String(b||'').replace(/\s+/g,' ').trim();
 
 // ---- platform signals -------------------------------------------------------
-// Shown by XHS itself; the transport already stops on login/verification.
-const DENIED=/访问已被限制|检测到异常访问|安全验证|验证码|请先登录|账号已退出登录|Access (?:is )?restricted|unusual (?:access|activity)|Security (?:verification|restrictions?)|Account abnormal|Switch account|Verification code|Please log ?in|logged out/i;
 // Feedback right after our own follow/send/publish tap. Checked only on short
 // labels at that moment, so a note's body text cannot brake the account.
 const ACTION_RISK=/操作(?:过于|太)?频繁|频繁操作|账号(?:存在)?异常|功能(?:暂时)?(?:已)?(?:被)?限制|已被限制|禁言|违反社区|社区规范|暂时无法(?:关注|私信|发送|发布)|关注(?:已)?达(?:到)?上限|今日关注|发送过于频繁/;
@@ -156,7 +154,7 @@ const imageCount=nodes=>{for(const n of nodes){const m=label(n).match(/^图片,�
 const DAY=86400000,TZ=8*3600000;
 const normalizeText=s=>String(s||'').replace(/\r/g,'').replace(/[ \t]+\n/g,'\n').trim();
 
-module.exports={XHS,fail,rect,inside,area,clickable,enclosing,textsIn,viewport,sameName,DENIED,targetBanner,riskLabels,tabBar,isHome,isProfile,
+module.exports={XHS,fail,rect,inside,area,clickable,enclosing,textsIn,viewport,sameName,targetBanner,riskLabels,tabBar,isHome,isProfile,
  profileRedId,profileName,isNote,INBOX_HEADER_DESC,INBOX_END,INBOX_TAB,inboxTopNodes,isInbox,ALBUM_ENTRY,PLUS_DESC,PHOTOS_TAB,CLOSE_DESC,NEXT,nextWith,
  PUBLISH_BUTTON,POSTED,TITLE_HINTS,CONTENT_HINTS,isPublishSheet,isPicker,isImageEdit,isEditor,searchTabs,userRows,NOT_FOLLOWED,profileControls,followState,
  noteCards,onProfile,imageCount,DAY,TZ,normalizeText};

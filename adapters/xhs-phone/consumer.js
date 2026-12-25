@@ -7,6 +7,7 @@ const {XhsNavigation,SORT_LABELS}=require('./navigation');
 const {ObserverHost}=require('./capture');
 const {envelope,first,alteredNoteIds}=require('./projection');
 const {digest}=require('../../service/contract');
+const {VERIFICATION_TEXT,LOGIN_TEXT,stopsPhonePlatform}=require('../../service/auth_risk');
 const {redactLog}=require('../../service/redact');
 const VERSION='xhs_ui_response_v1';
 // A pause this long between profile reads starts a new session: new habits.
@@ -81,8 +82,8 @@ function makeTransport({gateway,store,claim,context,cleanup=false,drainOnStop=fa
   const output=String(result.stdout||'');
   if(args[0]==='shell'&&args[1]==="'cat'"&&args[2]==="'/sdcard/handygadgets-ui.xml'"){
    const texts=nodesFromXml(output).map(n=>n.text||n['content-desc']||'');
-   if(texts.some(t=>/安全验证|验证码|Verification code|보안 인증|인증 코드/i.test(t)))throw failure('VERIFICATION_REQUIRED','platform');
-   if(texts.some(t=>/请先登录|登录后|账号(?:已退出登录|下线提示)|Sign in|Log in|로그인/i.test(t)))throw failure('LOGIN_REQUIRED','platform');
+   if(texts.some(t=>VERIFICATION_TEXT.test(t)))throw failure('VERIFICATION_REQUIRED','platform');
+   if(texts.some(t=>LOGIN_TEXT.test(t)))throw failure('LOGIN_REQUIRED','platform');
   }
   return output;
  };
@@ -444,7 +445,7 @@ class PhoneConsumer {
    // Everything is committed; a person still looks a little longer. Not after
    // note links: those may have left the App away from the profile.
    if(visit?.openedAt&&!profileNeedsRestore)await this.lingerOnProfile(nav,adb,context,visit);
-  }catch(error){failureCaught=error;if(['ACCOUNT_REQUIRED','LOGIN_OR_VERIFICATION_REQUIRED','LOGIN_REQUIRED','VERIFICATION_REQUIRED','APP_VERSION_MISMATCH','XHS_ACCESS_RESTRICTED'].includes(error.code))error.scope='platform';
+  }catch(error){failureCaught=error;if(stopsPhonePlatform(error.code))error.scope='platform';
    // What was on screen when the platform objected: the watcher explains it later.
    if(error.scope==='platform')try{
     const nodes=await Promise.race([adb.ui(),new Promise((_,reject)=>setTimeout(()=>reject(new Error('UI_TIMEOUT')),8000))]);

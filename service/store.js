@@ -6,6 +6,7 @@ const {normalize,digest,canonical,problem,parallelism,identifier,OPERATIONS,PLAT
 const TERMINAL = new Set(['succeeded','partial','failed','cancelled']);
 const {persistResult}=require('./result_evidence');
 const {REPAIRABLE_UI_CODES,APP_ENDED_CODES,SEARCH_FILTER_MISSES,WEB_LONE_FAILURES,WEB_LONE_EXCLUDE_CODES,uiCode,profilePageMiss,appEnds}=require('./failure_codes');
+const {authStateOf}=require('./auth_risk');
 const {StoreSchema,parse,webDevicePlatform,DEFAULT_EXTERNAL_LEASE_IDLE_MS,parseExternalIdleTimeoutMs}=require('./store_schema');
 const {withLeases}=require('./store_leases'),{withRecovery}=require('./store_recovery'),{withAccounts}=require('./store_accounts'),{withDiagnostics}=require('./store_diagnostics');
 class Store extends withDiagnostics(withAccounts(withRecovery(withLeases(StoreSchema)))) {
@@ -304,7 +305,7 @@ class Store extends withDiagnostics(withAccounts(withRecovery(withLeases(StoreSc
       if(error.scope==='platform'){
         const d=this.db.prepare('SELECT faults FROM devices WHERE id=?').get(claim.device_id);
         this.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(canonical({...parse(d.faults),[claim.payload.platform]:error.code}),claim.device_id);
-        const nextAuth=/VERIFICATION|CAPTCHA/i.test(error.code)?'verification_required':/LOGIN/i.test(error.code)?'expired':/RESTRICT|BANNED/i.test(error.code)?'restricted':null;
+        const nextAuth=authStateOf(error.code);
         if(nextAuth)this.db.prepare('UPDATE accounts SET auth_state=?,updated_at=? WHERE device_id=? AND platform=?').run(nextAuth,this.now(),claim.device_id,claim.payload.platform);
       }
       this.db.prepare('UPDATE units SET state=?,error=? WHERE id=?').run(error.scope==='item'?'failed':'queued',canonical(error),claim.unit_id);

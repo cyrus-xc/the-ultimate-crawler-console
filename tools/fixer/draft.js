@@ -9,7 +9,8 @@
 // runtime/fix-drafts/ for the weekly review; nothing is applied or restarted.
 const config=require('../settings');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),{spawnSync}=require('node:child_process');
-const {GLOSSARY,PLATFORM_SIGNALS}=require('../watcher/facts');
+const {GLOSSARY}=require('../watcher/facts');
+const {PLATFORM_SIGNALS,isAuthCode}=require('../../service/auth_risk');
 const playbook=require('../watcher/playbook');
 const deploy=require('./deploy');
 const {uiCode}=require('../../service/store');
@@ -327,7 +328,7 @@ function nextRequest(lines,state,now){
  if(Object.values(state.done||{}).filter(d=>Math.floor((d.at+OFFSET)/DAY)===day).length>=PER_DAY)return null;
  return lines.map(parse).find(r=>{
   if(!r?.failure||!(r.at>now-FRESH)||state.done?.[r.at+':'+r.failure])return false;
-  if(PLATFORM_SIGNALS.has(r.failure)||/LOGIN|VERIFICATION|CAPTCHA|RESTRICT/.test(r.failure))return false;
+  if(PLATFORM_SIGNALS.has(r.failure)||isAuthCode(r.failure))return false;
   if(r.repo==='xhs-analysis')return /^sourcing\./.test(String(r.op||''))&&/^SOURCING_/.test(String(r.failure||''));
   return READS.has(r.op)||(ACTIVITY_OPS.has(r.op)&&ACTIVITY_UI_FIX_CODES.has(r.failure));
  })||null;

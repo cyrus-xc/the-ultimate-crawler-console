@@ -1,12 +1,12 @@
 'use strict';
 const {setTimeout: sleep}=require('node:timers/promises');
 const {problem}=require('./contract');
+const {ACCOUNT_CODES}=require('./auth_risk');
 
 const MIN=60000, HOUR=60*MIN, DAY=24*HOUR, OFFSET=8*HOUR;
 const localDay=now=>Math.floor((now+OFFSET)/DAY)*DAY-OFFSET;
 const OWNER='local:phone-warmup';
 const {OWNER:ACTIVITY_OWNER}=require('./web_activity');
-const accountFaults=new Set(['ACCOUNT_REQUIRED','LOGIN_REQUIRED','VERIFICATION_REQUIRED','XHS_ACCESS_RESTRICTED']);
 // An account held for a person to check (restriction screen) is released only
 // by an operator resume, never by starting warm-up.
 const heldFaults=new Set(['XHS_ACCOUNT_RESTRICTED']);
@@ -228,7 +228,7 @@ class PhoneWarmup {
      retry||['WARMUP_PREEMPTED','WARMUP_PHONE_UNAVAILABLE'].includes(code)?'paused':
      code==='WARMUP_STOPPED'?'stopped':'failed';
     update.run(state,state==='failed'&&/^[A-Z_0-9]+$/.test(code||'')?code:state==='failed'?'WARMUP_FAILED':null,id,row.day);
-    if(accountFaults.has(code)){
+    if(ACCOUNT_CODES.has(code)){
      try{
       this.store.assertLease(lease,{owner:OWNER,externalOnly:true});
       const faults=this.store.devices().find(d=>d.id===id).faults;

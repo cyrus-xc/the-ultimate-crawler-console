@@ -2,7 +2,8 @@
 const {DevicePause}=require('../../android/android_adb');
 const {writeAndroidClipboard}=require('../../android/android_clipboard');
 const {UiLocator,SORT_ANCHORS}=require('../../android/ui_locator');
-const {createPhoneVisionDismisser,hasAuthOrRiskNode,AUTH_WORDS,RISK_WORDS,FEED_CARD_RE:FEED_CARD}=require('../../tools/watcher/vision_triage');
+const {createPhoneVisionDismisser}=require('../../tools/watcher/vision_triage');
+const {hasAuthOrRiskNode,AUTH_WORDS,RISK_WORDS,FEED_CARD_RE:FEED_CARD}=require('../../service/auth_risk');
 const RESET_LABELS=['重置','Reset','Clear'];
 const QUICK_ROW=['综合','最新','附近','Top','Latest','Nearby'];
 // The tab bar of a results page: 全部 with 用户 on the same line.

@@ -16,6 +16,7 @@
 // not `must` stay in the daily summary only (summaryOnly), never in Feishu.
 const fs=require('node:fs');
 const {uiCode}=require('../../service/store');
+const {isAuthCode}=require('../../service/auth_risk');
 const {meaningOf,PLATFORM_SIGNALS}=require('./facts');
 const {collectFleetShare}=require('./behavior_planner');
 const {loadPhoneProxies,detectProxyCollisions}=require('./phone_proxy');
@@ -226,7 +227,7 @@ function gather(db,{now,from,units=null,orchestratorJournal=null,audit=null,prox
   const own=rows.filter(r=>r.device===d.id),win=own.filter(r=>r.at>from),last=own.at(-1);
   devices[nameOf(d.id)]={health:d.quarantined?'quarantined':d.health,reads:win.length,worked:win.filter(r=>r.state==='succeeded').length,reads_24h:own.filter(r=>r.at>now-DAY).length};
   const devFaults=parse(d.faults||'{}')||{};
-  const authFaults=Object.entries(devFaults).filter(([,fcode])=>/(?:VERIFICATION|CAPTCHA|LOGIN|RELOGIN|RESTRICT|BANNED)/i.test(String(fcode||'')));
+  const authFaults=Object.entries(devFaults).filter(([,fcode])=>isAuthCode(fcode));
   if(authFaults.length){
    faultedDevices.add(d.id);
    const [plat,fcode]=authFaults[0];
@@ -344,7 +345,7 @@ function isCoveredByWatcherAlert(f,w){
  if(!f||!f.device||!['device_auth_fault','account_auth','web_down','headless_down'].includes(f.kind))return false;
  const active=alertOf(f.device);
  if(!active)return false;
- return /(?:DEVICE_FAULT|ACCOUNT_AUTH|DEVICE_DOWN|PHONE_NEEDS_REPAIR|PHONE_VISION_CAPTCHA|VERIFICATION|CAPTCHA|LOGIN|RELOGIN|RESTRICT|BANNED)/i.test(String(active));
+ return /DEVICE_FAULT|ACCOUNT_AUTH|DEVICE_DOWN|PHONE_NEEDS_REPAIR/.test(active)||isAuthCode(active);
 }
 
 class Checkup {

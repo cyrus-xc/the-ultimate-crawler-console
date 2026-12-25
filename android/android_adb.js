@@ -2,6 +2,7 @@
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const path = require('node:path');
+const { ACCOUNT_TEXT } = require('../service/auth_risk');
 const run = promisify(execFile);
 class DevicePause extends Error {
   constructor(code, message) { super(message); this.code = code; this.pause = true; }
@@ -13,7 +14,6 @@ const LABELS = {
   share: ['分享', 'Share', '공유', '更多', 'More', '더보기'],
   allow: ['允许', 'Allow', '허용', '始终允许', 'Always allow', '항상 허용'],
 };
-const ACCOUNT = /验证码|安全验证|请先登录|登录后|账号(?:已退出登录|下线提示)|Sign in|Log in|Verification code|로그인|보안 인증|인증 코드/i;
 const NOTE_GONE = /笔记不存在|笔记已删除|无法浏览|内容不存在|Note (?:not found|unavailable|has been deleted)|content (?:is )?unavailable|게시물을 찾을 수 없|삭제된 게시물|볼 수 없는 게시물/i;
 const NOTE_ID = /^[a-f0-9]{24}$/;
 function decode(value) {
@@ -90,7 +90,7 @@ class AndroidAdb {
       }
       const xml = await this.shell('cat', '/sdcard/handygadgets-ui.xml');
       const nodes = nodesFromXml(xml);
-      if (nodes.some((n) => ACCOUNT.test(n.text || ''))) {
+      if (nodes.some((n) => ACCOUNT_TEXT.test(n.text || ''))) {
         throw new DevicePause('ACCOUNT_REQUIRED', 'Complete login or verification on the phone, then continue');
       }
       // A transition may expose many layout wrappers, including resource IDs
