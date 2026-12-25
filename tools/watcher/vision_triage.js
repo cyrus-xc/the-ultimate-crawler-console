@@ -185,7 +185,7 @@ function defaultLocalVisionSource(env = process.env) {
 }
 
 // The request as one buffer, with the image encoded straight into it. Building it from strings
-// kept several copies of each screenshot, more than the watcher's 128 MB service limit allows.
+// kept several copies of each screenshot, more than the watcher's service limit allows.
 function visionBody(request, png) {
   const mark = '@@IMAGE@@';
   const json = JSON.stringify(request(`data:image/png;base64,${mark}`));

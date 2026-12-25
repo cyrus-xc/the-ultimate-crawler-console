@@ -5,7 +5,7 @@
 const {uiCode}=require('../../service/store');
 const {openEpisodes}=require('../brain/episodes');
 const {devicePlatform}=require('./behavior_planner');
-const {MIN,DAY,DETECTION,nameOf}=require('./common');
+const {MIN,HOUR,DAY,DETECTION,nameOf}=require('./common');
 
 const FIRST_CHECK=2*MIN,LAST_CHECK=15*MIN;
 const surfaceOf=id=>String(id).split(':')[0];
@@ -36,6 +36,8 @@ const methods={
   if(this._brain===undefined)try{this._brain=openEpisodes({runtime:this.runtime,now:this.now});}catch(error){complain(error);this._brain=null;}
   return this._brain;
  },
+ // Once an hour, what the memory holds goes into its own file.
+ checkpointMemory(now){if(now-(this._checkpointAt??-Infinity)>=HOUR){this._checkpointAt=now;this.withBrain(b=>b.checkpoint());}},
  withBrain(fn,fallback=null){const brain=this.brain();if(!brain)return fallback;try{return fn(brain);}catch(error){complain(error);return fallback;}},
  // Red line in code: a tool with an open breaker is never offered and never carried out.
  allowedTools(device,code,tools,now=this.now()){return this.withBrain(b=>tools.filter(t=>!b.isOpen(device,code,t,now)),tools);},

@@ -14,8 +14,9 @@ Restart=on-failure
 RestartSec=30s
 Nice=10
 UMask=0077
-MemoryHigh=96M
-MemoryMax=128M
+# It peaked at 101 MB (2026-12-25), above the 96 MB where it was slowed down. The heap limit above stays.
+MemoryHigh=128M
+MemoryMax=192M
 
 [Install]
 WantedBy=default.target

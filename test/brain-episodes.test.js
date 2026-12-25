@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const Database = require('better-sqlite3');
 const { Store } = require('../service/store');
 const { Watcher, explainAlert } = require('../tools/watcher/watcher');
 const { Guard } = require('../tools/watcher/guard');
@@ -36,6 +37,25 @@ test('episodes.db is WAL with the agreed columns, and a test cannot open one out
       'tool_name', 'tool_args_json', 'decided_by', 'verify_due_ms', 'verify_status', 'verify_detail_json', 'human_note']);
   narrowTmp(t);
   assert.throws(() => openEpisodes({ runtime: path.join(__dirname, '..', 'runtime') }), { code: 'TEST_WRITE_OUTSIDE_TMP' });
+});
+
+test('an hourly checkpoint brings the memory into episodes.db itself, and the file beside it stays small', async (t) => {
+  const { brain, add } = open(t);
+  // What a copy of episodes.db alone would hold.
+  const alone = () => { const copy = brain.file + '.copy'; fs.copyFileSync(brain.file, copy); const db = new Database(copy, { readonly: true }); try { return db.prepare('SELECT count(*) n FROM episodes').get().n; } catch { return 0; } finally { db.close(); } };
+  for (let i = 0; i < 40; i++) add({ hypothesis: 'x'.repeat(390) });
+  assert.equal(alone(), 0, 'only in the -wal file so far');
+  const { busy, log, checkpointed } = brain.checkpoint();
+  assert.deepEqual([busy, log === checkpointed, alone()], [0, true, 40]);
+  brain.db.transaction(() => { for (let i = 0; i < 9000; i++) add({ hypothesis: 'x'.repeat(390) }); })();
+  assert.ok(fs.statSync(brain.file + '-wal').size > 3e6, 'a burst may be large');
+  brain.checkpoint(); add();
+  assert.ok(fs.statSync(brain.file + '-wal').size <= 1024 * 1024, 'and is given back with the next write');
+
+  const calls = [];
+  const w = Object.assign(Object.create(Watcher.prototype), { _brain: { checkpoint: () => calls.push(1) } });
+  for (const minutes of [0, 5, 55, 60, 65, 125]) w.checkpointMemory(minutes * MIN);
+  assert.equal(calls.length, 3, 'once an hour');
 });
 
 test('retrieval gives the same case first, then similar ones by text, Chinese labels and human notes included', (t) => {

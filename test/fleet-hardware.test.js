@@ -38,6 +38,11 @@ test('adb runs in its own unit, which the crawler wants and follows but does not
  assert.match(crawler,/^After=.*\badb-server\.service\b/m);assert.match(crawler,/^Wants=adb-server\.service$/m);
  assert.doesNotMatch(crawler,/^(?:Requires|BindsTo|PartOf)=.*adb-server/m);
 });
+test('the watcher may use 128 MB before it is slowed down, and its heap stays well below that',()=>{
+ const unit=read('deploy/systemd/crawler-watcher.service'),mb=name=>Number(new RegExp(`^${name}=(\\d+)M$`,'m').exec(unit)[1]);
+ assert.deepEqual([mb('MemoryHigh'),mb('MemoryMax')],[128,192]);
+ assert.ok(Number(/--max-old-space-size=(\d+)/.exec(unit)[1])<=mb('MemoryHigh')/2);
+});
 test('udev keeps hubs and every phone vendor awake',()=>{
  const rules=read('deploy/udev/99-android-fleet-usb.rules');
  for(const match of ['ATTR{bDeviceClass}=="09"',...['18d1','22d9','2717','04e8'].map(v=>`ATTR{idVendor}=="${v}"`)])assert.ok(rules.includes(match+', ATTR{power/control}="on"'),match);

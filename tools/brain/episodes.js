@@ -13,6 +13,7 @@ const DAY = 24 * 60 * MIN;
 const STRIKES = 2;
 const BREAKER_MS = DAY;
 const MAX_PROMPT_TOKENS = 600;
+const WAL_KEPT = 1024 * 1024;
 const FAILED = ['still_failing', 'regressed'];
 // A look at the screen repairs nothing, so it is neither a case to learn from nor a healed one.
 const ACTED = "json_extract(evidence_json,'$.observe') IS NULL";
@@ -108,10 +109,15 @@ class EpisodeStore {
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('synchronous = NORMAL');
     this.db.pragma('busy_timeout = 3000');
+    this.db.pragma(`journal_size_limit = ${WAL_KEPT}`);
     this.db.exec(SCHEMA);
   }
 
   close() { this.db.close(); }
+
+  // Brings what is only in the -wal file into episodes.db. By itself SQLite does it every 1000 pages, which is days here: a
+  // copy of episodes.db alone missed them, and the file beside it never shrank. PASSIVE waits for nobody.
+  checkpoint() { return this.db.pragma('wal_checkpoint(PASSIVE)')[0]; }
 
   get(id) { return this.db.prepare('SELECT * FROM episodes WHERE id=?').get(id) || null; }
 

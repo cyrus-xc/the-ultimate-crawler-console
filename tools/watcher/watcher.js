@@ -640,6 +640,7 @@ class Watcher {
   // between() saves too, and lets the quick loop in when it is due.
   const inc=await this.incidents(now,{deferAlert:true});await this.between();
   this.verifyEpisodes(now);await this.verifyPlaybooks(now);   // before alerts(): a second strike blocks the tool this very tick
+  this.checkpointMemory(now);
   await this.alerts(now,{incidentContext:inc.byDevice});this.save();
   await this.dispatchIncidents(inc.collected);await this.between();
   await this.selfHeal(now);await this.between();
