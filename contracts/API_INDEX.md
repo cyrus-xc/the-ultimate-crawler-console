@@ -8,7 +8,7 @@
 | Account activities: propose, decide, list (`/v1/activities`), conversations (`/v1/dm/*`), an account's day and what it may do (`GET /v1/devices/:id/plan`) | what to propose and what a reply means is decided in the pipeline (xhs-analysis `app/server/outreach`) | [activity](../service/web_activity.js), [HTTP](../service/server.js) |
 | What happens in the service, for watchers (`GET /v1/events?cursor=&limit=&types=`, JSON or `text/event-stream`) | device, activity and discovery events, failed units and finished requests, oldest first; go on with `next_cursor` or `Last-Event-ID` | [events](../service/store.js), [HTTP](../service/server.js) |
 | Codes that say a device or its account is out, for whoever has to decide if a failure is the device pool's or its own | [device-outage-codes.v1.json](device-outage-codes.v1.json), copied byte for byte | [module](../service/outage_codes.js), `node service/outage_codes.js` prints it |
-| External device control leases | [Service overview](../README.md#local-api) | [lease fencing](../service/store.js), [gateway](../service/device_gateway.js), [HTTP](../service/server.js) |
+| External device control leases | [Service overview](../README.md#local-api) | [lease fencing](../service/store_leases.js), [gateway](../service/device_gateway.js), [HTTP](../service/server.js) |
 
 All APIs require existing local service authentication. Contracts describe source
 behavior, not proof that a particular device operation has passed real acceptance.
