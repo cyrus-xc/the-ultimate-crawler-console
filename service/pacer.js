@@ -5,6 +5,7 @@
 // restart cannot reset caps or brakes. The queue still owns ordering/leases;
 // the pacer only decides which devices may receive their next item now.
 const fs=require('node:fs'),path=require('node:path');
+const {problem}=require('./contract');
 const {UNLISTED,resolveRoleStatus,scaleCap,defaultStandbyFile,readPowerBattery}=require('./fleet_roles');
 const {shouldParkAll,shouldShedNonCampaign}=require('../tools/brain/phone_power_fsm');
 
@@ -573,22 +574,38 @@ class Pacer {
  }
  brake(id,code,row,now){
   const brake=this.profile.brake;
-  const repeat=row.last_brake_at!==null&&now-row.last_brake_at<brake.repeat_window_h*HOUR;
-  // Any verification/restriction signal ends this device's collection for
-  // the day: it rests until a little after its next wake-up (tomorrow
-  // without a sleep plan). Speed goes back one level (paceBrake).
-  const wake=this.nextWake(id,now);
-  let back=wake??localDay(now)+DAY;
-  // A second signal within the window means the account is being watched
-  // (11-28: the Redmi was asked twice in 17 hours): it also sits out the
-  // next waking day.
-  if(repeat)back=this.nextWake(id,back+MIN)??back+DAY;
-  // A later signal never ends an earlier rest sooner.
-  const until=Math.max(row.brake_until||0,Math.round(back+this.between(brake.after_wake_min||[10,40])*MIN));
+  const repeat=row.last_brake_at!==null&&row.last_brake_at!==undefined&&now-row.last_brake_at<brake.repeat_window_h*HOUR;
+  const hasFirst=Array.isArray(brake.first_hours)&&brake.first_hours.length===2;
+  const hasRepeat=Array.isArray(brake.repeat_hours)&&brake.repeat_hours.length===2;
+  let until;
+  if(hasFirst||hasRepeat){
+   const span=repeat?(hasRepeat?brake.repeat_hours:[18,24]):(hasFirst?brake.first_hours:[6,12]);
+   const computed=Math.round(now+this.between(span)*HOUR);
+   // A later signal never ends an earlier rest sooner.
+   until=Math.max(row.brake_until||0,computed);
+  }else{
+   // Legacy profile fallback (synthetic profiles omitting first_hours/repeat_hours):
+   // rest until shortly after the next wake-up (or next waking day on repeat).
+   const wake=this.nextWake(id,now);
+   let back=wake??localDay(now)+DAY;
+   if(repeat)back=this.nextWake(id,back+MIN)??back+DAY;
+   until=Math.max(row.brake_until||0,Math.round(back+this.between(brake.after_wake_min||[10,40])*MIN));
+  }
   this.store.db.prepare('UPDATE device_pacing SET brake_until=?,slow_until=0,last_brake_at=?,stopped_day=NULL,reason=?,last_brake_reason=? WHERE device_id=?')
    .run(until,now,code,code,id);
   this.store.event(null,'device.pacing_brake',{device_id:id,code,until,repeat});
   this.paceBrake(id,now);
+ }
+ clearBrake(id,{by='operator',reason='manual_unbrake',now=this.now()}={}){
+  const device=this.store.db.prepare('SELECT id FROM devices WHERE id=?').get(id);
+  if(!device)throw problem('DEVICE_NOT_FOUND',404);
+  const row=this.row(id,now);
+  const had_active_brake=Boolean(row&&(row.stopped_day===localDay(now)||now<(row.brake_until||0)));
+  const previous_brake_until=row?.brake_until>0?row.brake_until:null;
+  const previous_reason=row?.reason||null;
+  this.store.db.prepare('UPDATE device_pacing SET brake_until=0,slow_until=0,stopped_day=NULL,reason=NULL,last_brake_at=NULL,pace_ceiling=NULL,ceiling_until=NULL,pace_freeze=NULL WHERE device_id=?').run(id);
+  this.store.event(null,'device.brake_cleared',{device_id:id,by,reason,had_active_brake,previous_brake_until,previous_reason,reset_history:true});
+  return {ok:true,device_id:id,cleared:had_active_brake,previous_brake_until,pacing:this.view(id,now)};
  }
  view(id,now=this.now()){
   const row=this.row(id,now),state=this.state(id,now),dc=this.effectiveDailyCap(id,now),hour=this.hourly(id,now),rs=this.roleStatus(id,now);

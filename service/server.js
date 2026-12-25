@@ -217,6 +217,20 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         gateway?.recoveryFaults?.delete(id);
         return send(200,result);
       }
+      const unbrakeRoute=url.pathname.match(/^\/v1\/devices\/([^/]+)\/unbrake$/);
+      if(unbrakeRoute&&req.method==='POST'){
+        if(!pacer)throw problem('PACING_UNAVAILABLE',503);
+        const id=decodeURIComponent(unbrakeRoute[1]);
+        const hasBody=Number(req.headers['content-length']||0)>0||!!req.headers['transfer-encoding'];
+        const input=hasBody?await body(req):{};
+        if(!input||typeof input!=='object'||Array.isArray(input))throw problem('INVALID_REQUEST',400);
+        const allowed=new Set(['confirmed','by','reason']);
+        if(Object.keys(input).some(k=>!allowed.has(k)))throw problem('INVALID_REQUEST',400);
+        if(input.confirmed!==true)throw problem('HUMAN_CONFIRMATION_REQUIRED',409);
+        const by=typeof input.by==='string'&&input.by.trim()?input.by.trim().slice(0,60):'operator';
+        const reason=typeof input.reason==='string'&&input.reason.trim()?input.reason.trim().slice(0,200):'manual_unbrake';
+        return send(200,pacer.clearBrake(id,{by,reason}));
+      }
       const planRoute=url.pathname.match(/^\/v1\/devices\/([^/]+)\/plan$/);
       if(planRoute&&req.method==='GET'){
         if(!pacer)throw problem('PACING_UNAVAILABLE',503);

@@ -4,7 +4,7 @@ const {randomUUID} = require('node:crypto');
 const {problem} = require('./contract');
 const {describeInput} = require('./input_log');
 
-const PACKAGES = new Set(['com.xingin.xhs', 'com.ss.android.ugc.aweme', 'com.android.chrome', 'com.android.browser']);
+const PACKAGES = new Set(['com.xingin.xhs', 'com.ss.android.ugc.aweme', 'tv.danmaku.bili', 'com.android.chrome', 'com.android.browser']);
 const DUMPS = new Set(['/sdcard/handygadgets-ui.xml', '/sdcard/douyin-poi-ui.xml']);
 const PLATFORM_HOSTS = {
   xiaohongshu: new Set(['xiaohongshu.com', 'www.xiaohongshu.com', 'xhslink.com', 'www.xhslink.com', 'xhslink.cn', 'www.xhslink.cn']),
@@ -17,7 +17,7 @@ const PLATFORM_HOSTS = {
   dianping: new Set(['dianping.com', 'www.dianping.com', 'm.dianping.com']),
   x: new Set(['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com']),
 };
-const PACKAGE_PLATFORM = {'com.xingin.xhs': 'xiaohongshu', 'com.ss.android.ugc.aweme': 'douyin'};
+const PACKAGE_PLATFORM = {'com.xingin.xhs': 'xiaohongshu', 'com.ss.android.ugc.aweme': 'douyin', 'tv.danmaku.bili': 'bili'};
 // Photos for a post (or the editor of a topic read) go only to the camera
 // folder under the names social.pushImages gives them, and only from a local
 // image file; nothing else may be pushed, touched, scanned or removed.
@@ -50,6 +50,17 @@ function navigationUrl(value, pkg, device) {
   if (pkg === 'com.ss.android.ugc.aweme' && url.protocol === 'snssdk1128:') {
     return (url.hostname === 'aweme' && /^\/detail\/\d+$/.test(url.pathname) && !url.search) ||
       (url.hostname === 'search' && !url.pathname && [...url.searchParams.keys()].every(k => k === 'keyword') && !!url.searchParams.get('keyword'));
+  }
+  if (pkg === 'tv.danmaku.bili' && url.protocol === 'bilibili:') {
+    if (url.port || url.hash) return false;
+    if (url.hostname === 'video') return !url.search && /^\/(?:\d{1,20}|BV[0-9A-Za-z]{10})$/.test(url.pathname);
+    if (url.hostname === 'space') return !url.search && /^\/\d{1,20}$/.test(url.pathname);
+    if (url.hostname === 'search') {
+      const keys = [...url.searchParams.keys()];
+      return (!url.pathname || url.pathname === '/') && keys.length === 1 && keys[0] === 'keyword' && !!url.searchParams.get('keyword')?.trim();
+    }
+    if (url.hostname === 'bangumi') return !url.search && /^\/play\/(?:ep|ss)\d{1,20}$/.test(url.pathname);
+    return false;
   }
   const platform = PACKAGE_PLATFORM[pkg];
   const hosts = platform ? PLATFORM_HOSTS[platform] : null;

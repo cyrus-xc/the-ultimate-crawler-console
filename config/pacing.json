@@ -588,6 +588,14 @@
         "UI_BLOCKED_BY_OVERLAY"
       ],
       "repeat_window_h": 24,
+      "first_hours": [
+        6,
+        12
+      ],
+      "repeat_hours": [
+        18,
+        24
+      ],
       "after_wake_min": [
         10,
         40
