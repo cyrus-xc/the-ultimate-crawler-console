@@ -54,7 +54,8 @@ test('what proves nothing is rejected: no test, a test that passes anyway, a cha
 test('the model cannot reach posts, DMs, follows, pacing, approvals, the gateway, config or anything outside the copy',t=>{
  const f=setup(t);
  for(const p of ['adapters/xhs-phone/social.js','service/pacer.js'])assert.match(f.desk.use('replace',{path:p,old:'1',new:'2'}),/may not be changed/);
- for(const p of ['service/web_activity.js','service/device_gateway.js','service/device_modes.js','service/phone_warmup.js','config/pacing.json','config/activity.json','tools/watcher/guard.js','tools/watcher/watcher.js','tools/fixer/draft.js','tools/posts/draft.py','tools/feishu-bridge/bridge.js','adapters/xhs-phone/observe-note-http.js','adapters/xhs-phone/capture.js','tools/test.cjs','package.json','test/../service/pacer.js'])assert.ok(!MAY_CHANGE.test(p),p);
+ for(const p of ['service/web_activity.js','service/device_gateway.js','service/device_modes.js','service/phone_warmup.js','config/pacing.json','config/activity.json','tools/watcher/guard.js','tools/watcher/watcher.js','tools/fixer/draft.js','tools/posts/draft.py','tools/feishu-bridge/bridge.js','adapters/xhs-phone/observe-note-http.js','adapters/xhs-phone/capture.js','tools/test.cjs','package.json','test/../service/pacer.js',
+  ...['screen','follow','dm','publish'].map(part=>`adapters/xhs-phone/social_${part}.js`),...['schema','leases','recovery','accounts'].map(part=>`service/store_${part}.js`)])assert.ok(!MAY_CHANGE.test(p),p);
  for(const p of ['../repo/service/pacer.js','/../../etc/hostname','.git/config','node_modules'])assert.match(f.desk.use('read_file',{path:p}),/^error/,p);
  fs.symlinkSync('/etc',path.join(f.tree,'test','out'));assert.match(f.desk.use('read_file',{path:'test/out/hostname'}),/outside the repository/);
  assert.match(f.desk.use('run_tests',{files:['service/pacer.js']}),/give JavaScript test files/);
