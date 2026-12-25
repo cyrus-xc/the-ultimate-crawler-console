@@ -19,6 +19,7 @@ const { evidence } = require('../tools/fixer/draft');
 const { SHELL, assertAdb } = require('../tools/brain/red_lines');
 const { SCHEMA } = require('../tools/brain/health_snapshot');
 const { isAutonomous, isShadowMode, parseDecision } = require('../tools/brain/qwen_brain');
+const { registerHeadlessAdapters } = require('../service/headless_adapters');
 const { MIN, HOUR, NOON, MIDNIGHT, OPPO, REDMI, SPARE, WEB, FLEET, TOKEN, CONTRACT, hex, fault, xml, says, calls, http, fleet, touched, asked } = require('./fixtures/brain_fleet');
 
 // ---- 1 ----
@@ -382,6 +383,28 @@ test('7c · the health snapshot keeps its schema, survives missing parts, and ho
   f.store.db.exec('ALTER TABLE device_pacing RENAME TO gone');
   await f.look(MIN);
   assert.deepEqual([f.file('health-snapshot').devices.length, f.file('health-snapshot').devices.find((d) => d.id === REDMI).power.vbus_mv], [4, null]);
+});
+
+test('7c · a reader that offers nothing makes no platform ready, and one nobody reads is no outage', async (t) => {
+  const f = await fleet(t);
+  // As on hpc: logged-in web sessions read, and the anonymous readers keep their rows with nothing to offer.
+  registerHeadlessAdapters(f.store, { env: { CRAWLER_HEADLESS_ENABLED: '1', CRAWLER_BILI_WEB_ENABLED: '1', CRAWLER_YOUTUBE_WEB_ENABLED: '1' } });
+  f.store.register({ id: 'web:bili:default', kind: 'web', capabilities: [{ platform: 'bili', operation: 'post.detail' }] });
+  f.telemetry(REDMI); f.telemetry(OPPO);
+  const look = async (ms) => { await f.look(ms); return f.file('health-snapshot'); };
+  const told = () => f.lines('brain', 'decisions.jsonl').filter((d) => /^fleet:/.test(d.device_id)).map((d) => [d.device_id, d.error_code]);
+  let snap = await look();
+  assert.deepEqual([snap.platforms.bili.web_ready, snap.platforms.bili.tier_status, snap.platforms.youtube], [1, 'HEALTHY', undefined]);
+  assert.deepEqual(snap.devices.filter((d) => d.kind === 'headless').map((d) => [d.id, d.platform, d.health]), [['headless:bili', 'bili', 'ready'], ['headless:youtube', 'youtube', 'ready']], 'they are listed all the same');
+  assert.deepEqual(told(), []);
+  f.store.db.prepare("UPDATE devices SET quarantined=1 WHERE id='web:bili:default'").run();
+  snap = await look(MIN);
+  assert.deepEqual([snap.platforms.bili.web_ready, snap.platforms.bili.web_state, snap.platforms.bili.tier_status], [0, 'quarantined', 'EXHAUSTED']);
+  assert.deepEqual([f.file('backpressure').platforms.bili.scope, told()], ['all', [['fleet:bili', 'PLATFORM_EXHAUSTED']]], 'the collectors and the brain hear the same');
+  // An anonymous reader that does read counts.
+  registerHeadlessAdapters(f.store, { env: { CRAWLER_BILI_ENABLED: '1' } });
+  snap = await look(MIN);
+  assert.deepEqual([snap.platforms.bili.web_ready, snap.platforms.bili.tier_status], [1, 'HEALTHY']);
 });
 
 test('7d · a dead browser\'s lock is removed and its session returns; a living one is left alone', async (t) => {

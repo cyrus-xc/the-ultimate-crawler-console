@@ -9,7 +9,7 @@ const { readDirective, readPower } = require('./directives');
 const { STATES, isFlapping } = require('./phone_power_fsm');
 const { assertWritable } = require('./live_guard');
 const { has } = require('./playbook_phone');
-const { notReady, scopeOf, XHS } = require('./playbook_fleet');
+const { notReady, scopeOf, serves, XHS } = require('./playbook_fleet');
 const { isAutonomous, isShadowMode } = require('./qwen_brain');
 const { brakedDevices } = require('../watcher/brake_report');
 const { queueDeadlineFindings, stuckExternalLeaseFindings } = require('../watcher/checkup');
@@ -142,8 +142,11 @@ function buildHealthSnapshot(source, now = source.now?.() ?? Date.now()) {
   const telemetry = readTelemetry(path.join(ctx.runtime, 'watcher', 'device-telemetry.json'), { now });
   const rows = quietly(() => ctx.db.prepare('SELECT * FROM devices ORDER BY kind,id').all(), []).map((d) => {
     const faults = Object.fromEntries(Object.entries(parse(d.faults || '{}')).map(([platform, code]) => [platform.slice(0, 20), codeOf(code) || 'FAULT']));
-    const platforms = devicePlatforms(d);
-    const view = { id: d.id, kind: d.kind, platform: platforms[0] || null, health: d.health, faults, quarantined: !!d.quarantined, pacing: pacing(d.id), ...(d.kind === 'android' ? phoneParts(ctx, d, telemetry, now) : {}) };
+    const belongs = devicePlatforms(d);
+    // Counted where it can work, as for the collectors' wait. The anonymous reader of a platform keeps its row while the
+    // logged-in web session reads instead, and offers nothing (headless_adapters.js).
+    const platforms = belongs.filter((p) => serves(d, p));
+    const view = { id: d.id, kind: d.kind, platform: belongs[0] || null, health: d.health, faults, quarantined: !!d.quarantined, pacing: pacing(d.id), ...(d.kind === 'android' ? phoneParts(ctx, d, telemetry, now) : {}) };
     return { view, platforms, out: quietly(() => notReady(ctx, d), null) };
   });
   const platforms = [...new Set([XHS, 'douyin', 'bili', ...rows.flatMap((r) => r.platforms)])].filter((p) => rows.some((r) => r.platforms.includes(p)));
