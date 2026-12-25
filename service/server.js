@@ -33,17 +33,24 @@ function cursor(url,lastEventId='') {
 }
 const wantsStream=req=>(req.headers.accept||'').includes('text/event-stream');
 // Server-sent events. `read(after)` gives the next ones, and from where to go on after them. A reader that does not keep up is let go.
-function streamEvents(req,res,url,read) {
+// They are sent as soon as they are written (store.onChange); the clock only finds what another process wrote.
+const STREAM_POLL_MS=2000;
+function streamEvents(req,res,url,store,read) {
   let after=cursor(url,req.headers['last-event-id']);
   res.setHeader('Content-Type','text/event-stream');res.setHeader('X-Accel-Buffering','no');res.writeHead(200);res.flushHeaders();
   const pump=()=>{
     if(res.destroyed)return;
     if(res.writableLength>1024*1024){res.destroy();return;}
-    try{const next=read(after);for(const event of next.events)res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);after=next.after;}
-    catch{res.end();}
+    let next;
+    try{next=read(after);}catch{res.end();return;}
+    for(const event of next.events)res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    after=next.after;
+    // There may be more than one page: on with it, as soon as the reader has taken this one.
+    if(next.events.length&&!more){more=true;const on=()=>{more=false;pump();};if(res.writableNeedDrain)res.once('drain',on);else setImmediate(on);}
   };
-  const interval=setInterval(pump,250),heartbeat=setInterval(()=>{if(!res.destroyed)res.write(': heartbeat\n\n');},10000);
-  interval.unref();heartbeat.unref();res.on('close',()=>{clearInterval(interval);clearInterval(heartbeat);});pump();
+  let more=false;
+  const unsubscribe=store.onChange(pump),interval=setInterval(pump,STREAM_POLL_MS),heartbeat=setInterval(()=>{if(!res.destroyed)res.write(': heartbeat\n\n');},10000);
+  interval.unref();heartbeat.unref();res.on('close',()=>{unsubscribe();clearInterval(interval);clearInterval(heartbeat);});pump();
 }
 function restoreModeIn(store,id,before){
  const left=before.until?(before.until-store.now())/3600000:null;
@@ -118,8 +125,8 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         const types=(url.searchParams.get('types')||'').split(',').map(t=>t.trim()).filter(Boolean),limit=url.searchParams.get('limit')??100;
         const read=after=>store.globalEvents(after,{limit,types,scope});
         if(!wantsStream(req)){const after=cursor(url),events=read(after);return send(200,{events,next_cursor:events.at(-1)?.seq??after});}
-        // Nothing of a rare type may come for hours: what was looked through once is not read again four times a second.
-        return streamEvents(req,res,url,after=>{
+        // Nothing of a rare type may come for hours: what was looked through once is not read again.
+        return streamEvents(req,res,url,store,after=>{
           const newest=store.db.prepare('SELECT coalesce(max(seq),0) n FROM events').get().n,events=read(after);
           return {events,after:events.at(-1)?.seq??Math.max(after,newest)};
         });
@@ -455,7 +462,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         const items=store.results(id,cursor(url));return send(200,{items,next_cursor:items.at(-1)?.seq??cursor(url)});
       }
       if(req.method==='GET'&&action==='events'){
-        if(wantsStream(req))return streamEvents(req,res,url,after=>{const events=store.events(id,after);return {events,after:events.at(-1)?.seq??after};});
+        if(wantsStream(req))return streamEvents(req,res,url,store,after=>{const events=store.events(id,after);return {events,after:events.at(-1)?.seq??after};});
         const events=store.events(id,cursor(url));return send(200,{events,next_cursor:events.at(-1)?.seq??cursor(url)});
       }
       if(req.method==='POST'&&['pause','resume','cancel','retry'].includes(action))return send(200,store.transition(id,action));

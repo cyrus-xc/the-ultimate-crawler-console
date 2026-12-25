@@ -260,7 +260,8 @@ class Pacer {
   // Stagger phone campaign reads 45s after a web campaign read to avoid same-IP burst correlation.
   if(priority==='campaign'&&String(id).startsWith('android:')){
    try{
-    const w=this.store.db.prepare("SELECT max(a.finished) t FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.device_id LIKE 'web:xhs:%' AND json_extract(r.payload,'$.priority')='campaign' AND a.finished IS NOT NULL").get();
+    // A read lasts a day at most (contract.js), so an older one cannot have ended just now. Asking all of them took 10 ms.
+    const w=this.store.db.prepare("SELECT max(a.finished) t FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.started>? AND a.device_id LIKE 'web:xhs:%' AND json_extract(r.payload,'$.priority')='campaign' AND a.finished IS NOT NULL").get(now-DAY-MIN);
     if(w?.t&&now-w.t>=0&&now-w.t<45000)return true;
    }catch{}
   }

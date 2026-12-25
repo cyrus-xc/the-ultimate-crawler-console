@@ -286,7 +286,7 @@ class Guard {
   }
   if(!jobs.size)return;
   // Everything still waiting counts: a new job adds to what is queued already.
-  const pending=this.w.db.prepare(`SELECT r.payload FROM units u JOIN requests r ON r.id=u.request_id
+  const pending=this.w.db.prepare(`SELECT r.payload FROM units u CROSS JOIN requests r ON r.id=u.request_id
    WHERE r.scope='pipeline' AND u.state='queued' AND r.state NOT IN (${[...DONE].map(()=>'?').join(',')})`).all(...DONE);
   const phones=this.phones(),load={};
   for(const r of pending){

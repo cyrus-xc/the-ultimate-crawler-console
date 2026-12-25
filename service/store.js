@@ -400,10 +400,11 @@ class Store extends withDiagnostics(withAccounts(withRecovery(withLeases(StoreSc
     return this.tx(()=>{this.active(claim);this.db.prepare("UPDATE units SET state='queued' WHERE id=?").run(claim.unit_id);
       this.finish(claim,'stopped');this.event(claim.request_id,'unit.yielded',{unit_id:claim.unit_id});this.settle(claim.request_id);});
   }
-  // The requests that asked for one target, newest first: a client finds what was already read.
+  // The requests that asked for one target, newest first: a client finds what was already read. From the units (CROSS JOIN
+  // keeps the order): the target tells few of them apart from the rest, the scope hardly any request.
   requestsFor({operation,platform,target,scope,limit=5}){
     if(!OPERATIONS.includes(operation)||!PLATFORMS.includes(platform)||!identifier(target))throw problem('INVALID_REQUEST');
-    return {requests:this.db.prepare(`SELECT DISTINCT q.id,q.state,q.created FROM requests q JOIN units u ON u.request_id=q.id WHERE q.scope=? AND json_extract(q.payload,'$.operation')=? AND json_extract(q.payload,'$.platform')=?
+    return {requests:this.db.prepare(`SELECT DISTINCT q.id,q.state,q.created FROM units u CROSS JOIN requests q ON q.id=u.request_id WHERE q.scope=? AND json_extract(q.payload,'$.operation')=? AND json_extract(q.payload,'$.platform')=?
       AND coalesce(json_extract(u.target,'$.user_id'),json_extract(u.target,'$.post_id'),json_extract(u.target,'$.keyword'),json_extract(u.target,'$.place_id'),json_extract(u.target,'$.url'))=? ORDER BY q.created DESC LIMIT ?`)
       .all(scope,operation,platform,target,Math.max(1,Math.min(50,Number(limit)||5)))};
   }

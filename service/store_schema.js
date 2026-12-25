@@ -31,6 +31,7 @@ class StoreSchema {
   constructor(filename=':memory:', {now=Date.now,leaseMs=30000,externalIdleTimeoutMs,env=process.env,rawEvidence=new RawEvidenceStore()}={}) {
     require('./raw_migration').assertReadable(filename,rawEvidence);
     this.now=now; this.leaseMs=leaseMs;
+    this.listeners=new Set();this.telling=null;
     this.externalIdleTimeoutMs=externalIdleTimeoutMs!==undefined?externalIdleTimeoutMs:parseExternalIdleTimeoutMs(env?.EXTERNAL_LEASE_IDLE_TIMEOUT_MS??env?.DESKTOP_CONTROL_IDLE_MS,DEFAULT_EXTERNAL_LEASE_IDLE_MS);
     this.rawEvidence=rawEvidence; this.db=new Database(filename);
     if(this.db.pragma('user_version',{simple:true})>SCHEMA_VERSION){this.db.close();throw problem('DATABASE_VERSION_UNSUPPORTED',500);}
@@ -68,6 +69,10 @@ class StoreSchema {
     `);
     this.db.exec("CREATE INDEX IF NOT EXISTS events_device_seq ON events(json_extract(payload,'$.device_id'),seq) WHERE json_extract(payload,'$.device_id') IS NOT NULL");
     this.db.exec("CREATE INDEX IF NOT EXISTS attempts_started ON attempts(started)");
+    // What the scheduler, the results and event pages and the watcher ask for all the time. Without these each question read a
+    // whole table, the scheduler's ten times a second (12-25: a quarter of a core for an idle queue).
+    for(const [name,columns] of Object.entries({events_created:'events(created)',events_request:'events(request_id,seq)',requests_state:'requests(state)',units_request:'units(request_id)',
+      results_request:'results(request_id)',attempts_unit:'attempts(unit_id)'}))this.db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON ${columns}`);
     this.tx(()=>{
       for(const [name,type] of [['phase',"TEXT NOT NULL DEFAULT 'page'"],['subject_id','TEXT'],['capture_share','INTEGER']]){
         if(!this.db.prepare('PRAGMA table_info(decisions)').all().some(c=>c.name===name))this.db.exec(`ALTER TABLE decisions ADD COLUMN ${name} ${type}`);
@@ -95,9 +100,20 @@ class StoreSchema {
       this.db.pragma('user_version = '+SCHEMA_VERSION);
     });
   }
-  close(){this.db.close();}
+  close(){clearImmediate(this.telling);this.listeners.clear();this.db.close();}
   tx(fn){return this.db.transaction(fn).immediate();}
-  event(id,type,payload={}) { this.db.prepare('INSERT INTO events(request_id,type,payload,created) VALUES (?,?,?,?)').run(id,type,canonical(payload),this.now()); }
+  event(id,type,payload={}) { this.db.prepare('INSERT INTO events(request_id,type,payload,created) VALUES (?,?,?,?)').run(id,type,canonical(payload),this.now());this.changed(); }
+  // Something happened in this process: the scheduler looks for work and the event streams send. A transaction never lasts
+  // longer than one turn of the event loop, so in the next one it is committed, and all its events are one call. Whoever
+  // listens reads the database itself: a call that is lost, or one after a rollback, does no harm.
+  onChange(fn){this.listeners.add(fn);return ()=>this.listeners.delete(fn);}
+  changed(){
+    if(this.telling||!this.listeners.size)return;
+    this.telling=setImmediate(()=>{
+      this.telling=null;
+      for(const fn of [...this.listeners])try{fn();}catch(error){process.stderr.write(`[store] listener: ${error.code||error.message}\n`);}
+    });
+  }
   nextClipboardPort(){
     const used=new Set(this.db.prepare('SELECT clipboard_port port FROM devices WHERE clipboard_port IS NOT NULL').all().map(r=>r.port));
     for(let port=CLIPBOARD_PORTS.from;port<=CLIPBOARD_PORTS.to;port++)if(!used.has(port))return port;

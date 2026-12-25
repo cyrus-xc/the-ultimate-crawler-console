@@ -18,8 +18,9 @@ const withDiagnostics=Base=>class StoreDiagnostics extends Base {
       if(['queued','waiting_resources'].includes(r.state))total_pending+=r.count;
       if(['running','pausing','cancelling'].includes(r.state))total_running+=r.count;
     }
+    // CROSS JOIN keeps this order: few units are open, but nearly every request has this scope.
     const activeUnits=this.db.prepare(`SELECT coalesce(json_extract(r.payload,'$.priority'),'normal') priority, count(*) count
-      FROM units u JOIN requests r ON r.id=u.request_id WHERE r.scope=? AND u.state NOT IN ('succeeded','failed','cancelled') GROUP BY 1`).all(scope);
+      FROM units u CROSS JOIN requests r ON r.id=u.request_id WHERE r.scope=? AND u.state NOT IN ('succeeded','failed','cancelled') GROUP BY 1`).all(scope);
     const units_by_priority=Object.fromEntries(activeUnits.map(r=>[r.priority,r.count]));
     const leases=this.db.prepare('SELECT device_id,owner,generation,expires,attempt_id FROM leases ORDER BY device_id').all();
     const devices=this.devices();

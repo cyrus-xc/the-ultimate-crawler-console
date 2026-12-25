@@ -278,7 +278,8 @@ class PhoneWarmup {
  start(){
   if(this.timer)return this;
   const poll=()=>{try{this.tick();}catch(error){this.onError(error);}};
-  this.timer=setInterval(poll,500);
+  // Without browsing the only thing left to do is to put a phone down.
+  this.timer=setInterval(poll,this.browseEnabled?500:2000);
   this.timer.unref();
   poll();
   return this;
