@@ -309,7 +309,8 @@ function judge(tree,run,{mayChange=MAY_CHANGE,runSuite=suite}={}){
 }
 
 const FIXER_MAX_TOKENS=4096;
-function localAsk(source,effort='medium',{maxTokens=FIXER_MAX_TOKENS,fetchImpl=fetch}={}){
+// 'low': the local proxy turns 'medium' into 'high', and then the thinking alone used up the budget (4 of 6 drafts gave up).
+function localAsk(source,effort='low',{maxTokens=FIXER_MAX_TOKENS,fetchImpl=fetch}={}){
  const budget=Math.min(FIXER_MAX_TOKENS,Math.max(1,Math.floor(Number(maxTokens)||FIXER_MAX_TOKENS)));
  return async(messages,tools)=>{
   for(let attempt=0;attempt<2;attempt++)try{

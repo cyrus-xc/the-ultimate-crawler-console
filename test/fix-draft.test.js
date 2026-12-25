@@ -126,13 +126,14 @@ test('localAsk sends X-LLM-Lane: batch and caps max_tokens <= 4096 so fixer neve
  const source={base_url:'http://127.0.0.1:18199/',model:'local'};
  assert.equal(FIXER_MAX_TOKENS,4096);
 
- const askDefault=localAsk(source,'medium',{fetchImpl:fakeFetch});
+ const askDefault=localAsk(source,undefined,{fetchImpl:fakeFetch});
  const msg=await askDefault([{role:'user',content:'hi'}],[]);
  assert.equal(msg.content,'ok');
  assert.equal(calls[0].url,'http://127.0.0.1:18199/v1/chat/completions');
  assert.equal(calls[0].headers['X-LLM-Lane'],'batch');
  assert.equal(calls[0].body.max_tokens,4096);
  assert.ok(calls[0].body.max_tokens<=4096);
+ assert.equal(calls[0].body.reasoning_effort,'low','more thinking leaves no room for the answer');
 
  // Oversized caller budget is strictly clamped to 4096; smaller budget is respected.
  const askOversized=localAsk(source,'medium',{maxTokens:12000,fetchImpl:fakeFetch});

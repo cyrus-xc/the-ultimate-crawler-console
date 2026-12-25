@@ -6,7 +6,6 @@ After=local-llm-proxy.service
 Type=oneshot
 WorkingDirectory=%h/Development/the-ultimate-crawler-console
 Environment=ENABLE_TIKHUB_NETWORK=0
-Environment=FIX_AUTO_DEPLOY_TIER1=1
 ExecStart=/usr/bin/node tools/fixer/draft.js
 TimeoutStartSec=90min
 Nice=15
