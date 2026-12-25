@@ -118,7 +118,8 @@ wins across retries; pause/resume, decisions, checkpoints, leases and error
 history retain their existing semantics. Archive failures are item errors, never
 a phone/device fault. Removing a queue/run reference does not garbage-collect a
 shared original. Historical conversion is a separately verified migration;
-starting this service never silently rewrites historical rows.
+starting this service never silently rewrites historical rows, apart from what
+the retention below removes and logs.
 
 Results of a request that was over 14 days ago are made small
 ([retention](../service/result_retention.js), `CRAWLER_RESULT_RETENTION_DAYS`):
