@@ -38,6 +38,18 @@ const baseRuntime = {
   contractPath: XHS_CONTRACT,
 };
 
+// Both phones as the live file has them. That file is not in git: in a worktree, and in the copy in which the fixer tests its
+// drafts (tools/fixer/draft.js), one of the same shape stands in.
+function bothPhones(t) {
+  const file = path.resolve(REPO_ROOT, 'runtime/phone-config.json');
+  if (fs.existsSync(file)) return { CRAWLER_PHONE_ENABLED: '1', CRAWLER_PHONE_CONFIG_FILE: file };
+  const phone = { operations: ['search.posts', 'profile.get', 'profile.posts', 'post.detail', 'post.comments'], sorts: ['general', 'time_descending'], douyin_poi: true };
+  return tempConfig(t, { ...baseRuntime, devices: [
+    { ...phone, serial: 'c7dee0b3', ui_capabilities: [{ platform: 'xiaohongshu', operation: 'post.detail' }] },
+    { ...phone, serial: '7e9c701e', search_input: 'clipboard', clipboard_browser: 'com.android.browser' },
+  ] });
+}
+
 // ---- 1. DeviceGateway Bilibili allowlist ----------------------------------------------------
 
 test('DeviceGateway allows tv.danmaku.bili lifecycle commands and safe bilibili:// + web URLs', (t) => {
@@ -124,10 +136,7 @@ test('DeviceGateway rejects unsafe bilibili:// deep links, query smuggling, and 
 
 test('phoneConfig accepts legacy config, declarative platforms, and live runtime/phone-config.json', (t) => {
   // Real runtime/phone-config.json loads cleanly with douyin_poi enabled on both phones
-  const liveCfg = phoneConfig({
-    CRAWLER_PHONE_ENABLED: '1',
-    CRAWLER_PHONE_CONFIG_FILE: path.resolve(REPO_ROOT, 'runtime/phone-config.json'),
-  });
+  const liveCfg = phoneConfig(bothPhones(t));
   assert.ok(liveCfg);
   const bySerial = new Map(liveCfg.devices.map((d) => [d.serial, d]));
   assert.equal(bySerial.get('c7dee0b3')?.douyin_poi, true);
@@ -444,10 +453,7 @@ test('registering Douyin alongside XHS on both Android phones creates zero spuri
   store.register({ id: 'android:c7dee0b3', kind: 'android', serial: 'c7dee0b3', capabilities: [] });
   store.register({ id: 'android:7e9c701e', kind: 'android', serial: '7e9c701e', capabilities: [] });
 
-  const liveCfg = phoneConfig({
-    CRAWLER_PHONE_ENABLED: '1',
-    CRAWLER_PHONE_CONFIG_FILE: path.resolve(REPO_ROOT, 'runtime/phone-config.json'),
-  });
+  const liveCfg = phoneConfig(bothPhones(t));
   const adapters = new Map();
   const stub = () => ({ version: 'stub', execute: async () => {}, close: async () => {} });
   store.coalesceRegistrations(() => {
