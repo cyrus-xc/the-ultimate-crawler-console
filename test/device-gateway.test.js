@@ -66,6 +66,40 @@ test('the XHS search link is accepted only with exactly one keyword',t=>{
  for(const url of ['xhsdiscover://search/result','xhsdiscover://search/result?keyword=','xhsdiscover://search/result?keyword=a&source=x','xhsdiscover://search/other?keyword=a'])
   assert.throws(()=>open(url),{code:'ADB_COMMAND_UNSUPPORTED'},url);
 });
+test('Douyin deep links accept detail, search, and safe profile formats while rejecting unsafe params/fragments',t=>{
+ const {store}=fixture(t),device=store.devices().find(d=>d.id==='p1');
+ const open=(url,pkg='com.ss.android.ugc.aweme')=>validateCommand(['shell','am','start','-a','android.intent.action.VIEW','-d',url,'-p',pkg],device);
+ for(const url of [
+  'snssdk1128://aweme/detail/7711030097416049594',
+  'snssdk1128://search?keyword=%E7%BE%8E%E9%A3%9F',
+  'snssdk1128://user/profile/123456',
+  'snssdk1128://user/profile/9876543210123456',
+  'snssdk1128://user/profile?sec_uid=MS4wLjABAAAA_abc-12345',
+  'snssdk1128://user/profile/MS4wLjABAAAA_abc-12345',
+ ])assert.ok(open(url).args[1].includes("'"+url+"'"),url);
+ for(const url of [
+  'snssdk1128://user/profile',
+  'snssdk1128://user/profile/',
+  'snssdk1128://user/profile/short',
+  'snssdk1128://user/profile?sec_uid=short',
+  'snssdk1128://user/profile?sec_uid=',
+  'snssdk1128://user/profile?sec_uid=MS4wLjABAAAA_abc-12345&extra=1',
+  'snssdk1128://user/profile?sec_uid=MS4wLjABAAAA_abc-12345&sec_uid=MS4wLjABAAAA_xyz-99999',
+  'snssdk1128://user/profile?other=MS4wLjABAAAA_abc-12345',
+  'snssdk1128://user/profile/123456?extra=1',
+  'snssdk1128://user/profile/123456#frag',
+  'snssdk1128://user/profile?sec_uid=MS4wLjABAAAA_abc-12345#frag',
+  'snssdk1128://user/profile/MS4wLjABAAAA_abc-12345#frag',
+  'snssdk1128://user/profile/MS4wLjABAAAA_abc-12345?foo=bar',
+  'snssdk1128://user/profile/'+'a'.repeat(161),
+  'snssdk1128://user/profile?sec_uid='+'a'.repeat(161),
+  'snssdk1128://user/profile/MS4wLjAB..123456',
+  'snssdk1128://user/profile?sec_uid=MS4wLjAB%41123456',
+  'snssdk1128://user/other/123456',
+  'snssdk1128://user:8080/profile/123456',
+ ])assert.throws(()=>open(url),{code:'ADB_COMMAND_UNSUPPORTED'},url);
+ assert.throws(()=>open('snssdk1128://user/profile/123456','com.xingin.xhs'),{code:'ADB_COMMAND_UNSUPPORTED'});
+});
 test('cancel drains the actual child and blocks queued work before releasing command ownership',async t=>{
  const {store,gateway,children}=fixture(t,{autoCloseOnKill:false}),lease=store.externalLease('p1','owner');
  const first=gateway.execute(lease,{args:tap}),second=gateway.execute(lease,{args:tap});const results=Promise.allSettled([first,second]);await tick();

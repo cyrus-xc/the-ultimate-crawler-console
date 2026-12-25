@@ -48,6 +48,17 @@ function navigationUrl(value, pkg, device) {
     return ['item','user','profile'].includes(url.hostname) && /^\/(?:profile\/)?[a-f0-9]{24}$/i.test(url.pathname) && !url.search && !url.hash;
   }
   if (pkg === 'com.ss.android.ugc.aweme' && url.protocol === 'snssdk1128:') {
+    if (url.port) return false;
+    if (url.hostname === 'user') {
+      if (url.hash) return false;
+      if (!url.search && (/^\/profile\/\d+$/.test(url.pathname) || /^\/profile\/[A-Za-z0-9_-]{8,160}$/.test(url.pathname))) return true;
+      if (url.pathname === '/profile') {
+        const keys = [...url.searchParams.keys()];
+        const secUid = url.searchParams.get('sec_uid') || '';
+        return keys.length === 1 && keys[0] === 'sec_uid' && /^[A-Za-z0-9_-]{8,160}$/.test(secUid) && url.search === `?sec_uid=${secUid}`;
+      }
+      return false;
+    }
     return (url.hostname === 'aweme' && /^\/detail\/\d+$/.test(url.pathname) && !url.search) ||
       (url.hostname === 'search' && !url.pathname && [...url.searchParams.keys()].every(k => k === 'keyword') && !!url.searchParams.get('keyword'));
   }

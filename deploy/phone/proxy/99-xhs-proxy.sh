@@ -1,7 +1,8 @@
 #!/system/bin/sh
 # Magisk /data/adb/service.d/99-xhs-proxy.sh (0755)
 # Waits for Android boot completion and Wi-Fi IPv4 readiness, then invokes
-# /data/adb/xhs-proxy/start.sh (which enforces Fail-Closed Kill-Switch).
+# /data/adb/xhs-proxy/start.sh (which loads proxy.env for single/multi-UID
+# routing and enforces the Fail-Closed Kill-Switch).
 set -eu
 
 DIR="${PROXY_DIR:-/data/adb/xhs-proxy}"
@@ -46,10 +47,10 @@ if [ ! -r "$DIR/start.sh" ]; then
   exit 1
 fi
 
-if sh "$DIR/start.sh" >> "$BOOT_LOG" 2>&1; then
+if PROXY_DIR="$DIR" sh "$DIR/start.sh" >> "$BOOT_LOG" 2>&1; then
   log "start.sh exited 0"
 else
   rc=$?
-  log "ERROR start.sh exited $rc (Fail-Closed rules retained if UID resolved)"
+  log "ERROR start.sh exited $rc (Fail-Closed rules retained if target UIDs resolved)"
   exit "$rc"
 fi

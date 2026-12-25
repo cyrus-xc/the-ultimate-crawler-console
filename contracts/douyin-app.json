@@ -1,0 +1,99 @@
+{
+  "package": "com.ss.android.ugc.aweme",
+  "version": "*",
+  "min_version": "40.7.0",
+  "tested_versions": [
+    "40.7.0",
+    "40.8.0"
+  ],
+  "frida_version": "16.7.19",
+  "media_allowed_hosts": [
+    "douyinpic.com",
+    "byteimg.com",
+    "toutiaoimg.com"
+  ],
+  "operations": {
+    "detail": {
+      "paths": [
+        "/aweme/v1/aweme/detail/",
+        "/aweme/v1/multi/aweme/detail/"
+      ],
+      "allowed_hosts": [
+        "aweme.snssdk.com",
+        "api.amemv.com",
+        "www.douyin.com"
+      ],
+      "allowed_host_suffixes": [
+        ".snssdk.com",
+        ".amemv.com",
+        ".douyin.com",
+        ".iesdouyin.com"
+      ],
+      "endpoint": "aweme_v1_aweme_detail",
+      "parameters": [
+        {
+          "name": "aweme_id",
+          "type": "java.lang.String"
+        }
+      ]
+    },
+    "user_profile": {
+      "paths": [
+        "/aweme/v1/user/profile/other/"
+      ],
+      "allowed_hosts": [
+        "aweme.snssdk.com",
+        "api.amemv.com",
+        "www.douyin.com"
+      ],
+      "allowed_host_suffixes": [
+        ".snssdk.com",
+        ".amemv.com",
+        ".douyin.com",
+        ".iesdouyin.com"
+      ],
+      "endpoint": "aweme_v1_user_profile_other",
+      "parameters": [
+        {
+          "name": "sec_user_id",
+          "type": "java.lang.String"
+        },
+        {
+          "name": "user_id",
+          "type": "java.lang.String"
+        }
+      ]
+    },
+    "user_posts": {
+      "paths": [
+        "/aweme/v1/aweme/post/"
+      ],
+      "allowed_hosts": [
+        "aweme.snssdk.com",
+        "api.amemv.com",
+        "www.douyin.com"
+      ],
+      "allowed_host_suffixes": [
+        ".snssdk.com",
+        ".amemv.com",
+        ".douyin.com",
+        ".iesdouyin.com"
+      ],
+      "endpoint": "aweme_v1_aweme_post",
+      "parameters": [
+        {
+          "name": "sec_user_id",
+          "type": "java.lang.String"
+        },
+        {
+          "name": "user_id",
+          "type": "java.lang.String"
+        },
+        {
+          "name": "max_cursor",
+          "type": "java.lang.String"
+        }
+      ]
+    }
+  }
+}

@@ -8,11 +8,16 @@ const { PLATFORMS, OPERATIONS } = require('./contract');
 const fail = (code) => Object.assign(Error(code), { code });
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
+const DEFAULT_XHS_CONTRACT = path.resolve(__dirname, '../contracts/xhs-app-9.51.0.json');
+const DEFAULT_DOUYIN_CONTRACT = path.resolve(__dirname, '../contracts/douyin-app.json');
+const DEFAULT_BILI_CONTRACT = path.resolve(__dirname, '../contracts/bili-app.json');
+
 // Operations actually implemented by built-in phone adapters. Discovery or config
 // alone never advertises an unimplemented platform/operation.
 const SUPPORTED_PHONE_OPS = Object.freeze({
   xiaohongshu: Object.freeze(Object.keys(NATIVE)),
-  douyin: Object.freeze(['place.posts']),
+  douyin: Object.freeze(['place.posts', 'post.detail', 'profile.get', 'profile.posts']),
+  bili: Object.freeze(['post.detail', 'post.metrics', 'profile.get', 'profile.posts']),
 });
 
 // A deployment-owned file lists serials and their actually verified operations.
@@ -153,14 +158,29 @@ function phoneConfig(env = process.env, { extraPlatformOps = {} } = {}) {
   if (typeof config.python !== 'string' || typeof config.binary !== 'string' || !/^[a-f0-9]{64}$/.test(config.sha256 || '')) {
     throw fail('INVALID_PHONE_RUNTIME_CONFIG');
   }
+  if (config.douyinContractPath !== undefined && (typeof config.douyinContractPath !== 'string' || !config.douyinContractPath)) {
+    throw fail('INVALID_PHONE_RUNTIME_CONFIG');
+  }
+  if (config.biliContractPath !== undefined && (typeof config.biliContractPath !== 'string' || !config.biliContractPath)) {
+    throw fail('INVALID_PHONE_RUNTIME_CONFIG');
+  }
   for (const d of config.devices) {
     normalizeDevicePlatforms(d, { extraPlatformOps });
   }
-  return { ...config, contractPath: config.contractPath || path.resolve(__dirname, '../contracts/xhs-app-9.51.0.json') };
+  return {
+    ...config,
+    contractPath: config.contractPath || DEFAULT_XHS_CONTRACT,
+    douyinContractPath: config.douyinContractPath || DEFAULT_DOUYIN_CONTRACT,
+    biliContractPath: config.biliContractPath || DEFAULT_BILI_CONTRACT,
+  };
 }
 
-function createPhoneMultiplexer({ xhs = null, douyin = null, utility = null, extraPlatforms = {}, activityEnabled = true } = {}) {
+function createPhoneMultiplexer({ xhs = null, douyin = null, bili = null, utility = null, extraPlatforms = {}, activityEnabled = true } = {}) {
   const extras = extraPlatforms instanceof Map ? Object.fromEntries(extraPlatforms) : { ...(extraPlatforms || {}) };
+  if (!bili && extras.bili) {
+    bili = extras.bili;
+    delete extras.bili;
+  }
   const attached = [];
   const seen = new Set();
   const track = (adapter) => {
@@ -171,13 +191,15 @@ function createPhoneMultiplexer({ xhs = null, douyin = null, utility = null, ext
   };
   track(xhs);
   track(douyin);
+  track(bili);
   track(utility);
   for (const adapter of Object.values(extras)) track(adapter);
 
   const versionParts = [];
   if (xhs?.version) versionParts.push(xhs.version);
-  if (douyin) versionParts.push('douyin-poi');
-  if (utility && !douyin && !Object.keys(extras).length) versionParts.push('android-ui');
+  if (douyin) versionParts.push(douyin.version || 'douyin-phone');
+  if (bili) versionParts.push(bili.version || 'bili-phone');
+  if (utility && !douyin && !bili && !Object.keys(extras).length) versionParts.push('android-ui');
   for (const [plat, adapter] of Object.entries(extras)) {
     if (adapter) versionParts.push(adapter.version || `${plat}-phone`);
   }
@@ -203,6 +225,10 @@ function createPhoneMultiplexer({ xhs = null, douyin = null, utility = null, ext
       if (!douyin) throw Object.assign(Error('UNSUPPORTED_OPERATION'), { code: 'UNSUPPORTED_OPERATION', scope: 'item' });
       return douyin;
     }
+    if (platform === 'bili') {
+      if (!bili) throw Object.assign(Error('UNSUPPORTED_OPERATION'), { code: 'UNSUPPORTED_OPERATION', scope: 'item' });
+      return bili;
+    }
     if (Object.prototype.hasOwnProperty.call(extras, platform) && extras[platform]) {
       return extras[platform];
     }
@@ -215,8 +241,16 @@ function createPhoneMultiplexer({ xhs = null, douyin = null, utility = null, ext
     platforms: [
       ...(xhs ? ['xiaohongshu'] : []),
       ...(douyin ? ['douyin'] : []),
+      ...(bili ? ['bili'] : []),
       ...Object.keys(extras).filter((p) => Boolean(extras[p])),
     ],
+    adapters: {
+      ...(xhs ? { xiaohongshu: xhs } : {}),
+      ...(douyin ? { douyin } : {}),
+      ...(bili ? { bili } : {}),
+      ...(utility ? { utility } : {}),
+      ...extras,
+    },
     execute: (ctx) => pickAdapter(ctx).execute(ctx),
     // No clipboard helper (Redmi: no Chrome) = no Chinese text: no DM, post or topic read.
     textInput: xhs ? xhs.textInput !== false : attached.some((a) => a.textInput === true),
@@ -269,8 +303,13 @@ function buildDeviceCapabilities(normalized) {
       capabilities.push({ platform: 'douyin', operation });
     }
   }
+  if (normalized.platforms.bili) {
+    for (const operation of normalized.platforms.bili.operations) {
+      capabilities.push({ platform: 'bili', operation });
+    }
+  }
   for (const [platform, pcfg] of Object.entries(normalized.platforms)) {
-    if (platform === 'xiaohongshu' || platform === 'douyin') continue;
+    if (platform === 'xiaohongshu' || platform === 'douyin' || platform === 'bili') continue;
     for (const operation of pcfg.operations) {
       capabilities.push({
         platform,
@@ -333,11 +372,60 @@ function registerMultiPlatformPhones({
 
     let douyin = null;
     if (normalized.platforms.douyin) {
+      const dyCfg = normalized.platforms.douyin;
+      const douyinOpts = {
+        store,
+        gateway,
+        device: existing,
+        deviceId: existing.id,
+        serial: d.serial,
+        config,
+        deviceConfig: d,
+        platformConfig: dyCfg,
+        python: config.python,
+        binary: config.binary,
+        sha256: config.sha256,
+        contractPath: dyCfg.contractPath || config.douyinContractPath || DEFAULT_DOUYIN_CONTRACT,
+        stateDir,
+        clipboardBrowser: d.clipboard_browser || null,
+      };
       if (adapterFactories.douyin) {
-        douyin = adapterFactories.douyin({ store, gateway, device: existing, deviceConfig: d, platformConfig: normalized.platforms.douyin });
+        douyin = adapterFactories.douyin(douyinOpts);
       } else {
         const { DouyinPhoneAdapter } = require('../adapters/douyin-phone/consumer');
-        douyin = new DouyinPhoneAdapter({ store, gateway });
+        douyin = new DouyinPhoneAdapter(douyinOpts);
+      }
+    }
+
+    let bili = null;
+    if (normalized.platforms.bili) {
+      const biliCfg = normalized.platforms.bili;
+      const biliOpts = {
+        store,
+        gateway,
+        device: existing,
+        deviceId: existing.id,
+        serial: d.serial,
+        config,
+        deviceConfig: d,
+        platformConfig: biliCfg,
+        python: config.python,
+        binary: config.binary,
+        sha256: config.sha256,
+        contractPath: biliCfg.contractPath || config.biliContractPath || DEFAULT_BILI_CONTRACT,
+        stateDir,
+        verifiedOperations: biliCfg.operations,
+      };
+      if (adapterFactories.bili) {
+        bili = adapterFactories.bili(biliOpts);
+      } else if (extraPlatforms?.bili) {
+        const spec = extraPlatforms.bili;
+        const create = typeof spec === 'function' ? spec : spec?.create;
+        if (typeof create !== 'function') throw fail('INVALID_PHONE_CAPABILITIES');
+        bili = create({ ...biliOpts, selectorRoot });
+      } else {
+        const { BiliPhoneAdapter } = require('../adapters/bili-phone/consumer');
+        bili = new BiliPhoneAdapter(biliOpts);
       }
     }
 
@@ -353,7 +441,7 @@ function registerMultiPlatformPhones({
 
     const extraInstances = {};
     for (const [plat, pcfg] of Object.entries(normalized.platforms)) {
-      if (plat === 'xiaohongshu' || plat === 'douyin') continue;
+      if (plat === 'xiaohongshu' || plat === 'douyin' || plat === 'bili') continue;
       const spec = extraPlatforms?.[plat];
       const create = typeof spec === 'function' ? spec : spec?.create;
       if (typeof create !== 'function') throw fail('INVALID_PHONE_CAPABILITIES');
@@ -372,13 +460,14 @@ function registerMultiPlatformPhones({
     }
 
     store.register({ id: existing.id, kind: 'android', serial: d.serial, capabilities });
-    const needsMultiplex = Boolean(douyin || utility || Object.keys(extraInstances).length || !xhs);
+    const needsMultiplex = Boolean(douyin || bili || utility || Object.keys(extraInstances).length || !xhs);
     adapters.set(
       existing.id,
       needsMultiplex
         ? createPhoneMultiplexer({
             xhs,
             douyin,
+            bili,
             utility,
             extraPlatforms: extraInstances,
             activityEnabled: resolveActivityEnabled(phoneActivity, existing.id),

@@ -1,0 +1,45 @@
+{
+  "package": "tv.danmaku.bili",
+  "version": "*",
+  "min_version": "9.18.0",
+  "version_tolerant": true,
+  "frida_version": "16.7.19",
+  "subtitle_download": {
+    "allowed_host_suffixes": [
+      "hdslb.com",
+      "bilibili.com"
+    ],
+    "timeout_seconds": 8,
+    "max_bytes": 2097152,
+    "grace_window_seconds": 4.0
+  },
+  "operations": {
+    "video_detail": {
+      "transport": "protobuf",
+      "proto_classes": [
+        "com.bapis.bilibili.app.viewunite.v1.ViewReply"
+      ],
+      "optional_proto_classes": [
+        "com.bapis.bilibili.subtitle.SubtitleViewReply",
+        "com.bapis.bilibili.community.service.dm.v1.VideoSubtitle"
+      ]
+    },
+    "space_profile": {
+      "transport": "okhttp",
+      "http_method": "GET",
+      "allowed_hosts": [
+        "app.bilibili.com"
+      ],
+      "path": "/x/v2/space"
+    },
+    "space_archive": {
+      "transport": "okhttp",
+      "http_method": "GET",
+      "allowed_hosts": [
+        "app.bilibili.com"
+      ],
+      "path": "/x/v2/space/archive/cursor",
+      "fallback_path": "/x/v2/space"
+    }
+  }
+}

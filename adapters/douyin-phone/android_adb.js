@@ -43,6 +43,7 @@ class AndroidAdb {
   }
   get queue() { return this.worker?.queue || this.queueConfigured; }
   get clipboardPort() { return this.worker?.clipboardPort; }
+  get clipboardBrowser() { return this.worker?.clipboardBrowser; }
   async command(args, { device = true } = {}) {
     if (device && !this.serial) throw new DevicePause('DEVICE_REQUIRED', 'Select an Android device');
     if (this.queue) {

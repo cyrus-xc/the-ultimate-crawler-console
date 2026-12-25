@@ -6,10 +6,11 @@ set -eu
 DIR="${PROXY_DIR:-/data/adb/xhs-proxy}"
 DRY_RUN="${DRY_RUN:-0}"
 ARG_PACKAGE=""
+ARG_PACKAGES=""
 
 usage() {
   cat <<'USAGE'
-Usage: stop.sh [--dir <path>] [--package <android.pkg>] [--dry-run]
+Usage: stop.sh [--dir <path>] [--package <android.pkg>] [--packages "<pkg1 pkg2 ...>"] [--dry-run]
 USAGE
 }
 
@@ -21,6 +22,9 @@ while [ "$#" -gt 0 ]; do
     --package)
       [ "$#" -ge 2 ] || { echo "ERROR: --package requires a value" >&2; exit 2; }
       ARG_PACKAGE="$2"; shift 2 ;;
+    --packages)
+      [ "$#" -ge 2 ] || { echo "ERROR: --packages requires a value" >&2; exit 2; }
+      ARG_PACKAGES="$2"; shift 2 ;;
     --dry-run)
       DRY_RUN=1; shift ;;
     -h|--help)
@@ -35,7 +39,16 @@ if [ -r "$DIR/proxy.env" ]; then
   . "$DIR/proxy.env"
 fi
 
-TARGET_PACKAGE="${ARG_PACKAGE:-${TARGET_PACKAGE:-com.xingin.xhs}}"
+if [ -n "$ARG_PACKAGES" ]; then
+  RAW_PACKAGES="$ARG_PACKAGES"
+elif [ -n "$ARG_PACKAGE" ]; then
+  RAW_PACKAGES="$ARG_PACKAGE"
+elif [ -n "${TARGET_PACKAGES:-}" ]; then
+  RAW_PACKAGES="$TARGET_PACKAGES"
+else
+  RAW_PACKAGES="${TARGET_PACKAGE:-com.xingin.xhs}"
+fi
+
 PID_FILE="${PID_FILE:-$DIR/sing-box.pid}"
 UID_FILE="${UID_FILE:-$DIR/active.uid}"
 
@@ -50,22 +63,47 @@ is_uint() {
   esac
 }
 
+contains_word() {
+  case " $1 " in
+    *" $2 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+append_uid() {
+  if is_uint "$2" && ! contains_word "$1" "$2"; then
+    if [ -z "$1" ]; then
+      printf '%s' "$2"
+    else
+      printf '%s %s' "$1" "$2"
+    fi
+  else
+    printf '%s' "$1"
+  fi
+}
+
 collect_uids() {
   uids=""
   if [ -r "$UID_FILE" ]; then
-    u="$(cat "$UID_FILE" 2>/dev/null || true)"
-    is_uint "$u" && uids="$uids $u"
+    for u in $(tr ',\r\n' '   ' < "$UID_FILE" 2>/dev/null || true); do
+      uids="$(append_uid "$uids" "$u")"
+    done
   fi
-  if [ -n "${TARGET_UID:-}" ] && is_uint "$TARGET_UID"; then
-    uids="$uids $TARGET_UID"
-  fi
+  for u in $(printf '%s %s' "${TARGET_UID:-}" "${TARGET_UIDS:-}" | tr ',' ' '); do
+    uids="$(append_uid "$uids" "$u")"
+  done
   if command -v pm >/dev/null 2>&1; then
-    escaped_pkg="$(printf '%s' "$TARGET_PACKAGE" | sed 's/\./\\./g')"
-    u="$(pm list packages -U "$TARGET_PACKAGE" 2>/dev/null \
-      | grep -E "^package:${escaped_pkg}[[:space:]]" \
-      | sed -n 's/.*uid:\([0-9][0-9]*\).*/\1/p' \
-      | head -n 1 || true)"
-    is_uint "$u" && uids="$uids $u"
+    for pkg in $(printf '%s' "$RAW_PACKAGES" | tr ',' ' '); do
+      case "$pkg" in
+        ''|*[!A-Za-z0-9._]*) continue ;;
+      esac
+      escaped_pkg="$(printf '%s' "$pkg" | sed 's/\./\\./g')"
+      u="$(pm list packages -U "$pkg" 2>/dev/null \
+        | grep -E "^package:${escaped_pkg}[[:space:]]" \
+        | sed -n 's/.*uid:\([0-9][0-9]*\).*/\1/p' \
+        | head -n 1 || true)"
+      uids="$(append_uid "$uids" "$u")"
+    done
   fi
   printf '%s' "$uids"
 }
@@ -85,8 +123,11 @@ remove_chain() {
     | grep " -j $chain\$" \
     | sed -n 's/.*--uid-owner \([0-9][0-9]*\).*/\1/p' || true)"
 
+  seen=""
   for uid in $found_uids $known_uids; do
     is_uint "$uid" || continue
+    contains_word "$seen" "$uid" && continue
+    seen="$seen $uid"
     n=0
     while [ "$n" -lt 20 ] && "$cmd" -t "$table" -D OUTPUT -m owner --uid-owner "$uid" -j "$chain" 2>/dev/null; do
       n=$((n + 1))

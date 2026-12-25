@@ -14,6 +14,7 @@ SING_BOX_SHA256=""
 PROXY_DIR="/data/adb/xhs-proxy"
 SERVICE_D="/data/adb/service.d"
 ARG_PACKAGE=""
+ARG_PACKAGES=""
 ARG_LISTEN_PORT=""
 APPLY=0
 START_AFTER=0
@@ -29,6 +30,7 @@ Options:
   --sing-box-bin <path>     Optional Android arm64 sing-box binary to push
   --sing-box-sha256 <hex>   Optional 64-hex SHA-256 checksum to verify --sing-box-bin
   --package <pkg>           Target Android package (default: com.xingin.xhs)
+  --packages "<p1 p2 ...>"  Space/comma-separated target Android packages (overrides --package)
   --listen-port <port>      Local redirect port on device (default: 1536)
   --proxy-dir <path>        Device install dir (default: /data/adb/xhs-proxy)
   --dry-run                 Preview planned actions without mutating device (default)
@@ -59,6 +61,9 @@ while [ "$#" -gt 0 ]; do
     --package)
       [ "$#" -ge 2 ] || { echo "ERROR: --package requires a value" >&2; exit 2; }
       ARG_PACKAGE="$2"; shift 2 ;;
+    --packages)
+      [ "$#" -ge 2 ] || { echo "ERROR: --packages requires a value" >&2; exit 2; }
+      ARG_PACKAGES="$2"; shift 2 ;;
     --listen-port)
       [ "$#" -ge 2 ] || { echo "ERROR: --listen-port requires a value" >&2; exit 2; }
       ARG_LISTEN_PORT="$2"; shift 2 ;;
@@ -122,6 +127,20 @@ fi
 if [ -n "$ARG_PACKAGE" ] && ! validate_pkg "$ARG_PACKAGE"; then
   echo "ERROR: invalid --package: $ARG_PACKAGE" >&2
   exit 2
+fi
+if [ -n "$ARG_PACKAGES" ]; then
+  pkg_seen=0
+  for p in $(printf '%s' "$ARG_PACKAGES" | tr ',' ' '); do
+    if ! validate_pkg "$p"; then
+      echo "ERROR: invalid package in --packages: $p" >&2
+      exit 2
+    fi
+    pkg_seen=1
+  done
+  if [ "$pkg_seen" = "0" ]; then
+    echo "ERROR: --packages cannot be empty" >&2
+    exit 2
+  fi
 fi
 if [ -n "$ARG_LISTEN_PORT" ]; then
   if ! is_uint "$ARG_LISTEN_PORT" || [ "$ARG_LISTEN_PORT" -lt 1 ] || [ "$ARG_LISTEN_PORT" -gt 65535 ]; then
@@ -187,6 +206,7 @@ export RENDER_CONFIG_FILE="$CONFIG_FILE"
 export RENDER_PROXY_DIR="$PROXY_DIR"
 export RENDER_ARG_LISTEN_PORT="$ARG_LISTEN_PORT"
 export RENDER_ARG_PACKAGE="$ARG_PACKAGE"
+export RENDER_ARG_PACKAGES="$ARG_PACKAGES"
 
 META_LINE="$(node -e '
 const fs = require("node:fs");
@@ -210,6 +230,23 @@ function parseEnvFile(text) {
     out[key] = val;
   }
   return out;
+}
+
+function parsePackages(raw) {
+  const items = String(raw || "").split(/[\s,]+/).filter(Boolean);
+  const deduped = [];
+  for (const pkg of items) {
+    if (!/^[A-Za-z0-9._]+$/.test(pkg) || !pkg.includes(".")) {
+      console.error("ERROR: invalid TARGET_PACKAGE: " + pkg);
+      process.exit(1);
+    }
+    if (!deduped.includes(pkg)) deduped.push(pkg);
+  }
+  if (!deduped.length) {
+    console.error("ERROR: invalid TARGET_PACKAGE");
+    process.exit(1);
+  }
+  return deduped;
 }
 
 let rendered;
@@ -242,12 +279,14 @@ if (cfgFile) {
       rendered.inbounds[0].listen_port = argPort;
     }
     const up = (rendered.outbounds || []).find(o => o && o.tag === "upstream-proxy") || (rendered.outbounds || [])[0] || {};
+    const pkgs = parsePackages(process.env.RENDER_ARG_PACKAGES || process.env.RENDER_ARG_PACKAGE || env.TARGET_PACKAGES || env.TARGET_PACKAGE || "com.xingin.xhs");
     summary = {
       type: up.type || "unknown",
       host: up.server || "",
       port: up.server_port || "",
       listen_port: rendered.inbounds[0].listen_port || 1536,
-      pkg: process.env.RENDER_ARG_PACKAGE || env.TARGET_PACKAGE || "com.xingin.xhs",
+      pkg: pkgs[0],
+      pkgs,
     };
   } else {
     Object.assign(env, parseEnvFile(raw));
@@ -264,7 +303,7 @@ if (!rendered) {
   const logLevel = (env.LOG_LEVEL || "warn").trim();
   const listenPort = Number(process.env.RENDER_ARG_LISTEN_PORT || env.LISTEN_PORT || "1536");
   const proxyDir = process.env.RENDER_PROXY_DIR || env.PROXY_DIR || "/data/adb/xhs-proxy";
-  const pkg = process.env.RENDER_ARG_PACKAGE || env.TARGET_PACKAGE || "com.xingin.xhs";
+  const pkgs = parsePackages(process.env.RENDER_ARG_PACKAGES || process.env.RENDER_ARG_PACKAGE || env.TARGET_PACKAGES || env.TARGET_PACKAGE || "com.xingin.xhs");
 
   if (!host) {
     console.error("ERROR: PROXY_HOST is required (via --config-file or env)");
@@ -280,10 +319,6 @@ if (!rendered) {
   }
   if (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535) {
     console.error("ERROR: invalid LISTEN_PORT");
-    process.exit(1);
-  }
-  if (!/^[A-Za-z0-9._]+$/.test(pkg) || !pkg.includes(".")) {
-    console.error("ERROR: invalid TARGET_PACKAGE");
     process.exit(1);
   }
 
@@ -308,7 +343,7 @@ if (!rendered) {
     process.exit(1);
   }
   rendered = JSON.parse(tpl);
-  summary = { type: proxyType, host, port, listen_port: listenPort, pkg };
+  summary = { type: proxyType, host, port, listen_port: listenPort, pkg: pkgs[0], pkgs };
 }
 
 if (!rendered.inbounds || !rendered.outbounds || !rendered.route) {
@@ -316,16 +351,19 @@ if (!rendered.inbounds || !rendered.outbounds || !rendered.route) {
   process.exit(1);
 }
 fs.writeFileSync(outPath, JSON.stringify(rendered, null, 2) + "\n", { mode: 0o600 });
-console.log(`type=${summary.type} host=${summary.host} port=${summary.port} listen_port=${summary.listen_port} pkg=${summary.pkg}`);
+console.log(`type=${summary.type} host=${summary.host} port=${summary.port} listen_port=${summary.listen_port} pkg=${summary.pkg} pkgs=${summary.pkgs.join(",")}`);
 ')"
 
 TARGET_PACKAGE="$(printf '%s' "$META_LINE" | sed -n 's/.*pkg=\([^ ]*\).*/\1/p')"
+TARGET_PACKAGES_CSV="$(printf '%s' "$META_LINE" | sed -n 's/.*pkgs=\([^ ]*\).*/\1/p')"
 LISTEN_PORT="$(printf '%s' "$META_LINE" | sed -n 's/.*listen_port=\([0-9]*\).*/\1/p')"
 TARGET_PACKAGE="${TARGET_PACKAGE:-com.xingin.xhs}"
+TARGET_PACKAGES="$(printf '%s' "${TARGET_PACKAGES_CSV:-$TARGET_PACKAGE}" | tr ',' ' ')"
 LISTEN_PORT="${LISTEN_PORT:-1536}"
 
 cat > "$PROXY_ENV_OUT" <<EOF
 TARGET_PACKAGE=$TARGET_PACKAGE
+TARGET_PACKAGES="$TARGET_PACKAGES"
 LISTEN_PORT=$LISTEN_PORT
 EOF
 chmod 644 "$PROXY_ENV_OUT"
@@ -335,7 +373,7 @@ if [ "$APPLY" != "1" ]; then
   echo "[dry-run] mkdir -p $PROXY_DIR (0700) and $SERVICE_D"
   echo "[dry-run] push start.sh stop.sh -> $PROXY_DIR/ (0755)"
   echo "[dry-run] push rendered config.json (redacted) -> $PROXY_DIR/config.json (0600)"
-  echo "[dry-run] push proxy.env (TARGET_PACKAGE=$TARGET_PACKAGE LISTEN_PORT=$LISTEN_PORT) -> $PROXY_DIR/proxy.env (0644)"
+  echo "[dry-run] push proxy.env (TARGET_PACKAGE=$TARGET_PACKAGE TARGET_PACKAGES=\"$TARGET_PACKAGES\" LISTEN_PORT=$LISTEN_PORT) -> $PROXY_DIR/proxy.env (0644)"
   if [ -n "$SING_BOX_BIN" ]; then
     echo "[dry-run] push sing-box binary $SING_BOX_BIN -> $PROXY_DIR/sing-box (0755)"
   fi
