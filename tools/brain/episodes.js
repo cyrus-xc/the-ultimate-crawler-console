@@ -137,6 +137,11 @@ class EpisodeStore {
     return this.db.prepare('SELECT count(*) n FROM episodes WHERE device_id=? AND tool_name=? AND ts_ms>?').get(deviceId, tool, since).n;
   }
 
+  // A look at the screen has no outcome: its episode counts for the rate limit, and no check is ever due.
+  settleLook(id, detail = {}) {
+    return this.db.prepare("UPDATE episodes SET verify_due_ms=NULL,verify_detail_json=? WHERE id=? AND verify_status='pending'").run(JSON.stringify(detail), id).changes === 1;
+  }
+
   // Removes a pending episode whose action never started.
   withdraw(id) { return this.db.prepare("DELETE FROM episodes WHERE id=? AND verify_status='pending'").run(id).changes === 1; }
 
@@ -208,18 +213,18 @@ class EpisodeStore {
   }
 
   // healed_without_reads: the device stayed ready with no repeat, but nothing was read in between.
+  // healed_real: healed, and neither that nor a directive written or taken back or a mark on a plug, which mend nothing by
+  // themselves. Asked of each episode once: taken off the total one after the other, an episode that is both went twice.
   scorecard(from, to) {
-    const by = Object.fromEntries(this.db.prepare(`SELECT verify_status s,count(*) n FROM episodes WHERE verify_status<>'pending' AND ${ACTED}
-      AND json_extract(verify_detail_json,'$.finalized_at')>? AND json_extract(verify_detail_json,'$.finalized_at')<=? GROUP BY 1`).all(from, to).map((r) => [r.s, r.n]));
-    const idle = this.db.prepare(`SELECT count(*) n FROM episodes WHERE verify_status='healed' AND json_extract(verify_detail_json,'$.good_reads')=0
-      AND json_extract(verify_detail_json,'$.finalized_at')>? AND json_extract(verify_detail_json,'$.finalized_at')<=?`).get(from, to).n;
-    // A directive written or taken back, or a mark on a plug, mended nothing by itself.
-    const marks = this.db.prepare(`SELECT count(*) n FROM episodes WHERE verify_status='healed' AND (tool_name GLOB 'fleet.*' OR tool_name='phone.degrade_flapping_usb')
-      AND json_extract(verify_detail_json,'$.finalized_at')>? AND json_extract(verify_detail_json,'$.finalized_at')<=?`).get(from, to).n;
+    const by = Object.fromEntries(this.db.prepare(`SELECT verify_status s,count(*) n,sum(idle) idle,sum(NOT idle AND NOT mark) real FROM (
+      SELECT verify_status,coalesce(json_extract(verify_detail_json,'$.good_reads')=0,0) idle,tool_name GLOB 'fleet.*' OR tool_name='phone.degrade_flapping_usb' mark
+      FROM episodes WHERE verify_status<>'pending' AND ${ACTED} AND json_extract(verify_detail_json,'$.finalized_at')>? AND json_extract(verify_detail_json,'$.finalized_at')<=?)
+      GROUP BY 1`).all(from, to).map((r) => [r.s, r]));
+    const count = (status) => by[status]?.n || 0;
     const trips = this.db.prepare('SELECT count(*) n FROM circuit_breakers WHERE open_until_ms>? AND open_until_ms<=?').get(from + BREAKER_MS, to + BREAKER_MS).n;
     return {
-      healed_count: by.healed || 0, healed_without_reads: idle, healed_real: Math.max(0, (by.healed || 0) - idle - marks), still_failing: by.still_failing || 0, regressed: by.regressed || 0,
-      breaker_trips: trips, escalations: by.escalated || 0,
+      healed_count: count('healed'), healed_without_reads: by.healed?.idle || 0, healed_real: by.healed?.real || 0, still_failing: count('still_failing'), regressed: count('regressed'),
+      breaker_trips: trips, escalations: count('escalated'),
       pending: this.db.prepare(`SELECT count(*) n FROM episodes WHERE verify_status='pending' AND ${ACTED}`).get().n,
       open_breakers: this.db.prepare('SELECT breaker_key FROM circuit_breakers WHERE open_until_ms>? ORDER BY 1').all(to).map((r) => r.breaker_key),
     };

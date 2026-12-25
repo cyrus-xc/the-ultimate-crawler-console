@@ -74,8 +74,8 @@ const methods={
    return res.ok?{ok:true,code:null,body:value}:{ok:false,code:value.error?.code||value.code||'HTTP_'+res.status,body:value};
   }catch(error){return {ok:false,code:error.name==='TimeoutError'?'SERVICE_TIMEOUT':'SERVICE_UNREACHABLE',body:{}};}
  },
- // One playbook, with its line in playbooks.jsonl. A refusal, or a look that found nothing to do, changed nothing
- // and is not journaled.
+ // One playbook, with its line in playbooks.jsonl. A refusal, a look at the screen, or a look that found nothing to do,
+ // changed nothing and is not journaled.
  async playbook(tool,args,meta){
   if(!this.healer)return {ok:false,status:'refused',code:'PLAYBOOKS_OFF'};
   let r;try{r=await this.healer.execute(tool,args,meta);}catch(error){r={ok:false,status:'refused',tool,code:error.code||'PLAYBOOK_ERROR'};}
@@ -86,7 +86,7 @@ const methods={
    refusals.set(key,this.now());
   }
   this.append('playbooks.jsonl',JSON.stringify({agent:'crawler',at:this.now(),args,for:meta?.code,by:meta?.by||'rule',...r})+'\n');
-  if(['refused','noop'].includes(r.status))return r;
+  if(['refused','noop','seen'].includes(r.status))return r;
   this.acted=(this.acted||0)+1;   // what the snapshot says may be old now (fast_loop.js)
   this.journal(`Playbook ${tool} · ${r.device_id}`,`- Cause ${meta.code}\n- Result ${r.ok?'done, checked again in 2 and 15 minutes':`${r.status}: ${r.code}`}`);
   return r;

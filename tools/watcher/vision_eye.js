@@ -9,6 +9,7 @@ const {AndroidAdb}=require('../../android/android_adb');
 const {uiSig}=require('../brain/episodes');
 const {isTestProcess}=require('../brain/live_guard');
 const {assertTap}=require('../brain/red_lines');
+const {screenOff}=require('../brain/playbook_phone');
 const {triagePhoneError,dismissPhonePopupWithVision,inspectPhoneFaultVision,appendTriageLog,TRIAGE_CODES}=require('./vision_triage');
 const {MIN,HOUR}=require('./common');
 
@@ -35,7 +36,9 @@ const methods={
   for(const f of queue){
    const serial=this.db.prepare('SELECT serial FROM devices WHERE id=?').get(f.device)?.serial||null,key=f.device+'|'+f.code;
    const meta={device_id:f.device,serial,code:f.code,op:f.op,source:f.source,lag_s:Math.max(0,Math.round((now-f.at)/1000))};
-   const skip=now-f.at>STALE_MS?'stale':s.last[key]?'repeat_capped':looks>=VISION_PER_CYCLE||s.calls.length>=VISION_PER_HOUR?'rate_capped':null;
+   // Dark since the failure, by a telemetry newer than it: the picture would be black.
+   const t=this.phoneTelemetry(serial),dark=!!t&&Date.parse(t.collected_at)>=f.at&&screenOff({telemetry:()=>t},serial);
+   const skip=now-f.at>STALE_MS?'stale':s.last[key]?'repeat_capped':dark?'asleep':looks>=VISION_PER_CYCLE||s.calls.length>=VISION_PER_HOUR?'rate_capped':null;
    let seen=null;
    if(inspect){
     if(skip)appendTriageLog(this.visionLog(),{at:now,surface:'android',mode:'diagnose_only',...meta,status:'skipped_'+skip});

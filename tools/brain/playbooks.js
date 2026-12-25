@@ -85,14 +85,15 @@ class PlaybookExecutor {
       try { result = await spec.run(args, ctx, { code, op }); } catch (error) {
         result = { ok: false, code: error.code || 'PLAYBOOK_ERROR', ...(error.redLine ? { red_line: true } : {}) };
       }
-      return this.settle(brain, { id, tool, device, result });
+      return this.settle(brain, { id, tool, device, result, look: !!spec.observe });
     } finally { this.running.delete(device); }
   }
 
-  settle(brain, { id, tool, device, result }) {
+  settle(brain, { id, tool, device, result, look = false }) {
     const out = { ...result, status: result.ok ? 'pending' : result.red_line ? 'blocked' : 'failed', tool, device_id: device, episode_id: id };
     // It looked, and there was nothing to do: no outcome to check later, and nothing that counts as healed.
     if (result.ok && result.noop) { brain.withdraw(id); return { ...out, status: 'noop', episode_id: null }; }
+    if (result.ok && look) { brain.settleLook(id, { result }); return { ...out, status: 'seen' }; }
     if (result.ok) brain.deferVerification(id, this.ctx.now() + FIRST_CHECK, { result });
     else if (NOT_STARTED.has(result.code)) { brain.withdraw(id); return { ...out, status: 'refused', episode_id: null }; }
     else if (result.red_line) brain.finalizeVerification(id, 'escalated', { reason: 'red_line', result }, { now: this.ctx.now() });
@@ -108,6 +109,7 @@ class PlaybookExecutor {
       const evidence = parse(e.evidence_json);
       if (!evidence.playbook) continue;
       const detail = parse(e.verify_detail_json);
+      if (evidence.observe) { brain.settleLook(e.id, detail); continue; }   // from before looks were settled at once
       const second = !!detail.first_check;
       const last = second || now >= evidence.anchor + LAST_CHECK;
       let held = null;

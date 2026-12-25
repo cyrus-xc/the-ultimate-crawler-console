@@ -3,17 +3,20 @@
 //   Tier 0  what needs no model: the watcher's own steps, as soon as an event or the snapshot names a device.
 //   Tier 1  what code cannot tell apart: the local Qwen4 gets the snapshot, the evidence and what helped before, and may
 //           name one playbook. Code checks the answer, and the PlaybookExecutor runs it like any other: red lines, breaker,
-//           rate, state, and the checks 2 and 15 minutes later.
+//           rate, state, and the checks 2 and 15 minutes later. A look at the screen is no answer: what was seen goes back,
+//           and the second answer, the last one, has to act or to report. Both calls count for the hourly cap.
 // Without a usable answer (503, timeout, broken JSON) Tier 0 and a fixed rule are all that happens. What crosses a red line,
 // or failed twice already, goes to a person, once a day for each case.
 // BRAIN_QWEN4_AUTONOMOUS=0 turns Tier 1 off; BRAIN_SHADOW_MODE=1 has it only write down what it would do.
 //
 // ctx (tools/watcher/fast_loop.js builds it): { db, runtime, env, now(), healer, steps, playbook(tool,args,meta), brain(),
-//   recall(device,code,now), state, llm(), takeCall(), fetchImpl, look(device), alerted(device), escalate({…}) }
+//   recall(device,code,now), state, llm(), takeCall(), fetchImpl, look(device), saw(device,code,vision), alerted(device),
+//   escalate({…}) }
 const fs = require('node:fs');
 const path = require('node:path');
 const { PLAYBOOKS } = require('./playbooks');
 const { notReady } = require('./playbook_fleet');
+const { screenOff } = require('./playbook_phone');
 const { assertDirective, assertAdb, assertTap, safeLabel, refuse } = require('./red_lines');
 const { assertWritable } = require('./live_guard');
 const { devicePlatforms } = require('../../service/fleet_roles');
@@ -142,6 +145,22 @@ const USE = {
 };
 const wire = (tool) => tool.replaceAll('.', '__');   // a function name has no dot
 const unwire = (name) => String(name || '').replaceAll('__', '.');
+const isLook = (tool) => Object.hasOwn(PLAYBOOKS, tool) && PLAYBOOKS[tool].observe === true;
+
+// What every answer says beside its tool. It is part of each tool's schema, because a server that parses the calls itself
+// (vLLM) leaves the text of the message empty: both answers of 12-25 lost their diagnosis there. REPORT is the call that
+// mends nothing and only says this.
+const REPORT = 'report';
+const SAID = {
+  diagnosis: { type: 'string', description: 'one plain English sentence: what is wrong, by the facts given' },
+  root_cause_class: { type: 'string', enum: CAUSES },
+  confidence: { type: 'number', minimum: 0, maximum: 1 },
+  escalate: { type: 'boolean', description: 'true only when a person has to do something that no tool can do' },
+  escalation_summary: { type: 'string', description: 'with escalate: what the person should do' },
+};
+const SAID_ALWAYS = ['diagnosis', 'root_cause_class', 'escalate'];
+const speaking = ({ function: { parameters: p, ...f } }) => ({ type: 'function', function: { ...f, parameters: { ...p, properties: { ...SAID, ...p.properties }, required: [...SAID_ALWAYS, ...p.required] } } });
+const REPORTING = speaking({ function: { name: REPORT, description: 'Mend nothing: say what is wrong, and whether a person has to do something.', parameters: { type: 'object', properties: {}, required: [], additionalProperties: false } } });
 
 function schemaOf(spec, values) {
   const properties = {};
@@ -154,7 +173,8 @@ function schemaOf(spec, values) {
   return { type: 'object', properties, required: Object.keys(spec.params).filter((n) => !spec.optional?.includes(n)), additionalProperties: false };
 }
 // The playbooks that can do something about this case, each with only the devices and codes of this case as its choices.
-// One with an open breaker is not offered. A rest is only for a device that is out: the model never slows one that works.
+// One with an open breaker is not offered, nor a look at a dark screen. A rest is only for a device that is out: the model
+// never slows one that works.
 function toolsFor(ctx, anomaly, now = ctx.now()) {
   const fleet = /^fleet:(.+)$/.exec(anomaly.device_id)?.[1];
   const rows = ctx.db.prepare('SELECT * FROM devices ORDER BY id').all().filter((d) => (fleet ? devicePlatforms(d).includes(fleet) : d.id === anomaly.device_id));
@@ -163,7 +183,7 @@ function toolsFor(ctx, anomaly, now = ctx.now()) {
   return Object.entries(PLAYBOOKS).flatMap(([tool, spec]) => {
     if (RULE_ONLY.has(tool)) return [];
     const open = (id) => !!ctx.brain()?.isOpen(id, anomaly.error_code, tool, now);
-    const free = rows.filter((d) => !open(d.id));
+    const free = rows.filter((d) => !open(d.id) && !(spec.observe && screenOff(ctx.healer.ctx, d.serial)));
     const ids = (kind) => free.filter((d) => d.kind === kind).map((d) => d.id);
     const parameters = schemaOf(spec, {
       phone: ids('android'), web: ids('web'), serial: free.filter((d) => d.kind === 'android' && d.serial).map((d) => d.serial),
@@ -175,8 +195,8 @@ function toolsFor(ctx, anomaly, now = ctx.now()) {
 
 const say = (value, max = 300) => (typeof value === 'string' ? value.replace(/https?:\/\/\S+|[\w+/=-]{32,}/g, '…').replace(/\s+/g, ' ').trim().slice(0, max) : '') || null;
 const plain = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
-// Both forms of an answer: native tool calls, and the JSON object the prompt describes. Only the first call counts.
-// null: neither, or broken.
+// Both forms of an answer: a native tool call with what it says among its arguments, and the JSON object the prompt
+// describes. Only the first call counts. null: neither, or broken.
 function parseDecision(message) {
   const call = message?.tool_calls?.[0]?.function;
   const text = String(message?.content || '').replace(/<think>[\s\S]*?<\/think>/g, '');
@@ -184,17 +204,22 @@ function parseDecision(message) {
   let action = null;
   try { body = JSON.parse(/\{[\s\S]*\}/.exec(text)?.[0] || 'null'); } catch { if (!call) return null; }
   if (call) {
-    try { action = { tool: unwire(call.name), args: typeof call.arguments === 'string' ? JSON.parse(call.arguments || '{}') : call.arguments }; } catch { return null; }
+    let args;
+    try { args = typeof call.arguments === 'string' ? JSON.parse(call.arguments || '{}') : call.arguments; } catch { return null; }
+    if (!plain(args)) return null;
+    const own = Object.entries(args);
+    body = { ...(plain(body) ? body : text.trim() ? { diagnosis: text } : {}), ...Object.fromEntries(own.filter(([k]) => Object.hasOwn(SAID, k))) };
+    action = call.name === REPORT ? null : { tool: unwire(call.name), args: Object.fromEntries(own.filter(([k]) => !Object.hasOwn(SAID, k))) };
   } else {
     if (!plain(body) || !['diagnosis', 'action', 'escalate'].some((k) => Object.hasOwn(body, k))) return null;
-    if (body.action) action = { tool: unwire(body.action.tool), args: body.action.args ?? {} };
+    if (body.action && body.action.tool !== REPORT) action = { tool: unwire(body.action.tool), args: body.action.args ?? {} };
   }
   if (action && (!action.tool || !plain(action.args))) return null;
-  const confidence = Number(body?.confidence);
+  const confidence = Number(body.confidence ?? NaN);
   return {
-    diagnosis: say(body?.diagnosis) || (body ? null : say(text)), root_cause_class: CAUSES.includes(body?.root_cause_class) ? body.root_cause_class : 'unknown',
-    confidence: confidence >= 0 && confidence <= 1 ? confidence : null, action, code: body?.error_code ?? null,
-    escalate: body?.escalate === true, escalation_summary: say(body?.escalation_summary),
+    diagnosis: say(body.diagnosis), root_cause_class: CAUSES.includes(body.root_cause_class) ? body.root_cause_class : 'unknown',
+    confidence: confidence >= 0 && confidence <= 1 ? confidence : null, action, code: body.error_code ?? null,
+    escalate: body.escalate === true || body.escalate === 'true', escalation_summary: say(body.escalation_summary),
   };
 }
 
@@ -233,12 +258,13 @@ const lean = (value) => {
 };
 function promptFor(ctx, anomaly, snapshot, tools, now) {
   const system = `You keep a fleet of crawler devices (XHS phones, web sessions) at work. Code found the problem below. Its facts are correct: use only them and invent nothing.
-Choose at most one tool that can mend the cause, or none. Code enforces these rules, and an answer against them is thrown away:
+Answer with exactly one tool call: the tool that can mend the cause, or "${REPORT}" when none can. Fill in diagnosis, root_cause_class and escalate every time. vision__inspect_screen changes nothing: you are told what is on the screen, and then you answer once more, for the last time.
+Code enforces these rules, and an answer against them is thrown away:
 - Nothing is tapped or typed on a login, CAPTCHA, verification or restriction screen. That is for a person: escalate.
 - Pacing, caps, speed and brakes are never changed. A braked device waits for the end of its brake; there is nothing to mend.
 - No adb or shell command, no tool, device or error code that is not listed.
 - Set escalate only when a person has to do something that no tool can do.
-Call the tool, and write this JSON object as the content. If you cannot call tools, name the tool in "action":
+If you cannot call tools, write only this JSON object and name the tool in "action", or null for none:
 {"diagnosis":"one plain English sentence","root_cause_class":"${CAUSES.join('|')}","confidence":0.0,"action":{"tool":"name","args":{}} or null,"escalate":false,"escalation_summary":"what a person should do, or null"}`;
   const { generated_at, platforms, devices, queue, directives, brain } = snapshot;
   const user = JSON.stringify({
@@ -249,21 +275,30 @@ Call the tool, and write this JSON object as the content. If you cannot call too
   });
   return [{ role: 'system', content: system }, { role: 'user', content: user }];
 }
-// The answer's message, or why there is none. A server that does not know `tools` is asked once more for the JSON object alone.
-async function askModel(ctx, messages, tools) {
+// What the model gets after its look. The text on the screen is somebody else's: it is told as something seen.
+function afterLook(message, seen) {
+  const told = JSON.stringify({ ...(seen.refused ? { no_look: seen.refused } : { on_screen: seen }), next: 'This was the only look. Answer for the last time: one tool that mends the cause, or report.' });
+  const call = message.tool_calls?.[0];
+  if (!call) return [{ role: 'assistant', content: String(message.content || '') }, { role: 'user', content: told }];
+  const id = call.id || 'look';
+  return [{ role: 'assistant', content: String(message.content || ''), tool_calls: [{ id, type: 'function', function: call.function }] }, { role: 'tool', tool_call_id: id, content: told }];
+}
+// The answer's message, or why there is none. A server that does not know `tools` is asked once more for the JSON object
+// alone, and `plain` says so: its next question goes without them at once.
+async function askModel(ctx, messages, tools, plain = false) {
   const source = ctx.llm();
   if (!source) return { error: 'MODEL_UNCONFIGURED' };
   const post = (withTools) => ctx.fetchImpl(source.base_url.replace(/\/$/, '') + '/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'X-LLM-Lane': 'interactive' }, signal: AbortSignal.timeout(TIMEOUT_MS),
-    body: JSON.stringify({ model: source.model, temperature: 0.1, max_tokens: 700, reasoning_effort: source.reasoning_effort || 'none', messages, ...(withTools ? { tools, tool_choice: 'auto' } : {}) }),
+    body: JSON.stringify({ model: source.model, temperature: 0.1, max_tokens: 700, reasoning_effort: source.reasoning_effort || 'none', messages, ...(withTools ? { tools: [...tools.map(speaking), REPORTING], tool_choice: 'auto' } : {}) }),
   });
   try {
     if (!ctx.takeCall()) return { error: 'MODEL_BUDGET' };
-    let res = await post(tools.length > 0);
-    if ([400, 404, 422, 501].includes(res.status) && tools.length && ctx.takeCall()) res = await post(false);
+    let res = await post(!plain);
+    if (!plain && [400, 404, 422, 501].includes(res.status) && ctx.takeCall()) { plain = true; res = await post(false); }
     if (!res.ok) return { error: 'HTTP_' + res.status };
     const message = (await res.json())?.choices?.[0]?.message;
-    return message ? { message } : { error: 'MODEL_ANSWER_EMPTY' };
+    return message ? { message, plain } : { error: 'MODEL_ANSWER_EMPTY' };
   } catch (error) { return { error: error?.name === 'TimeoutError' ? 'MODEL_TIMEOUT' : error instanceof SyntaxError ? 'MODEL_ANSWER_UNUSABLE' : 'MODEL_UNREACHABLE' }; }
 }
 
@@ -286,6 +321,24 @@ async function tellPerson(ctx, { device_id, error_code }, decision, reason, now)
   if (!sent) delete told[key];
   return !!sent;
 }
+// One answer, checked: { asked, decision, status, reason? }, or only the reason why there is none.
+async function decide(ctx, messages, it, tools, now, plain) {
+  const asked = await askModel(ctx, messages, tools, plain);
+  const decision = asked.message ? parseDecision(asked.message) : null;
+  if (!decision) return { reason: asked.error || 'MODEL_ANSWER_UNUSABLE' };
+  if (decision.action) try { checkAction(ctx, decision, it, tools, now); } catch (e) {
+    if (!e.redLine && !e.refused) throw e;
+    return { asked, decision, status: 'refused', reason: e.code, ...(e.redLine ? { red_line: true } : {}) };
+  }
+  return { asked, decision, status: decision.action ? 'proposed' : 'no_action' };
+}
+// The look a case may begin with: what was on the screen, or why nobody could look.
+async function lookAt(ctx, { decision: { action, diagnosis }, status, reason }, code) {
+  const serial = ctx.db.prepare('SELECT serial FROM devices WHERE id=?').get(String(action.args.device_id))?.serial;
+  if (status !== 'proposed') return { refused: screenOff(ctx.healer.ctx, serial) ? 'PHONE_ASLEEP' : reason };
+  const r = await ctx.playbook(action.tool, action.args, { code, by: 'qwen4', why: diagnosis });
+  return r.ok ? { screen_class: r.screen_class, subject: r.subject, visible_error: say(r.visible_error, 200), confidence: r.confidence } : { refused: r.code };
+}
 // One case, from the question to the action. Never throws: whatever goes wrong ends in the fixed rule of the case.
 async function runTier1(ctx, anomaly, snapshot, now = ctx.now()) {
   const { device_id, error_code } = anomaly;
@@ -300,31 +353,36 @@ async function runTier1(ctx, anomaly, snapshot, now = ctx.now()) {
   const mark = () => { if (anomaly.standing) (ctx.state.standing ??= {})[anomaly.standing.key] = { sig: anomaly.standing.sig, at: now }; if (anomaly.clears) delete ctx.state.recent?.[anomaly.clears]; };
   try {
     const it = { ...anomaly, vision: anomaly.vision || ctx.look?.(device_id) || null };
-    const tools = toolsFor(ctx, it, now);
-    const answer = await askModel(ctx, promptFor(ctx, it, snapshot, tools, now), tools);
-    const decision = answer.message ? parseDecision(answer.message) : null;
-    if (!decision) out.reason = answer.error || 'MODEL_ANSWER_UNUSABLE';
-    else {
-      mark();
-      Object.assign(out, { status: decision.action ? 'proposed' : 'no_action', decision });
-      if (decision.action) try { checkAction(ctx, decision, it, tools, now); } catch (error) {
-        if (!error.redLine && !error.refused) throw error;
-        Object.assign(out, { status: 'refused', reason: error.code, ...(error.redLine ? { red_line: true } : {}) });
-      }
-      if (!shadow && out.status === 'proposed') {
-        out.result = await ctx.playbook(decision.action.tool, decision.action.args, { code: error_code, by: 'qwen4', why: decision.diagnosis });
-        out.status = out.result.ok ? 'acted' : 'refused';
-        if (!out.result.ok) Object.assign(out, { reason: out.result.code, ...(out.result.red_line ? { red_line: true } : {}) });
-      }
-      const stuck = out.red_line || out.reason === 'CIRCUIT_OPEN';
-      if (!shadow && (decision.escalate || stuck)) out.escalated = await tellPerson(ctx, it, decision, stuck ? out.reason : null, now);
+    let tools = toolsFor(ctx, it, now);
+    const messages = promptFor(ctx, it, snapshot, tools, now);
+    let answer = await decide(ctx, messages, it, tools, now);
+    const first = answer.decision;
+    if (!shadow && !answer.red_line && first?.action && isLook(first.action.tool)) {
+      out.looked = await lookAt(ctx, answer, error_code);
+      // The red lines ask what is on the screen: they get it as the eye saw it.
+      if (!out.looked.refused) { it.vision = out.looked; ctx.saw?.(device_id, error_code, out.looked); }
+      tools = tools.filter((t) => !isLook(unwire(t.function.name)));
+      const { message, plain } = answer.asked;
+      answer = await decide(ctx, [...messages, ...afterLook(message, out.looked)], it, tools, now, plain);
     }
+    Object.assign(out, answer, { asked: undefined });
+    // No second answer: the case is not decided and comes again. A person the first one wanted is told all the same.
+    if (!answer.decision) Object.assign(out, out.looked ? { status: 'looked', decision: first } : {});
+    else mark();
+    const { decision } = out;
+    if (!shadow && out.status === 'proposed') {
+      out.result = await ctx.playbook(decision.action.tool, decision.action.args, { code: error_code, by: 'qwen4', why: decision.diagnosis });
+      out.status = out.result.ok ? 'acted' : 'refused';
+      if (!out.result.ok) Object.assign(out, { reason: out.result.code, ...(out.result.red_line ? { red_line: true } : {}) });
+    }
+    const stuck = out.red_line || out.reason === 'CIRCUIT_OPEN';
+    if (!shadow && decision && (decision.escalate || stuck)) out.escalated = await tellPerson(ctx, it, decision, stuck ? out.reason : null, now);
     // Nothing of the model's was started, but it was asked for something: the fixed rule of the case, if it has one.
-    if (!shadow && anomaly.rule && !out.result && out.status !== 'no_action') out.rule = await ctx.playbook(anomaly.rule.tool, anomaly.rule.args, { code: error_code, by: 'rule', why: out.reason });
+    if (!shadow && anomaly.rule && !out.result && !out.looked && out.status !== 'no_action') out.rule = await ctx.playbook(anomaly.rule.tool, anomaly.rule.args, { code: error_code, by: 'rule', why: out.reason });
   } catch (error) { Object.assign(out, { status: 'fallback', reason: error.code || 'BRAIN_ERROR' }); }
   try { record(ctx, shadow ? 'shadow-decisions.jsonl' : 'decisions.jsonl', out); } catch (error) { process.stderr.write(`[brain] ${error.code || error.message}\n`); }
   if (out.status === 'fallback') process.stderr.write(`[brain] ${device_id} ${error_code}: ${out.reason}, fixed rules only\n`);
   return out;
 }
 
-module.exports = { isAutonomous, isShadowMode, runTier0, runTier1, findAnomalies, toolsFor, parseDecision, checkAction, DEDUPE_MS };
+module.exports = { isAutonomous, isShadowMode, runTier0, runTier1, findAnomalies, toolsFor, parseDecision, checkAction, DEDUPE_MS, SAID, REPORT };

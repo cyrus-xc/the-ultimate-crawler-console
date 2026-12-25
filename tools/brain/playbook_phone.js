@@ -52,14 +52,19 @@ async function withPhone(ctx, device, work) {
   }
 }
 
+// By the telemetry, which is minutes old. A phone it says nothing about counts as awake.
+const DARK = new Set(['Asleep', 'Dozing']);
+const screenOff = (ctx, serial) => DARK.has(ctx.telemetry?.(serial)?.display?.wakefulness);
+// `observe`: it changes nothing, so there is nothing to verify, and it is no answer to a case (qwen_brain.js).
 const inspect = {
   params: { device_id: 'phone' }, device: (a) => a.device_id, max: 4, per_ms: HOUR, observe: true,
+  // The picture of a dark screen is black, and the eye takes it for a crashed App (the Redmi, 12-25 07:07 and 10:07).
+  check: ({ device_id }, ctx) => (screenOff(ctx, deviceById(ctx, device_id).serial) ? 'PHONE_ASLEEP' : null),
   async run({ device_id }, ctx, { code, op }) {
     const seen = await ctx.inspect({ serial: deviceById(ctx, device_id).serial, device_id, code, op, source: 'playbook' });
     if (seen?.status !== 'ok') return fail('VISION_' + String(seen?.status || 'unavailable').toUpperCase());
     return { ok: true, screen_class: seen.screen_class, subject: seen.subject, visible_error: seen.visible_error, confidence: seen.confidence };
   },
-  verify: () => true,
 };
 
 const dismissPopup = {
@@ -274,5 +279,5 @@ module.exports = {
     'phone.proxy_restart_and_verify': proxyRestart,
     'phone.thermal_charge_guard': thermalGuard,
   },
-  BATTERY_RULES, findUhubctl, proxyHealthy, chargeWanted, withPhone, inUse, sameFailureSince, deviceById, phoneBySerial, has,
+  BATTERY_RULES, findUhubctl, proxyHealthy, chargeWanted, screenOff, withPhone, inUse, sameFailureSince, deviceById, phoneBySerial, has,
 };

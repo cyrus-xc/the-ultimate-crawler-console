@@ -69,6 +69,8 @@ const methods={
    // Known to be down (modelHealth): the fixed rules go on at once, and nobody waits for it.
    llm:()=>this.state.model?.up===false?null:this.llmSource(),takeCall:()=>this.takeLlmCall(),fetchImpl:(url,options)=>this.fetchImpl(url,options),
    look:id=>{const c=this.state.faultContext?.[id];return c&&this.now()-c.at<LOOK_KEPT_MS?c.vision:null;},
+   // What the brain saw goes where the eye keeps its own looks: the next episode of this case remembers the screen.
+   saw:(id,code,vision)=>{const all=(this.state.faultContext??={}),was=all[id]?.code===code?all[id]:{op:null,ui_sig:''};all[id]={...was,at:this.now(),code,vision:{...vision,lag_s:0}};},
    findings:()=>this.state.checkup?.open||[],
    // The alerts speak for the XHS phones as a whole: one message about them, not two.
    alerted:id=>id===XHS_FLEET||!!(this.state.alerts?.[id]||this.state.heldAlerts?.[id]),escalate:problem=>this.askPerson(problem),

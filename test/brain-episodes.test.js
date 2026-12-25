@@ -162,6 +162,21 @@ test('a fix that holds for 15 minutes is counted as healed in the daily scorecar
   assert.deepEqual([s.healed_count, s.healed_without_reads, s.breaker_trips, s.escalations, s.pending], [1, 0, 0, 0, 0]);
 });
 
+test('healed_real asks each episode once: a look, an idle one, a directive, and one that is both', (t) => {
+  const { brain, add, now } = open(t);
+  const healed = (e, detail) => brain.finalizeVerification(add(e), 'healed', detail);
+  healed({ tool_name: 'phone.wifi_enable_single' }, {});
+  healed({ tool_name: 'reconnect' }, { good_reads: 3 });
+  healed({ tool_name: 'reconnect' }, { good_reads: 0 });
+  healed({ tool_name: 'fleet.clear_backpressure' }, {});
+  healed({ tool_name: 'fleet.reroute_or_park_activities' }, { good_reads: 0 });
+  healed({ tool_name: 'vision.inspect_screen', evidence: { observe: 1 } }, { good_reads: 0 });   // as they were stamped until 12-25
+  brain.settleLook(add({ tool_name: 'vision.inspect_screen', evidence: { observe: 1 } }), { result: {} });
+  const s = brain.scorecard(0, now());
+  assert.deepEqual([s.healed_count, s.healed_without_reads, s.healed_real, s.pending], [5, 2, 2, 0], 'subtracted one after the other it was 1 or less');
+  assert.deepEqual(brain.listDueVerifications(now() + 30 * 24 * HOUR), [], 'no check is ever due for a look');
+});
+
 test('a fix that fails twice is blocked: no third repair, one alert for a person, and it returns after 24 h', async (t) => {
   const f = fleet(t);
   f.read('PHONE_PAGE_RESPONSE_UNOBSERVED'); await f.later(6 * MIN);

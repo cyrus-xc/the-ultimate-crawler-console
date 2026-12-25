@@ -156,6 +156,17 @@ test('the listed real stops all get a look; item failures, stops by a person and
   assert.deepEqual(f.looks.map((l) => l.code), ['CAPTURE_FAILED', 'USER_RESULTS_UNOBSERVED', 'PUBLISH_UNCONFIRMED', 'LOGIN_OR_VERIFICATION_REQUIRED']);
 });
 
+test('a screen that went dark after the failure is not looked at; a telemetry from before it says nothing', async (t) => {
+  const f = fleet(t);
+  const asleep = () => fs.writeFileSync(path.join(f.runtime, 'watcher', 'device-telemetry.json'), JSON.stringify({ devices: { p: { collected_at: new Date(f.now()).toISOString(), connection: 'device', display: { wakefulness: 'Asleep' } } } }));
+  asleep(); f.later(MIN);
+  f.failActivity('android:p', 'follow', 'A_ONE');   // it was woken for this follow
+  await f.w.cycle();
+  f.later(MIN); f.failActivity('android:p', 'follow', 'B_TWO'); f.later(MIN); asleep();
+  await f.w.cycle();
+  assert.deepEqual([f.looks.map((l) => l.code), jsonl(f.log).map((r) => r.status)], [['A_ONE'], ['ok', 'skipped_asleep']]);
+});
+
 test('looks are capped per cycle, per hour and per repeated fault, and each skipped one is still recorded', async (t) => {
   const f = fleet(t);
   for (const code of ['A_ONE', 'B_TWO', 'C_THREE', 'D_FOUR']) f.failActivity('android:p', 'follow', code);

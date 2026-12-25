@@ -591,8 +591,9 @@ test('a look at the screen taps nothing, and is neither a healed case nor someth
   const f = await world(t);
   assert.equal((await f.run('vision.inspect_screen', { device_id: SPARE }, 'OBSERVER_DETACHED')).screen_class, 'popup');
   f.pass(16 * MIN);
-  assert.deepEqual((await f.w.healer.verifyDue()).map((v) => v.status), ['healed']);
-  assert.equal(f.w.healScorecard(f.now()).healed_count, 0);
+  assert.deepEqual([await f.w.healer.verifyDue(), f.statuses('vision.inspect_screen')], [[], ['pending']], 'no check is ever due for it');
+  const { healed_count, pending } = f.w.healScorecard(f.now());
+  assert.deepEqual([healed_count, pending], [0, 0]);
   assert.equal(f.w.recall(SPARE, 'OBSERVER_DETACHED', f.now()), null);
   assert.deepEqual(f.commands, []);
 });
