@@ -3,7 +3,8 @@
 // Operator switch for the crawler devices.
 //   fleetctl status
 //   fleetctl set <device> <off|crawl|nurture|mixed> [--project NAME]... [--topic WORD]... [--hours N]
-// <device> is a device id or an alias: redmi, gm, web (see ALIASES).
+//   fleetctl unbrake <device> [--reason TEXT]
+// <device> is a device id or an alias: redmi, gm, oneplus, web (see ALIASES).
 // Finds the service through tools/settings.js (this repository's .env).
 const fs=require('node:fs');
 const config=require('./settings');
@@ -22,6 +23,7 @@ function parse(argv){
   if(a==='--project')out.projects.push(rest[++i]);
   else if(a==='--topic')out.topics.push(rest[++i]);
   else if(a==='--hours')out.hours=Number(rest[++i]);
+  else if(a==='--reason')out.reason=rest[++i];
   else if(a==='--apply')out.apply=true;
   else (out.args??=[]).push(a);
  }
@@ -50,6 +52,12 @@ async function main(argv=process.argv.slice(2),svc=null){
   const value=await call(svc||service(),'POST','/v1/devices/mode',body);
   return fmt({...value,health:'',faults:{}});
  }
+ if(o.command==='unbrake'&&o.args?.length===1){
+  const device_id=ALIASES[o.args[0]]||o.args[0];
+  const body={confirmed:true,by:'fleetctl',...(o.reason?{reason:o.reason}:{})};
+  const r=await call(svc||service(),'POST',`/v1/devices/${encodeURIComponent(device_id)}/unbrake`,body);
+  return `${r.device_id} ${r.cleared?'unbraked':'not_braked'} state=${r.pacing?.state||'unknown'}${r.previous_brake_until?' prev_until='+new Date(r.previous_brake_until).toISOString():''}`;
+ }
  if(o.command==='activities'){
   const {activities}=await call(svc||service(),'GET','/v1/activities'+(o.args?.[0]?'?state='+encodeURIComponent(o.args[0]):''));
   return activities.map(a=>[(a.kind==='follow'?'F':'P')+a.id,a.kind.padEnd(7),a.state.padEnd(9),a.device_id,
@@ -75,7 +83,8 @@ async function main(argv=process.argv.slice(2),svc=null){
   const a=await call(svc||service(),'POST','/v1/activities',{kind:'publish',device_id:ALIASES.web,payload:draft,note:'fleetctl'});
   return `P${a.id} ${a.state} (approve with: fleetctl approve P${a.id})`;
  }
- throw new Error('usage: fleetctl status | set <redmi|gm|web|device-id> <off|crawl|nurture|mixed> [--project NAME] [--topic WORD] [--hours N]\n'+
+ throw new Error('usage: fleetctl status | set <redmi|gm|oneplus|web|device-id> <off|crawl|nurture|mixed> [--project NAME] [--topic WORD] [--hours N]\n'+
+  '       fleetctl unbrake <redmi|gm|oneplus|web|device-id> [--reason TEXT]\n'+
   '       fleetctl activities [state] | approve <F12|P3> | reject <F12|P3> | cleanup <id>... [--apply] | follow <user_id> | post <draft.json>');
 }
 module.exports={main,parse,ALIASES};

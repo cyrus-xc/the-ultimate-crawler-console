@@ -193,16 +193,18 @@ test('after a break the first item waits 10-25 seconds more',t=>{
  assert.fail('no break seen');
 });
 
-test('a second signal within a day keeps the device off for the next waking day too',t=>{
+test('a second signal within a day escalates the brake to 18-24 hours (capped at 24h)',t=>{
  const f=pacing(t,afternoon);f.at(afternoon+60000);
  f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS,'VERIFICATION_REQUIRED');
- const first=f.pacer.state(ONEPLUS);f.at(first.until);
+ const firstAt=f.now(),first=f.pacer.state(ONEPLUS);
+ assert.equal(first.state,'brake');
+ assert.ok(first.until>=firstAt+6*HOUR&&first.until<=firstAt+12*HOUR,'first brake is 6-12 hours');
+ f.at(first.until);
  assert.notEqual(f.pacer.state(ONEPLUS).state,'brake');
  f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS,'VERIFICATION_REQUIRED');
- const next=f.pacer.nextWake(ONEPLUS,f.now()),after=f.pacer.nextWake(ONEPLUS,next+MIN),second=f.pacer.state(ONEPLUS);
+ const secondAt=f.now(),second=f.pacer.state(ONEPLUS);
  assert.equal(second.state,'brake');
- assert.ok(after-next>=20*HOUR,'the wake after next is a day later');
- assert.ok(second.until>=after+10*MIN&&second.until<=after+40*MIN,'sits out the next waking day');
+ assert.ok(second.until>=secondAt+18*HOUR&&second.until<=secondAt+24*HOUR,'repeat brake is 18-24 hours, capped at 24h');
  const events=f.store.db.prepare("SELECT payload FROM events WHERE type='device.pacing_brake'").all().map(e=>JSON.parse(e.payload).repeat);
  assert.deepEqual(events,[false,true]);
  // A signal more than a day after the last one is treated as a first one.
@@ -210,21 +212,22 @@ test('a second signal within a day keeps the device off for the next waking day 
  g.pacer.started(ONEPLUS);g.pacer.finished(ONEPLUS,'VERIFICATION_REQUIRED');
  g.at(afternoon+25*HOUR);
  g.pacer.started(ONEPLUS);g.pacer.finished(ONEPLUS,'VERIFICATION_REQUIRED');
- const wake=g.pacer.nextWake(ONEPLUS,g.now()),again=g.pacer.state(ONEPLUS);
- assert.ok(again.until>=wake+10*MIN&&again.until<=wake+40*MIN,'back after the next wake-up');
+ const againAt=g.now(),again=g.pacer.state(ONEPLUS);
+ assert.ok(again.until>=againAt+6*HOUR&&again.until<=againAt+12*HOUR,'back to 6-12 hours after repeat window');
 });
 
-test('a detection signal ends the day: the device rests until shortly after its next wake-up, with no slowed phase',t=>{
+test('a detection signal brakes for 6-12 hours (respecting sleep if overnight), with no slowed phase',t=>{
  const f=pacing(t,afternoon);f.at(afternoon+60000);
+ const start=f.now();
  f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS,'XHS_ACCESS_RESTRICTED');
- const brake=f.pacer.state(ONEPLUS),wake=f.pacer.nextWake(ONEPLUS,f.now());
+ const brake=f.pacer.state(ONEPLUS);
  assert.equal(brake.state,'brake');
- assert.ok(wake>f.now()+6*HOUR,'the next wake is after tonight\'s sleep');
- assert.ok(brake.until>=wake+10*MIN&&brake.until<=wake+40*MIN,'rests until 10-40 min after waking');
+ assert.ok(brake.until>=start+6*HOUR&&brake.until<=start+12*HOUR,'first brake rests 6-12 hours');
  f.pacer.started(REDMI);f.pacer.finished(REDMI,'NATIVE_DETAIL_BODY_UNOBSERVED');
  assert.equal(f.pacer.state(REDMI).state,'gap','ordinary item errors do not brake');
  f.at(brake.until);
  assert.notEqual(f.pacer.state(ONEPLUS).state,'brake');
+ while(f.pacer.state(ONEPLUS).state==='sleep')f.at(f.pacer.state(ONEPLUS).until);
  f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS);
  assert.ok(f.pacer.state(ONEPLUS).until-f.now()<=30000,'no 1.5x slowed phase after a brake');
 });

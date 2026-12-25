@@ -57,24 +57,11 @@ async function start({env=process.env,listen=true}={}){
   if(env.CRAWLER_DESKTOP_STATE_FILE){const desktopState=JSON.parse(fs.readFileSync(env.CRAWLER_DESKTOP_STATE_FILE,'utf8'));if(!/^wayland-[0-9]+$/.test(desktopState.wayland_display||''))throw Object.assign(Error('DESKTOP_UNAVAILABLE'),{code:'DESKTOP_UNAVAILABLE'});env.CRAWLER_WAYLAND_DISPLAY=desktopState.wayland_display;}
   const {Scheduler}=require('./scheduler');const adapters=require('./web_adapters').registerWebAdapters(store,{env});
   require('./headless_adapters').registerHeadlessAdapters(store,{env,adapters});
-  const {phoneConfig,registerPhoneAdapters,uiCapabilities}=require('./phone_adapters'),phoneSettings=phoneConfig(env);
+  const {phoneConfig,registerMultiPlatformPhones}=require('./phone_adapters'),phoneSettings=phoneConfig(env);
   const phoneActivity=parsePhoneActivity(env.PHONE_ACTIVITY);
-  // A phone's XHS operations and its Douyin/UI ones are registered in two steps: one change, not two.
+  // Register every configured platform and UI helper for each phone in one coalesced step.
   const registerPhones=()=>store.coalesceRegistrations(()=>{
-   registerPhoneAdapters({store,gateway,adapters,config:phoneSettings,selectorRoot:path.join(root,'selectors'),stateDir:root});
-   for(const configured of phoneSettings?.devices||[]){
-    const utilityCapabilities=uiCapabilities(configured);
-    if(configured.douyin_poi!==true&&!utilityCapabilities.length)continue;
-    const device=store.devices().find(d=>d.serial===configured.serial);if(!device||device.owner)continue;
-    const xhs=adapters.get(device.id);if(!xhs||xhs.phoneMultiplex)continue;
-    const {DouyinPhoneAdapter}=require('../adapters/douyin-phone/consumer'),douyin=new DouyinPhoneAdapter({store,gateway});
-    const {AndroidUiAdapter}=require('../adapters/android-ui/consumer'),utility=new AndroidUiAdapter({store,gateway});
-    store.register({id:device.id,kind:'android',serial:device.serial,capabilities:[...device.capabilities,...(configured.douyin_poi?[{platform:'douyin',operation:'place.posts'}]:[]),...utilityCapabilities]});
-    adapters.set(device.id,{phoneMultiplex:true,version:xhs.version+'+douyin-poi',execute:ctx=>(ctx.claim.payload.operation==='place.search'||ctx.claim.payload.params.native_request?.representation==='ui_identity'||ctx.claim.payload.params.native_request?.kind==='location_page'?utility:ctx.claim.payload.platform==='douyin'?douyin:xhs).execute(ctx),// Follow/DM/publish on phones stay off until PHONE_ACTIVITY=1 (supervised smoke first).
-      // No clipboard helper (Redmi: no Chrome) = no Chinese text: no DM, post or topic read.
-      textInput:xhs.textInput!==false,
-      activity:phoneActivityEnabled(phoneActivity,device.id)&&typeof xhs.activity==='function'?(...args)=>xhs.activity(...args):undefined,finishCleanup:lease=>xhs.finishCleanup(lease),close:async()=>{await xhs.close?.();await douyin.close?.();}});
-   }
+   registerMultiPlatformPhones({store,gateway,adapters,config:phoneSettings,selectorRoot:path.join(root,'selectors'),stateDir:root,phoneActivity:id=>phoneActivityEnabled(phoneActivity,id)});
   });
   registerPhones();if(phoneSettings){registrationTimer=setInterval(()=>{try{registerPhones();}catch{}},5000);registrationTimer.unref();}
   if(gateway){
