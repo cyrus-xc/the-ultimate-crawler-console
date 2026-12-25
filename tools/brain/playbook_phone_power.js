@@ -103,11 +103,15 @@ const idlePowerSave = {
     const errors = { ...(dim_error ? { dim_error } : {}), ...(stop_error ? { stop_error } : {}) };
     return dimmed || app_stopped ? { ok: true, dimmed, ...errors, ...found } : { ok: false, code: 'IDLE_POWER_SAVE_FAILED', ...errors, ...found };
   }),
-  // One step done does not make it healed: the screen must be dark, and the XHS that was ended, or could not be, quiet.
+  // Each step is judged by itself: two failures close the tool for a day, and then nothing ends the next busy XHS.
+  // The brightness counts only where this run has set it, and only on a phone that never goes dark by itself: any other
+  // sets its own again when it wakes (the Redmi). The XHS that was ended, or could not be, has to be quiet.
   async verify({ serial }, ctx, { result }) {
-    if (!(Number.parseInt(await shell(ctx, serial, SHELL.brightnessRead), 10) <= DIMMED)) return false;
-    // Work that came in since has started the App again, and that is as it should be.
-    if (!(result?.app_stopped || result?.stop_error) || inUse(ctx, idOf(ctx, serial))) return true;
+    // Work that came in since has lit the screen and started the App again, and that is as it should be.
+    if (inUse(ctx, idOf(ctx, serial))) return true;
+    const own = ctx.telemetry?.(serial)?.stays_awake === false;
+    if (result?.dimmed && !own && !(Number.parseInt(await shell(ctx, serial, SHELL.brightnessRead), 10) <= DIMMED)) return false;
+    if (!(result?.app_stopped || result?.stop_error)) return true;
     const cpu = await hiddenCpu(ctx, serial);
     return cpu === null || cpu < BUSY_CPU_PCT;
   },

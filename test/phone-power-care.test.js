@@ -86,10 +86,10 @@ async function world(t) {
   const file = (name) => { try { return JSON.parse(fs.readFileSync(path.join(runtime, 'brain', name + '.json'), 'utf8')); } catch { return null; } };
   const device = () => store.devices().find((d) => d.id === REDMI);
   // The 5-minute telemetry of the Redmi, as device_telemetry.js writes it.
-  const telemetry = ({ battery = {}, network = {}, display = {}, cpu = 0, warnings = [] } = {}) => {
+  const telemetry = ({ battery = {}, network = {}, display = {}, cpu = 0, warnings = [], stays_awake = true } = {}) => {
     fs.mkdirSync(path.join(runtime, 'watcher'), { recursive: true });
     fs.writeFileSync(path.join(runtime, 'watcher', 'device-telemetry.json'), JSON.stringify({ devices: { [SERIAL]: {
-      collected_at: new Date(now).toISOString(), connection: 'device', stays_awake: true, warnings,
+      collected_at: new Date(now).toISOString(), connection: 'device', stays_awake, warnings,
       battery: { level_pct: 60, temp_c: 30, status: 'charging', powered: true, charge_switch_suspended: false, usb_present: true, usb_online: true, vbus_mv: 5000, ...battery },
       network: { wifi_enabled: true, ssid: 'office', rssi: -55, airplane_mode: 0, ...network },
       display: { wakefulness: 'Awake', brightness: 10, locked: false, xhs_foreground: false, ...display }, runtime: { xhs_bg_cpu_pct: cpu } } } }));
@@ -351,7 +351,7 @@ const STOP_ERROR = `1: adb: device '${SERIAL}' not found`;
 const held = (f, result) => PLAYBOOKS['phone.idle_power_save'].verify({ serial: SERIAL }, f.w.healer.ctx, { result });
 
 // The Redmi (Android 11) and the OPPO (Android 12) did this while the command ran without root.
-test('a phone that refuses the brightness still has its busy XHS ended, and is not called healed', async (t) => {
+test('a phone that refuses the brightness is judged by the busy XHS that was ended, and the tool stays open to it', async (t) => {
   const f = await world(t);
   Object.assign(f.phone, { cpu: 12, refuses: { [SHELL.dimBrightness]: NO_WRITE_SETTINGS } });
   braked(f);
@@ -360,10 +360,43 @@ test('a phone that refuses the brightness still has its busy XHS ended, and is n
   assert.deepEqual([f.phone.brightness, f.phone.cpu], [120, null]);
   const r = f.playbooks().find((p) => p.tool === 'phone.idle_power_save');
   assert.deepEqual([r.ok, r.status, r.dimmed, r.dim_error, r.app_stopped, r.stop_error, r.brightness_was, r.app_cpu_pct], [true, 'pending', false, DIM_ERROR, true, undefined, 120, 12.2]);
-  assert.equal(await held(f, r), false, 'the XHS is quiet, but the screen is as bright as before');
-  f.pass(3 * MIN); await f.w.verifyPlaybooks(f.now());
-  assert.deepEqual(f.episodes('phone.idle_power_save').map((e) => e.verify_status), ['still_failing']);
-  assert.equal(f.w.healScorecard(f.now()).healed_count, 0);
+  assert.equal(await held(f, r), true, 'the XHS is quiet, and dim_error says the rest');
+  f.phone.cpu = 30;
+  assert.equal(await held(f, r), false, 'one that works unseen again is no success');
+  // The same again later that day: two failures would have closed the tool, with the next XHS at work.
+  for (let i = 0; i < 2; i++) {
+    f.phone.cpu = null;
+    f.pass(3 * MIN); await f.w.verifyPlaybooks(f.now());
+    f.pass(13 * MIN); await f.w.verifyPlaybooks(f.now());
+    f.phone.cpu = 12;
+    await f.round(30 * MIN, EMPTYING);
+    assert.equal(f.phone.cpu, null, 'ended each time');
+  }
+  const [first, second, third] = f.episodes('phone.idle_power_save');
+  assert.deepEqual([first, second, third].map((e) => e.verify_status), ['healed', 'healed', 'pending']);
+  assert.equal(JSON.parse(first.verify_detail_json).result.dim_error, DIM_ERROR, 'and it is on record that the screen stayed bright');
+});
+
+test('the brightness counts on a phone that is always awake, and not on one that wakes by itself or for work', async (t) => {
+  const f = await world(t);
+  f.phone.cpu = 12;
+  braked(f);
+  f.telemetry(EMPTYING);
+  const r = await f.run('phone.idle_power_save');
+  assert.deepEqual([r.dimmed, r.app_stopped, f.phone.brightness, f.phone.cpu], [true, true, 10, null]);
+  f.phone.brightness = 342;   // what the Redmi itself had set eight hours later (2026-12-25)
+  const now = async (stays_awake, wakefulness = 'Awake') => { f.telemetry({ ...EMPTYING, stays_awake, display: { brightness: 342, wakefulness } }); return held(f, r); };
+  assert.equal(await now(true), false, 'it never goes dark: the dimming did not hold');
+  assert.deepEqual([await now(false), await now(false, 'Asleep')], [true, true], 'it woke, and may be dark again');
+  const lease = f.store.externalLease(REDMI, 'work');
+  assert.equal(await now(true), true, 'it works');
+  f.store.releaseExternal(lease);
+  f.phone.cpu = 30;
+  assert.equal(await now(false), false, 'its XHS has to be quiet all the same');
+  // Without telemetry nothing excuses it.
+  f.phone.cpu = null;
+  fs.rmSync(path.join(f.w.dir, 'device-telemetry.json'));
+  assert.equal(await held(f, r), false);
 });
 
 test('an XHS that cannot be ended leaves the screen dimmed all the same, and is not called healed while it works on', async (t) => {
