@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { PhoneConsumer, NATIVE } = require('../adapters/xhs-phone/consumer');
+const { resolvePhoneObserverMode } = require('../adapters/xhs-phone/observer_mode');
 const { SORT_LABELS } = require('../adapters/xhs-phone/navigation');
 const { PLATFORMS, OPERATIONS } = require('./contract');
 
@@ -155,7 +156,7 @@ function phoneConfig(env = process.env, { extraPlatformOps = {} } = {}) {
   if (!env.CRAWLER_PHONE_CONFIG_FILE) throw fail('PHONE_CONFIG_REQUIRED');
   const config = JSON.parse(fs.readFileSync(env.CRAWLER_PHONE_CONFIG_FILE, 'utf8'));
   if (!Array.isArray(config.devices) || !config.devices.length) throw fail('INVALID_PHONE_CONFIG');
-  if (typeof config.python !== 'string' || typeof config.binary !== 'string' || !/^[a-f0-9]{64}$/.test(config.sha256 || '')) {
+  if (typeof config.python !== 'string') {
     throw fail('INVALID_PHONE_RUNTIME_CONFIG');
   }
   if (config.douyinContractPath !== undefined && (typeof config.douyinContractPath !== 'string' || !config.douyinContractPath)) {
@@ -164,8 +165,19 @@ function phoneConfig(env = process.env, { extraPlatformOps = {} } = {}) {
   if (config.biliContractPath !== undefined && (typeof config.biliContractPath !== 'string' || !config.biliContractPath)) {
     throw fail('INVALID_PHONE_RUNTIME_CONFIG');
   }
+  let needsFrida = false;
   for (const d of config.devices) {
-    normalizeDevicePlatforms(d, { extraPlatformOps });
+    const normalized = normalizeDevicePlatforms(d, { extraPlatformOps });
+    const plats = Object.keys(normalized.platforms);
+    if (normalized.platforms.xiaohongshu && resolvePhoneObserverMode(d.serial, env) !== 'lsposed') {
+      needsFrida = true;
+    }
+    if (plats.some((p) => p !== 'xiaohongshu')) {
+      needsFrida = true;
+    }
+  }
+  if (needsFrida && (typeof config.binary !== 'string' || !/^[a-f0-9]{64}$/.test(config.sha256 || ''))) {
+    throw fail('INVALID_PHONE_RUNTIME_CONFIG');
   }
   return {
     ...config,
@@ -237,6 +249,7 @@ function createPhoneMultiplexer({ xhs = null, douyin = null, bili = null, utilit
 
   return {
     phoneMultiplex: true,
+    ...(xhs?.observerMode ? { observer_mode: xhs.observerMode } : {}),
     version: versionParts.join('+') || 'phone-multiplex-v1',
     platforms: [
       ...(xhs ? ['xiaohongshu'] : []),
@@ -340,6 +353,7 @@ function registerMultiPlatformPhones({
   phoneActivity = undefined,
   extraPlatforms = {},
   adapterFactories = {},
+  env = process.env,
 }) {
   if (!config) return [];
   if (!gateway) throw fail('PHONE_GATEWAY_REQUIRED');
@@ -353,10 +367,14 @@ function registerMultiPlatformPhones({
     let xhs = null;
     if (normalized.platforms.xiaohongshu) {
       const xhsCfg = normalized.platforms.xiaohongshu;
+      const observerMode = resolvePhoneObserverMode(d.serial, env);
       const xhsOpts = {
         store,
         gateway,
         deviceId: existing.id,
+        serial: d.serial,
+        observerMode,
+        env,
         python: config.python,
         contractPath: xhsCfg.contractPath || d.contractPath || config.contractPath,
         binary: config.binary,

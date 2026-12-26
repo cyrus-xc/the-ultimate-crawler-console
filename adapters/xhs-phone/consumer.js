@@ -5,6 +5,7 @@ const {UiLocator}=require('../../android/ui_locator');
 const {PhoneRuntime}=require('./runtime');
 const {XhsNavigation,SORT_LABELS}=require('./navigation');
 const {ObserverHost}=require('./capture');
+const {resolvePhoneObserverMode,validateObserverMode}=require('./observer_mode');
 const {envelope,first,alteredNoteIds}=require('./projection');
 const {digest}=require('../../service/contract');
 const {isAccountRestrictedLabel,hasAuthOrRiskNode,isAuthCode,VERIFICATION_TEXT,LOGIN_TEXT,stopsPhonePlatform}=require('../../service/auth_risk');
@@ -162,8 +163,11 @@ async function escapeStuckDetailScreen(adb,operation,{initialNodes=null,waitMs=6
 const attachFailed=error=>error.diagnostics?.stage==='attachment'&&
  (['CAPTURE_FAILED','CAPTURE_OBSERVER_TIMEOUT'].includes(error.code)||error.code==='APP_MAIN_PROCESS_MISMATCH'&&error.diagnostics.exception_type==='ProcessNotFound');
 class PhoneConsumer {
- constructor({store,gateway,deviceId,python,contractPath,binary,sha256,selectorRoot,verifiedOperations=[],runtimeFactory,navFactory,capture,observerFactory,transportFactory=makeTransport,timeoutSeconds=45,searchInput='clipboard',clipboardBrowser=null,stateFile=null,random=Math.random,now=()=>Date.now(),onProfileVisit=null}={}){
+ constructor({store,gateway,deviceId,serial=null,observerMode=undefined,env=process.env,python,contractPath,binary,sha256,selectorRoot,verifiedOperations=[],runtimeFactory,navFactory,capture,observerFactory,transportFactory=makeTransport,timeoutSeconds=45,searchInput='clipboard',clipboardBrowser=null,stateFile=null,random=Math.random,now=()=>Date.now(),onProfileVisit=null}={}){
   if(!store||!gateway||!deviceId)throw failure('INVALID_PHONE_CONSUMER_CONFIG');
+  const resolvedSerial=serial||(typeof deviceId==='string'&&deviceId.startsWith('android:')?deviceId.slice(8):null);
+  this.observerMode=observerMode!==undefined?validateObserverMode(observerMode):resolvePhoneObserverMode(resolvedSerial,env);
+  this.observer_mode=this.observerMode;
   this.random=random;this.now=now;this.onProfileVisit=onProfileVisit;this.readSession=null;
   this.lastOpenedProfile=null; // {uid,at}: the creator this phone was last sent to
   this.store=store;this.gateway=gateway;this.deviceId=deviceId;this.python=python;this.contractPath=contractPath;this.contract=JSON.parse(fs.readFileSync(contractPath,'utf8'));
@@ -173,9 +177,9 @@ class PhoneConsumer {
   // The state file keeps that ownership across service restarts, so a server
   // and forward this service created are never orphaned as "borrowed".
   this.stateFile=stateFile;this.runtimeState={forward:null,ownedServer:null,...this.loadState()};
-  this.observer=capture?null:(observerFactory||(()=>new ObserverHost({python,contractPath})))();
+  this.observer=capture?null:(observerFactory||(()=>new ObserverHost({python,contractPath,observerMode:this.observerMode})))();
   this.capture=capture||(options=>this.observer.capture(options));this.transportFactory=clipboardBrowser?(...a)=>Object.assign(transportFactory(...a),{clipboardBrowser}):transportFactory;this.timeoutSeconds=timeoutSeconds;this.verifiedOperations=new Set(verifiedOperations);
-  this.runtimeFactory=runtimeFactory||((adb,cleanup)=>new PhoneRuntime(adb,{binary,sha256,contract:this.contract,cleanupAdb:cleanup,state:this.runtimeState}));
+  this.runtimeFactory=runtimeFactory||((adb,cleanup)=>new PhoneRuntime(adb,{binary,sha256,observerMode:this.observerMode,contract:this.contract,cleanupAdb:cleanup,state:this.runtimeState}));
   this.navFactory=navFactory||((adb,guard)=>new XhsNavigation(adb,{guard,clipboardPort:adb.clipboardPort,searchInput,random:this.random,locator:new UiLocator({serial:adb.serial,appVersion:this.contract.version,root:selectorRoot})}));
   this.version=VERSION;this.searchInput=searchInput;this.textInput=searchInput==='clipboard'||!!clipboardBrowser;
  }

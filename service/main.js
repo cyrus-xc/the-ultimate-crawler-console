@@ -62,7 +62,7 @@ async function start({env=process.env,listen=true}={}){
   const phoneActivity=parsePhoneActivity(env.PHONE_ACTIVITY);
   // Register every configured platform and UI helper for each phone in one coalesced step.
   const registerPhones=()=>store.coalesceRegistrations(()=>{
-   registerMultiPlatformPhones({store,gateway,adapters,config:phoneSettings,selectorRoot:path.join(root,'selectors'),stateDir:root,phoneActivity:id=>phoneActivityEnabled(phoneActivity,id)});
+   registerMultiPlatformPhones({store,gateway,adapters,config:phoneSettings,selectorRoot:path.join(root,'selectors'),stateDir:root,phoneActivity:id=>phoneActivityEnabled(phoneActivity,id),env});
   });
   registerPhones();if(phoneSettings){registrationTimer=setInterval(()=>{try{registerPhones();}catch{}},5000);registrationTimer.unref();}
   if(gateway){

@@ -1,6 +1,7 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const {wakeScreen}=require('./screen');
+const {LSPOSED_DEFAULT_PORT,validateObserverMode}=require('./observer_mode');
 const fail=code=>Object.assign(Error(code),{code,scope:'device'});
 // An App we have just launched is left alone for a moment, and its pid is read again, before
 // anything attaches to it. Of the 137 attempts with a launch 12-09..12-23, two hung at the attach
@@ -72,9 +73,12 @@ function foregroundMainPid(activity,candidates,packageName='com.xingin.xhs'){
 }
 function processStart(stat){const tail=stat.slice(stat.lastIndexOf(')')+1).trim().split(/\s+/);return /^\d+$/.test(tail[19]||'')?tail[19]:null;}
 class PhoneRuntime {
- constructor(adb,{binary,sha256,devicePath='/data/local/tmp/xhs-lab-frida-16.7.19',devicePort=27043,contract,cleanupAdb=adb,now=Date.now,state,preserveExistingServer=false}={}){
+ constructor(adb,{binary,sha256,devicePath='/data/local/tmp/xhs-lab-frida-16.7.19',devicePort,observerMode='frida',contract,cleanupAdb=adb,now=Date.now,state,preserveExistingServer=false}={}){
   if(!adb?.serial)throw fail('DEVICE_REQUIRED');
-  if(!/^\/data\/local\/tmp\/[a-zA-Z0-9_.-]+$/.test(devicePath)||!Number.isInteger(devicePort)||devicePort<1||devicePort>65535||!/^[a-f0-9]{64}$/.test(sha256||''))throw fail('INVALID_RUNTIME_CONFIG');
+  const mode=validateObserverMode(observerMode);
+  const resolvedPort=devicePort===undefined?(mode==='lsposed'?LSPOSED_DEFAULT_PORT:27043):devicePort;
+  if(!Number.isInteger(resolvedPort)||resolvedPort<1||resolvedPort>65535)throw fail('INVALID_RUNTIME_CONFIG');
+  if(mode==='frida'&&(!/^\/data\/local\/tmp\/[a-zA-Z0-9_.-]+$/.test(devicePath)||!/^[a-f0-9]{64}$/.test(sha256||'')))throw fail('INVALID_RUNTIME_CONFIG');
   const pkg=contract?.package||'com.xingin.xhs';
   const badPattern=contract&&typeof contract==='object'&&contract.version_pattern!==undefined&&!compileVersionPattern(contract.version_pattern);
   const badMinVersion=contract&&typeof contract==='object'&&contract.min_version!==undefined&&!parseVersionParts(contract.min_version);
@@ -85,7 +89,7 @@ class PhoneRuntime {
    (typeof contract.version_pattern==='string'&&!!compileVersionPattern(contract.version_pattern))
   );
   if(!contract||typeof contract!=='object'||!validPackage(pkg)||!hasVersion)throw fail('INVALID_APP_CONTRACT');
-  this.adb=adb;this.cleanupAdb=cleanupAdb;this.binary=path.resolve(binary);this.sha256=sha256;this.devicePath=devicePath;this.devicePort=devicePort;this.packageName=pkg;this.contract={...contract,package:pkg};this.now=now;this.preserveExistingServer=Boolean(preserveExistingServer);
+  this.adb=adb;this.cleanupAdb=cleanupAdb;this.observerMode=mode;this.binary=mode==='lsposed'?(binary?path.resolve(binary):null):path.resolve(binary);this.sha256=sha256||null;this.devicePath=devicePath;this.devicePort=resolvedPort;this.packageName=pkg;this.contract={...contract,package:pkg};this.now=now;this.preserveExistingServer=Boolean(preserveExistingServer);
   // A consumer may share one state object across its units so the forward and
   // the owned frida-server outlive one unit while its observer host is attached.
   this.state=state||{forward:null,ownedServer:null};
@@ -115,9 +119,8 @@ class PhoneRuntime {
   this.app={version:actualVersion,apk_sha256:hash,known_build:Boolean(this.contract.apk_sha256&&hash===this.contract.apk_sha256)||Object.hasOwn(this.contract.known_apk_sha256||{},hash)};
   return this.app;
  }
- async ensure({foregroundOnly=false,recoverLaunch=true}={}){
-  if(!(await this.adb.devices()).some(d=>d.serial===this.adb.serial&&d.state==='device'))throw fail('DEVICE_UNAVAILABLE');
-  await this.verifyApp();
+ async ensureServer(){
+  if(this.observerMode==='lsposed')return null;
   if(crypto.createHash('sha256').update(fs.readFileSync(this.binary)).digest('hex')!==this.sha256)throw fail('RUNTIME_DIGEST_MISMATCH');
   const present=(await this.root(`if [ -f ${this.devicePath} ]; then sha256sum ${this.devicePath}; fi`)).trim();
   if(present&&present.split(/\s+/)[0]!==this.sha256)throw fail('DEVICE_RUNTIME_DIGEST_MISMATCH');
@@ -143,6 +146,13 @@ class PhoneRuntime {
   }else if(!alreadyOwned){
    this.ownedServer={pid,start};
   }
+  return this.ownedServer;
+ }
+ async prepare(options){return this.ensure(options);}
+ async ensure({foregroundOnly=false,recoverLaunch=true}={}){
+  if(!(await this.adb.devices()).some(d=>d.serial===this.adb.serial&&d.state==='device'))throw fail('DEVICE_UNAVAILABLE');
+  await this.verifyApp();
+  await this.ensureServer();
   if(this.forward&&!await this.forwarded())this.forward=null;
   if(!this.forward){
    this.forward=Number((await this.adb.command(['forward','tcp:0',`tcp:${this.devicePort}`])).trim());
@@ -216,7 +226,7 @@ class PhoneRuntime {
     this.forward=null;
    }catch(error){errors.push(error);}
   }
-  if(this.ownedServer){
+  if(this.observerMode!=='lsposed'&&this.ownedServer){
    try{
     const {pid,start}=this.ownedServer;
     const isOwned=async()=>{

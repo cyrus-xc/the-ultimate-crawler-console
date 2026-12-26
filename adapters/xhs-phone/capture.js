@@ -1,5 +1,6 @@
 'use strict';
 const {spawn}=require('node:child_process');const {StringDecoder}=require('node:string_decoder');const path=require('node:path');
+const {validateObserverMode}=require('./observer_mode');
 const error=code=>Object.assign(Error(code),{code,scope:'device'});
 async function captureResponse({python,contractPath,endpoint,pid,operation,values,trigger,guard,signal,timeoutSeconds=45,privateMedia=false,spawnProcess=spawn}){
  if(typeof guard!=='function'||typeof trigger!=='function'||!Number.isInteger(pid)||pid<1||!/^127\.0\.0\.1:\d{1,5}$/.test(endpoint)||!Number.isFinite(timeoutSeconds)||timeoutSeconds<=0||timeoutSeconds>300)throw error('INVALID_CAPTURE_CONFIG');
@@ -50,8 +51,10 @@ async function captureResponse({python,contractPath,endpoint,pid,operation,value
 // One long-lived observer process per App pid (observer_host.py). Hooks are
 // installed once and reset per action; repeated install/remove crashed XHS.
 class ObserverHost {
- constructor({python,contractPath,spawnProcess=spawn,startTimeoutMs=20000}={}){
-  this.python=python;this.contractPath=contractPath;this.spawnProcess=spawnProcess;this.startTimeoutMs=startTimeoutMs;
+ constructor({python,contractPath,observerMode='frida',scriptPath=null,spawnProcess=spawn,startTimeoutMs=20000}={}){
+  this.python=python;this.contractPath=contractPath;this.observerMode=validateObserverMode(observerMode);
+  this.scriptPath=scriptPath||path.join(__dirname,this.observerMode==='lsposed'?'lsposed_host.py':'observer_host.py');
+  this.spawnProcess=spawnProcess;this.startTimeoutMs=startTimeoutMs;
   this.child=null;this.key=null;this.handler=null;this.busy=false;this.leaving=null;
  }
  alive(endpoint,pid){return !!this.child&&!this.child.exited&&this.key===`${endpoint}#${pid}`;}
@@ -69,7 +72,7 @@ class ObserverHost {
  async close(){await this.kill();}
  async start(endpoint,pid){
   await this.kill();
-  const child=this.spawnProcess(this.python,['-B',path.join(__dirname,'observer_host.py'),'--contract',this.contractPath,'--endpoint',endpoint,'--pid',String(pid)],{stdio:['pipe','pipe','ignore'],env:{...process.env,ENABLE_TIKHUB_NETWORK:'0',ENABLE_LLM_NETWORK:'0'}});
+  const child=this.spawnProcess(this.python,['-B',this.scriptPath,'--contract',this.contractPath,'--endpoint',endpoint,'--pid',String(pid)],{stdio:['pipe','pipe','ignore'],env:{...process.env,ENABLE_TIKHUB_NETWORK:'0',ENABLE_LLM_NETWORK:'0'}});
   child.exited=false;child.closed=new Promise(resolve=>{child.once('error',()=>{child.exited=true;resolve();});child.once('close',()=>{child.exited=true;resolve();});});
   child.stdin.on('error',()=>{});
   const decoder=new StringDecoder('utf8');let buffer='';
