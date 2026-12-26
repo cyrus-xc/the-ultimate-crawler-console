@@ -37,13 +37,13 @@ function pacingReader({ db, runtime, env }, now) {
       profile = applyWebAccountPacing(profile, require('../../service/web_adapters').loadXhsWebAccounts({ env }));
     }
     return Object.assign(Object.create(Pacer.prototype), {
-      store: { db }, profile, random: () => 0.5, now: () => now, _rhythmCache: { at: 0, data: null },
-      rhythmPlanFile: path.join(runtime, 'watcher', 'rhythm-plan.json'), standbyFile: path.join(runtime, 'brain', 'standby.json'),
+      store: { db }, profile, random: () => 0.5, now: () => now,
+      standbyFile: path.join(runtime, 'brain', 'standby.json'),
+      overflowFile: path.join(runtime, 'brain', 'overflow.json'),
       row(id) {
-        const row = { count: 0, brake_until: 0, stopped_day: null, reason: null, rest_until: 0, break_until: 0, next_at: 0, ...rowOf(id) };
+        const row = { count: 0, brake_until: 0, stopped_day: null, reason: null, break_until: 0, next_at: 0, cooldown_until: 0, gap_until: 0, ...rowOf(id) };
         return row.day === localDay(now) ? row : { ...row, count: 0 };
       },
-      pace(id) { return Math.min(this.settings(id).speed?.max ?? 1, rowOf(id).pace || 1); },
     });
   }, null) : null;
   return (id) => {

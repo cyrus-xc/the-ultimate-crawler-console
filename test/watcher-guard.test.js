@@ -112,33 +112,50 @@ test('after the pause the previous mode comes back, unless a person changed it',
 const links=(end,n)=>{const out=[];for(let at=end-HOUR+MIN;at<end;at+=20000)out.push({at,kind:'swipe',values:[1,2,3,4,300]});
  for(let i=0;i<n;i++){const at=end-15*MIN+Math.round(i*9*MIN/n);out.push({at,kind:'keyevent',values:[4]},{at:at+300,kind:'open_link',target:'xhsdiscover://user/ef…'});}return out;};
 
-test('the deep-link burst limit follows the service cap: 12 in 10 min pass at pace 1, 20 fire, and the limit grows with pace',async t=>{
+test('the deep-link burst limit uses fixed pace=1, ignores legacy pace=0.6446, and works on fresh Pacer DB without pace column',async t=>{
  // max(8, ceil(per_hour x pace / 6 x 1.5))
  assert.equal(burstLimit(60,1),15);assert.equal(burstLimit(60,1.2),18);assert.equal(burstLimit(60,0.5),8);
- for(let p=0.5;p<3;p+=0.05)assert.ok(burstLimit(60,p+0.05)>=burstLimit(60,p),'never shrinks as pace rises');
  const at=n=>summarize(links(START,n),[],{from:START-HOUR,to:START});
  assert.equal(at(12).open_link_max_10min,12);
  assert.deepEqual(check(at(12),HUMAN_BASELINE,{linkLimit:burstLimit(60,1)}),[],'12 in 10 min at pace 1.0 is the cap rate, not a burst');
  assert.deepEqual(check(at(20),HUMAN_BASELINE,{linkLimit:burstLimit(60,1)}).map(h=>h.code),['OPEN_LINK_BURST'],'the 07:38 pattern still fires');
 
- // Through the guard, with the speed level read from device_pacing.
- const run=async(pace,n)=>{
+ const run=async(n)=>{
   const f=setup(t);
-  f.store.db.exec('CREATE TABLE IF NOT EXISTS device_pacing(device_id TEXT PRIMARY KEY, pace REAL)');
-  f.store.db.prepare('INSERT INTO device_pacing(device_id,pace) VALUES (?,?)').run(PHONE,pace);
   f.log(links(START,n));
   const w=f.watcher();await w.guard.cycle(START);
   return {paused:f.modeCalls().length===1,text:f.sent()[0]||'',limits:w.guard.limits(PHONE)};
  };
- const calm12=await run(1,12);
- assert.equal(calm12.paused,false);assert.equal(calm12.limits.linkLimit,15);
- const burst20=await run(1,20);
+ const calm12=await run(12);
+ assert.equal(calm12.paused,false);assert.equal(calm12.limits.pace,1);assert.equal(calm12.limits.linkLimit,15);
+ const burst20=await run(20);
  assert.equal(burst20.paused,true);
  assert.match(burst20.text,/20 deep links opened within 10 min \(limit 15, from the service cap 60\/h\)/);
- assert.equal((await run(1.2,12)).limits.linkLimit,18);
- const fast=await run(1.5,20);
- assert.equal(fast.limits.cap,90);assert.equal(fast.limits.linkLimit,23);
- assert.equal(fast.paused,false,'20 in 10 min is within 1.5x the cap rate at pace 1.5');
+
+ // (a) Legacy queue.db row with frozen pace=0.644608916217797 MUST NOT double-stack or shrink cap
+ const {Pacer,loadProfile}=require('../service/pacer');
+ const OPPO='android:c7dee0b3',REDMI='android:7e9c701e';
+ const legacy=setup(t);
+ legacy.store.register({id:OPPO,kind:'android',serial:'c7dee0b3',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
+ legacy.store.db.exec('CREATE TABLE IF NOT EXISTS device_pacing(device_id TEXT PRIMARY KEY, pace REAL, last_brake_at INTEGER, brake_until INTEGER)');
+ legacy.store.db.prepare('INSERT INTO device_pacing(device_id,pace,last_brake_at,brake_until) VALUES (?,?,?,?)').run(OPPO,0.644608916217797,START-2*HOUR,START-HOUR);
+ const wLegacy=legacy.watcher(),gLegacy=new Guard(wLegacy);
+ assert.deepEqual({pace:gLegacy.limits(OPPO,START).pace,cap:gLegacy.limits(OPPO,START).cap},{pace:1,cap:13},'24h post-Class-C cap stays 13/h, never 8/h');
+ assert.deepEqual({pace:gLegacy.limits(OPPO,START+48*HOUR).pace,cap:gLegacy.limits(OPPO,START+48*HOUR).cap},{pace:1,cap:20},'steady cap restores to 20/h, never stuck at 12/h');
+
+ // (b) Fresh Pacer-initialized device_pacing table with NO pace column MUST NOT throw SqliteError
+ const fresh=setup(t);
+ fresh.store.register({id:REDMI,kind:'android',serial:'7e9c701e',capabilities:[{platform:'xiaohongshu',operation:'profile.posts'}]});
+ const pacer=new Pacer(fresh.store,loadProfile('human_v1'),{now:()=>START,random:()=>0.5});
+ pacer.row(REDMI,START);
+ assert.equal(fresh.store.db.pragma('table_info(device_pacing)').some(c=>c.name==='pace'),false,'fresh Pacer table has no pace column');
+ const wFresh=fresh.watcher(),gFresh=new Guard(wFresh);
+ assert.deepEqual({pace:gFresh.limits(REDMI,START).pace,cap:gFresh.limits(REDMI,START).cap},{pace:1,cap:20},'fresh DB steady cap is 20/h');
+ await gFresh.preflight(START);
+ pacer.finished(REDMI,'XHS_ACCOUNT_RESTRICTED',START,'profile.posts');
+ const brakeEnd=pacer.view(REDMI,START).brake_until;
+ assert.deepEqual({pace:gFresh.limits(REDMI,brakeEnd+HOUR).pace,cap:gFresh.limits(REDMI,brakeEnd+HOUR).cap},{pace:1,cap:13},'fresh DB 24h post-Class-C cap is 13/h');
+ assert.deepEqual({pace:gFresh.limits(REDMI,brakeEnd+25*HOUR).pace,cap:gFresh.limits(REDMI,brakeEnd+25*HOUR).cap},{pace:1,cap:20},'fresh DB restores to 20/h after 24h');
 });
 
 test('when the service cannot pause, the alert says so and asks a person',async t=>{

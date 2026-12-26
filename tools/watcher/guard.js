@@ -111,10 +111,7 @@ class Guard {
   if(!row||(row.until!==null&&now>=row.until))return {mode:'mixed',projects:[],topics:[],until:null,row:row||null};
   return {mode:row.mode,projects:JSON.parse(row.projects||'[]'),topics:JSON.parse(row.topics||'[]'),until:row.until,row};
  }
- pace(id){
-  const row=this.w.has('device_pacing')?this.w.db.prepare('SELECT pace FROM device_pacing WHERE device_id=?').get(id):null;
-  return row?.pace||1;
- }
+ pace(){return 1;}
  perHour(id,now=this.w.now()){
   const a=this.pacer?.profile?.android,dev=a?.devices?.[id];
   const base=dev?.hourly_cap||a?.rate?.per_hour||this.rules.profile_cap_per_pace;
