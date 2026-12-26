@@ -85,10 +85,10 @@ test('Q1+Q2 preferredDevices prioritizes web for background profile reads and pu
   const store = makeStore(t, nowRef);
   const pacer = new Pacer(store, loadProfile('human_v1'), { now: () => nowRef.v, random: () => 0.5 });
 
-  // Give OPPO active recovery pace_ceiling even though Redmi has more attempts
+  // Put OPPO inside 24h post-Class-C cap even though Redmi has more attempts
   pacer.row(OPPO, nowRef.v);
   pacer.row(REDMI, nowRef.v);
-  store.db.prepare('UPDATE device_pacing SET pace_ceiling=1.0, ceiling_until=? WHERE device_id=?').run(nowRef.v + 3 * DAY, OPPO);
+  store.db.prepare("UPDATE device_pacing SET last_brake_at=?, last_hard_brake_at=?, brake_class='C' WHERE device_id=?").run(nowRef.v - 2 * HOUR, nowRef.v - 2 * HOUR, OPPO);
 
   const devs = store.devices();
   // Campaign priority: android first, clean Redmi before recovering OPPO
@@ -110,13 +110,10 @@ test('Q1+Q2 preferredDevices prioritizes web for background profile reads and pu
   const oppoSet = pacer.settings(OPPO);
   assert.equal(webSet.daily_cap, 160);
   assert.equal(webSet.hourly_cap, 20);
-  assert.equal(webSet.rate.per_hour, 20);
-  store.db.prepare('UPDATE device_pacing SET last_brake_at=?, brake_until=? WHERE device_id=?').run(nowRef.v - 3600e3, nowRef.v - 600e3, OPPO);
-  const oppoRec = pacer.settings(OPPO, nowRef.v);
+  store.db.prepare("UPDATE device_pacing SET last_brake_at=?, last_hard_brake_at=?, brake_until=?, brake_class='C' WHERE device_id=?").run(nowRef.v - 3600e3, nowRef.v - 3600e3, nowRef.v - 600e3, OPPO);
   assert.equal(oppoSet.daily_cap, 118);
-  assert.equal(oppoRec.daily_cap, 80);
-  assert.equal(oppoRec.hourly_cap, 13);
-  assert.deepEqual(oppoRec.runs['profile.posts'].run, [2, 5]);
+  assert.equal(pacer.effectiveDailyCap(OPPO, nowRef.v).tier, 'recovery');
+  assert.equal(pacer.effectiveHourlyCap(OPPO, nowRef.v), 13);
   assert.deepEqual(loadProfile('human_v1').android.devices[OPPO].exclude_ops, ['search.posts']);
   // Web sleeps 02:00-06:30 CST (+-35m max shift+jitter => awake <= 07:05) so asleep at 03:30 and awake at 07:43 every day
   for (let d = 0; d < 14; d++) {

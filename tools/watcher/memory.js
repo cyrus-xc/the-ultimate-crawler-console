@@ -4,7 +4,7 @@
 // the list. If the memory cannot be opened the watcher keeps its older limits (FIX_PER_DAY).
 const {uiCode}=require('../../service/store');
 const {openEpisodes}=require('../brain/episodes');
-const {devicePlatform}=require('./behavior_planner');
+const {devicePlatform}=require('./common');
 const {MIN,HOUR,DAY,DETECTION,nameOf}=require('./common');
 
 const FIRST_CHECK=2*MIN,LAST_CHECK=15*MIN;

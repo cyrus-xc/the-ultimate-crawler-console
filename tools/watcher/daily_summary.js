@@ -2,10 +2,9 @@
 // Watcher part: day statistics, daily-summary-latest.json, and the daily and checkpoint reports.
 const fs=require('node:fs'),path=require('node:path');
 const {brakeReport}=require('./brake_report');
-const {collectFleetShare,FLEET_TARGET_SHARE,devicePlatform}=require('./behavior_planner');
 const {readOvernightHeld}=require('./feishu_policy');
 const {meaningOf}=require('./facts');
-const {MIN,HOUR,DAY,localDay,stamp,NAMES,nameOf,BAD_ACCOUNT_AUTH}=require('./common');
+const {MIN,HOUR,DAY,localDay,stamp,NAMES,nameOf,BAD_ACCOUNT_AUTH,collectFleetShare,FLEET_TARGET_SHARE,devicePlatform}=require('./common');
 
 const methods={
  dayStats(from,to){

@@ -1,583 +1,132 @@
 {
   "human_v1": {
     "android": {
-      "gap_s": {
-        "median": 8,
-        "sigma": 0.6,
-        "min": 5,
-        "max": 30
-      },
-      "resume_s": [
-        10,
-        25
-      ],
-      "burst": [
-        20,
-        35
-      ],
-      "break_s": [
-        90,
-        240
-      ],
-      "runs": {
-        "profile.posts": {
-          "run": [
-            6,
-            12
-          ],
-          "break_s": [
-            60,
-            180
-          ]
-        },
-        "profile.get": {
-          "run": [
-            6,
-            12
-          ],
-          "break_s": [
-            60,
-            180
-          ]
-        }
-      },
-      "daily_cap": 400,
+      "gap_s": { "median": 8, "sigma": 0.6, "min": 5, "max": 30 },
+      "resume_s": [10, 25],
+      "burst": [20, 35],
+      "break_s": [90, 240],
+      "daily_cap": 120,
+      "hourly_cap": 20,
       "op_caps": {
         "search.posts": {
           "daily": 12,
           "hourly": 2,
-          "gap_min": [
-            15,
-            25
-          ],
+          "gap_min": [15, 25],
           "rest_after": {
-            "codes": [
-              "SEARCH_NEXT_PAGE_UNAVAILABLE",
-              "PHONE_PAGE_RESPONSE_UNOBSERVED"
-            ],
-            "min": [
-              20,
-              40
-            ]
+            "codes": ["SEARCH_NEXT_PAGE_UNAVAILABLE", "PHONE_PAGE_RESPONSE_UNOBSERVED"],
+            "min": [20, 40]
           }
         }
       },
-      "start_stagger_s": [
-        5,
-        45
-      ],
+      "start_stagger_s": [5, 45],
       "sleep": {
-        "android:c7dee0b3": [
-          "23:30",
-          "04:30"
-        ],
-        "android:7e9c701e": [
-          "05:00",
-          "10:00"
-        ]
+        "android:c7dee0b3": ["23:30", "04:30"],
+        "android:7e9c701e": ["05:00", "10:00"]
       },
       "sleep_jitter_min": 20,
       "sleep_after": {
         "android:7e9c701e": "android:c7dee0b3"
       },
-      "sleep_shift_min": 80,
-      "usage": {
-        "hours": 8,
-        "jitter_h": 1,
-        "block_min": [
-          30,
-          120
-        ]
-      },
-      "speed": {
-        "why": "12-06: ceiling 1.5 (was 3); clean days stop raising the pace there, so volume never creeps toward a verification",
-        "step": 0.05,
-        "min": 0.5,
-        "max": 1.5,
-        "clean_h": 24,
-        "freeze_h": 48,
-        "ceiling_days": 7
-      },
-      "rate": {
-        "ops": [
-          "profile.get",
-          "profile.posts",
-          "post.detail"
-        ],
-        "per_hour": 60,
-        "spread": [
-          0.4,
-          1.6
-        ]
-      },
+      "phone_cross_stagger_s": 30,
       "devices": {
-        "android:7e9c701e": {
-          "daily_cap": 118,
-          "exclude_ops": [
-            "search.posts"
-          ],
-          "reserve": {
-            "why": "2026-12-17: keep 10/day for campaign reads and 20/day for normal reads on Redmi; background backfill stops at daily_cap - 30",
-            "campaign": {
-              "daily": 10
-            },
-            "normal": {
-              "daily": 20
-            }
-          },
-          "hourly_cap": 18,
-          "speed": {
-            "max": 1
-          },
-          "rate": {
-            "ops": [
-              "profile.get",
-              "profile.posts",
-              "post.detail"
-            ],
-            "per_hour": 24,
-            "spread": [
-              0.5,
-              1.7
-            ]
-          },
-          "runs": {
-            "profile.posts": {
-              "run": [
-                3,
-                6
-              ],
-              "break_s": [
-                120,
-                240
-              ]
-            },
-            "profile.get": {
-              "run": [
-                3,
-                6
-              ],
-              "break_s": [
-                120,
-                240
-              ]
-            }
-          },
-          "why": "UCC V2 independent safe ceiling [105,130]/day (avg 118), staggered sleep 05:00-10:00 CST, intra-day bursts & cool-off breaks, 3-class safety brake",
-          "daily_cap_range": [
-            105,
-            130
-          ],
-          "hourly_cap_range": [
-            14,
-            22
-          ],
-          "recovery_tier": {
-            "clean_hours": 48,
-            "daily_cap": 80,
-            "daily_cap_range": [
-              68,
-              92
-            ],
-            "hourly_cap": 13,
-            "hourly_cap_range": [
-              10,
-              16
-            ],
-            "rate": {
-              "ops": [
-                "profile.get",
-                "profile.posts",
-                "post.detail"
-              ],
-              "per_hour": 18,
-              "spread": [
-                0.5,
-                1.8
-              ]
-            },
-            "runs": {
-              "profile.posts": {
-                "run": [
-                  2,
-                  5
-                ],
-                "break_s": [
-                  120,
-                  240
-                ]
-              },
-              "profile.get": {
-                "run": [
-                  2,
-                  5
-                ],
-                "break_s": [
-                  120,
-                  240
-                ]
-              }
-            }
-          },
-          "intra_day_phase": "odd",
-          "anti_correlate_with": "android:c7dee0b3"
-        },
         "android:c7dee0b3": {
           "daily_cap": 118,
-          "exclude_ops": [
-            "search.posts"
-          ],
+          "daily_cap_range": [105, 130],
+          "hourly_cap": 20,
+          "exclude_ops": ["search.posts"],
           "reserve": {
-            "why": "2026-12-17: keep 10/day for campaign reads and 20/day for normal reads on OPPO; background backfill stops at daily_cap - 30",
-            "campaign": {
-              "daily": 10
-            },
-            "normal": {
-              "daily": 20
-            }
-          },
-          "hourly_cap": 18,
-          "op_caps": {
-            "search.posts": {
-              "daily": 4,
-              "hourly": 2
-            }
-          },
-          "why": "UCC V2 independent safe ceiling [105,130]/day (avg 118), staggered sleep 23:30-04:30 CST, intra-day bursts & cool-off breaks, 3-class safety brake",
-          "speed": {
-            "max": 1
-          },
-          "rate": {
-            "ops": [
-              "profile.get",
-              "profile.posts",
-              "post.detail"
-            ],
-            "per_hour": 24,
-            "spread": [
-              0.5,
-              1.7
-            ]
-          },
-          "runs": {
-            "profile.posts": {
-              "run": [
-                3,
-                6
-              ],
-              "break_s": [
-                120,
-                240
-              ]
-            },
-            "profile.get": {
-              "run": [
-                3,
-                6
-              ],
-              "break_s": [
-                120,
-                240
-              ]
-            }
-          },
-          "daily_cap_range": [
-            105,
-            130
-          ],
-          "hourly_cap_range": [
-            14,
-            22
-          ],
-          "recovery_tier": {
-            "clean_hours": 48,
-            "daily_cap": 80,
-            "daily_cap_range": [
-              68,
-              92
-            ],
-            "hourly_cap": 13,
-            "hourly_cap_range": [
-              10,
-              16
-            ],
-            "rate": {
-              "ops": [
-                "profile.get",
-                "profile.posts",
-                "post.detail"
-              ],
-              "per_hour": 18,
-              "spread": [
-                0.5,
-                1.8
-              ]
-            },
-            "runs": {
-              "profile.posts": {
-                "run": [
-                  2,
-                  5
-                ],
-                "break_s": [
-                  120,
-                  240
-                ]
-              },
-              "profile.get": {
-                "run": [
-                  2,
-                  5
-                ],
-                "break_s": [
-                  120,
-                  240
-                ]
-              }
-            }
-          },
-          "intra_day_phase": "even"
-        }
-      },
-      "probation": {
-        "android:c7dee0b3": {
-          "until": "2026-12-23T05:00:00+08:00",
-          "op_caps": {
-            "search.posts": {
-              "daily": 2,
-              "hourly": 1,
-              "gap_min": [
-                25,
-                40
-              ]
-            }
-          },
-          "why": "2026-12-14: 7d recovery probation after 12-16 brake release (29-swipe search triggered XHS_NOTE_IDS_ALTERED even on new Shanghai Unicom IP); search.posts permanently excluded via devices.android:c7dee0b3.exclude_ops past 2026-12-23 CST",
-          "exclude_ops": [
-            "search.posts"
-          ],
-          "speed": {
-            "max": 1
+            "campaign": { "daily": 10 },
+            "normal": { "daily": 20 }
           }
         },
         "android:7e9c701e": {
-          "until": "2026-12-17T23:59:59+08:00",
-          "speed": {
-            "max": 1
-          },
-          "op_caps": {
-            "search.posts": {
-              "daily": 2,
-              "hourly": 1,
-              "gap_min": [
-                25,
-                40
-              ]
-            }
-          },
-          "why": "2026-12-12 5-day recovery probation after 12-11 Security Restrictions (Account abnormal); search.posts permanently excluded via devices.android:7e9c701e.exclude_ops past 2026-12-17 CST",
-          "exclude_ops": [
-            "search.posts"
-          ]
+          "daily_cap": 118,
+          "daily_cap_range": [105, 130],
+          "hourly_cap": 20,
+          "exclude_ops": ["search.posts"],
+          "reserve": {
+            "campaign": { "daily": 10 },
+            "normal": { "daily": 20 }
+          }
         }
-      },
-      "phone_cross_stagger_s": 30
+      }
     },
     "web": {
-      "gap_s": {
-        "median": 20,
-        "sigma": 0.5,
-        "min": 8,
-        "max": 60
-      },
-      "burst": [
-        15,
-        25
-      ],
-      "break_s": [
-        180,
-        360
-      ],
+      "gap_s": { "median": 20, "sigma": 0.5, "min": 8, "max": 60 },
+      "burst": [15, 25],
+      "break_s": [180, 360],
       "daily_cap": 100,
       "hourly_cap": 12,
+      "start_stagger_s": [5, 30],
+      "op_caps": {
+        "search.posts": {
+          "daily": 14,
+          "hourly": 3,
+          "gap_min": [6, 15]
+        }
+      },
+      "sleep": {
+        "web:xhs:default": ["02:00", "06:30"],
+        "web:douyin:default": ["02:00", "07:00"]
+      },
+      "sleep_jitter_min": 20,
       "devices": {
         "web:xhs:default": {
-          "reserve": {
-            "why": "12-06: campaign link reads (xhslink resolves only on web) waited behind food and backfill reads and were cancelled; the last 10 of the day are kept for campaign work",
-            "campaign": {
-              "daily": 10
-            },
-            "normal": {
-              "why": "12-06 pm: background reads (backfill, catalog refresh) had the web at 90 of 100 by 14:46 and the food session's search waited 6 h; background work stops at 60, leaving 30 for normal work before the campaign 10",
-              "daily": 30
-            }
-          },
           "daily_cap": 160,
+          "daily_cap_range": [145, 175],
           "hourly_cap": 20,
-          "rate": {
-            "ops": [
-              "profile.get",
-              "profile.posts"
-            ],
-            "per_hour": 20,
-            "spread": [
-              0.4,
-              1.6
-            ]
-          },
-          "why": "UCC V2 independent safe ceiling [145,175]/day (avg 160), sleep 02:00-06:30 CST, pure-crawl mode",
-          "daily_cap_range": [
-            145,
-            175
-          ],
-          "hourly_cap_range": [
-            16,
-            24
-          ]
+          "reserve": {
+            "campaign": { "daily": 10 },
+            "normal": { "daily": 30 }
+          }
         },
         "web:douyin:default": {
-          "why": "UCC V2 independent safe ceiling [125,145]/day (avg 135), sleep 02:00-07:00 CST, normal reserve reclaimed 20->5",
           "daily_cap": 135,
-          "daily_cap_range": [
-            125,
-            145
-          ],
-          "hourly_cap": 13,
-          "hourly_cap_range": [
-            10,
-            15
-          ],
-          "rate": {
-            "ops": [
-              "profile.get",
-              "profile.posts"
-            ],
-            "per_hour": 13,
-            "spread": [
-              0.5,
-              1.6
-            ]
-          },
+          "daily_cap_range": [125, 145],
+          "hourly_cap": 14,
           "reserve": {
-            "why": "UCC V2: reclaim stranded normal reserve 20->5 while keeping 6/day for campaign Douyin reads.",
-            "campaign": {
-              "daily": 6
-            },
-            "normal": {
-              "daily": 5
-            }
+            "campaign": { "daily": 6 },
+            "normal": { "daily": 5 }
           },
           "op_caps": {
             "search.posts": {
-              "daily": 9,
+              "daily": 7,
               "hourly": 2,
-              "gap_min": [
-                12,
-                20
-              ]
+              "gap_min": [12, 20]
             }
           },
           "night_exclude_ops": {
-            "hours": [
-              2,
-              7
-            ],
-            "ops": [
-              "search.posts"
-            ]
+            "hours": [2, 7],
+            "ops": ["search.posts"]
           }
         },
         "web:bili:default": {
-          "why": "UCC V2 independent safe ceiling [95,115]/day (avg 105), never throttled when XHS phones pause/brake",
           "daily_cap": 105,
-          "daily_cap_range": [
-            95,
-            115
-          ],
-          "hourly_cap": 13,
-          "hourly_cap_range": [
-            10,
-            16
-          ],
-          "rate": {
-            "ops": [
-              "profile.get",
-              "profile.posts"
-            ],
-            "per_hour": 16,
-            "spread": [
-              0.5,
-              1.6
-            ]
-          },
+          "daily_cap_range": [95, 115],
+          "hourly_cap": 16,
           "reserve": {
-            "why": "Keep 6/day for campaign Bilibili reads and 15/day for normal discovery sessions.",
-            "campaign": {
-              "daily": 6
-            },
-            "normal": {
-              "daily": 15
-            }
+            "campaign": { "daily": 6 },
+            "normal": { "daily": 15 }
           },
           "op_caps": {
             "search.posts": {
               "daily": 8,
               "hourly": 2,
-              "gap_min": [
-                8,
-                15
-              ]
+              "gap_min": [8, 15]
             }
           }
         }
-      },
-      "op_caps": {
-        "search.posts": {
-          "daily": 14,
-          "hourly": 3,
-          "gap_min": [
-            6,
-            15
-          ]
-        }
-      },
-      "start_stagger_s": [
-        5,
-        30
-      ],
-      "sleep": {
-        "web:douyin:default": [
-          "02:00",
-          "07:00"
-        ],
-        "web:xhs:default": [
-          "02:00",
-          "06:30"
-        ]
-      },
-      "sleep_jitter_min": 15,
-      "sleep_shift_min": 20,
-      "rate": {
-        "why": "12-06: web read 12 profiles in 4-5 minutes, then waited out the hour; reads are now spread over the hour like the phones' (2-8 min apart at speed 1)",
-        "ops": [
-          "profile.get",
-          "profile.posts"
-        ],
-        "per_hour": 12,
-        "spread": [
-          0.4,
-          1.6
-        ]
-      },
-      "speed": {
-        "why": "12-06: ceiling 1.5 (was 3); clean days stop raising the pace there, so volume never creeps toward a verification",
-        "step": 0.05,
-        "min": 0.5,
-        "max": 1.5,
-        "clean_h": 24,
-        "freeze_h": 48,
-        "ceiling_days": 7
       }
+    },
+    "post_brake_cap": {
+      "hours": 24,
+      "factor": 0.65
+    },
+    "campaign_hourly_burst": 4,
+    "fleet_roles": {
+      "default_role": "active",
+      "standby_allow_idle_priorities": [],
+      "standby_promoted_priorities": ["campaign", "normal", "background"]
     },
     "brake": {
       "codes": [
@@ -593,53 +142,17 @@
         "PHONE_CAPTCHA"
       ],
       "repeat_window_h": 24,
-      "first_hours": [
-        8,
-        12
-      ],
-      "repeat_hours": [
-        18,
-        24
-      ],
-      "after_wake_min": [
-        10,
-        40
-      ]
+      "first_hours": [8, 12],
+      "repeat_hours": [18, 24],
+      "after_wake_min": [10, 40]
     },
     "rate_limit_backoff": {
-      "why": "Bilibili -412/-799/429 backs off with escalating cooldown instead of permanently faulting the device",
-      "codes": [
-        "RATE_LIMITED"
-      ],
-      "cooldown_min": [
-        15,
-        30
-      ],
+      "codes": ["RATE_LIMITED"],
+      "cooldown_min": [15, 30],
       "repeat_window_h": 2,
-      "repeat_cooldown_min": [
-        60,
-        120
-      ]
+      "repeat_cooldown_min": [60, 120]
     },
-    "fleet_roles": {
-      "why": "5-phone fleet role defaults: active (normal), hot_standby (zero idle traffic, auto-failover when active peer brakes/unavailable), warm_in (2h smooth ramp from 25% to 100%, search.posts excluded during ramp)",
-      "default_role": "active",
-      "warm_in_ramp_hours": 2,
-      "warm_in_start_factor": 0.25,
-      "warm_in_curve": "linear",
-      "warm_in_exclude_ops": [
-        "search.posts"
-      ],
-      "standby_allow_idle_priorities": [],
-      "standby_promoted_priorities": [
-        "campaign",
-        "normal",
-        "background"
-      ]
-    },
-    "campaign_hourly_burst": 4,
     "brake_classes": {
-      "why": "UCC V2 3-Class Safety Brake: Class A transient (0h brake, 2-5m cooldown), Class B soft risk (targeted op cooldown / 2-4h first soft rest w/o 48h recovery_tier), Class C hard risk (8-12h clean rest, 18-24h repeat).",
       "class_a": {
         "codes": [
           "UI_BLOCKED_BY_OVERLAY",
@@ -649,52 +162,27 @@
           "CAPTURE_TIMEOUT",
           "DOUYIN_WORKER_PROTOCOL"
         ],
-        "cooldown_min": [
-          2,
-          5
-        ],
+        "cooldown_min": [2, 5],
         "brake_hours": 0
       },
       "class_b": {
         "rate_limit": {
-          "codes": [
-            "RATE_LIMITED"
-          ],
-          "cooldown_min": [
-            15,
-            30
-          ],
+          "codes": ["RATE_LIMITED"],
+          "cooldown_min": [15, 30],
           "repeat_window_h": 2,
-          "repeat_cooldown_min": [
-            60,
-            120
-          ]
+          "repeat_cooldown_min": [60, 120]
         },
         "douyin_search_verification": {
           "device_prefix": "web:douyin:",
           "op": "search.posts",
-          "codes": [
-            "VERIFICATION_REQUIRED",
-            "CRAWLER_VERIFICATION_REQUIRED"
-          ],
-          "op_cooldown_min": [
-            30,
-            90
-          ]
+          "codes": ["VERIFICATION_REQUIRED", "CRAWLER_VERIFICATION_REQUIRED"],
+          "op_cooldown_min": [30, 90]
         },
         "note_ids_altered": {
-          "codes": [
-            "XHS_NOTE_IDS_ALTERED"
-          ],
+          "codes": ["XHS_NOTE_IDS_ALTERED"],
           "repeat_window_h": 12,
-          "first_hours": [
-            2,
-            4
-          ],
-          "repeat_hours": [
-            6,
-            10
-          ],
+          "first_hours": [2, 4],
+          "repeat_hours": [6, 10],
           "recovery_tier_on_first": false
         }
       },
@@ -711,14 +199,8 @@
           "PHONE_CAPTCHA"
         ],
         "repeat_window_h": 24,
-        "first_hours": [
-          8,
-          12
-        ],
-        "repeat_hours": [
-          18,
-          24
-        ]
+        "first_hours": [8, 12],
+        "repeat_hours": [18, 24]
       }
     }
   }

@@ -34,7 +34,6 @@ const playbook=require('./playbook');
 const {runWebAuthHealthCheck}=require('./auth-health');
 const {runWeeklyReflection}=require('./reflection');
 const {probePhoneProxy,auditFleetProxyIsolation,NETWORK_SUSPECT_CODES}=require('./phone_proxy');
-const {planDailyRhythm}=require('./behavior_planner');
 const {isQuietHours,resolveChatId,formatFeishuText,recordOvernightHeld,healOvernightHeld,defaultHoldKey}=require('./feishu_policy');
 const {MIN,HOUR,DAY,OFFSET,localDay,stamp,nameOf,BAD_ACCOUNT_AUTH,DETECTION}=require('./common');
 const {isAuthCode}=require('../../service/auth_risk');
@@ -641,27 +640,13 @@ class Watcher {
   const s=(this.state.reflection??={});
   await runWeeklyReflection({runtime:this.runtime,ask:(sys,u,o)=>this.ask(sys,u,o),state:s,nowMs:now,journal:(t,b)=>this.journal(t,b)});
  }
- async refreshBehaviorPlan(now){
-  if(process.env.NODE_TEST_CONTEXT&&this.settings.WATCHER_ENABLE_RHYTHM_PLAN!=='1')return null;
-  if(!this.has('attempts')||!this.has('device_pacing'))return null;
-  try{
-   const pacingCfg=JSON.parse(fs.readFileSync(path.join(__dirname,'..','..','config','pacing.json'),'utf8'));
-   const outFile=path.join(this.dir,'rhythm-plan.json');
-   const histFile=path.join(this.dir,'rhythm-history.jsonl');
-   const res=await planDailyRhythm({db:this.db,pacingCfg,ask:(s,u,o)=>this.ask(s,u,o),model:this.state.model?.served||'local',outFile,historyFile:histFile,now});
-   if(res?.planned?.length){
-    this.journal('Qwen anti-bot rhythm plan',res.planned.map(p=>`- ${p.device_id} (${p.tier}): daily_cap=${p.daily_cap}, gap_x=${p.gap_multiplier}, style=${p.burst_style}, prebrake=${p.friction_prebrake} — ${p.reason}`).join('\n'));
-   }
-   return res;
-  }catch{return null;}
- }
+ async refreshBehaviorPlan(){return null;}
  async cycle(){
   const now=this.now();
   if(this._brain===null)this._brain=undefined;   // the memory could not be opened: try again
   const restored=healOvernightHeld(this.overnightHeldFile,now);
   if(restored)this.journal('Overnight alerts restored',`- ${restored} held alert(s) had been marked as reported by a wrong clock and count as unreported again`);
   await this.modelHealth(now);this.save();
-  await this.refreshBehaviorPlan(now);this.save();
   // Save after each step so a stop never repeats a delivered alert or report.
   // Collect incident facts first so alerts() can emit 1 consolidated P0 alert per device with full context.
   // between() saves too, and lets the quick loop in when it is due.

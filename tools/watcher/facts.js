@@ -5,7 +5,7 @@
 // (Until 12-05 the model got raw JSON and had to name one trigger and one
 // pacing value every time, so it always produced both, evidence or not.)
 const {summarize,HUMAN_BASELINE}=require('./guard');
-const {devicePlatform}=require('./behavior_planner');
+const {devicePlatform}=require('./common');
 const {codesOf}=require('../../service/outage_codes');
 const {PLATFORM_SIGNALS}=require('../../service/auth_risk');
 

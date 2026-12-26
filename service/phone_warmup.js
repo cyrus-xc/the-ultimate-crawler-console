@@ -71,8 +71,8 @@ class PhoneWarmup {
   // Nearly empty: browsing would use up what is kept for campaign work. The phone is put down.
   if(this.pacer?.batteryState?.(id,now))return false;
   if(modes?.nurturing(id))return !this.pacer?.sleepWindow(id,now);
-  // With a daily usage plan the phone is picked up only inside its blocks.
   if(this.pacer?.usage?.(id,now))return !this.pacer.sleepWindow(id,now)&&this.pacer.inUse(id,now);
+  if(this.pacer?.sleepWindow?.(id,now))return false;
   if(row?.manual||!row?.windows)return true;
   if(this.pacer?.inBreak(id,now))return true;
   return JSON.parse(row.windows).some(([from,to])=>now>=from&&now<to);
@@ -166,7 +166,7 @@ class PhoneWarmup {
    // Kept active even when CRAWLER_PHONE_WARMUP=0 disables idle feed browsing.
    // A follow, DM or post, a discovery session or a person picked it up meanwhile: down again after them.
    if(device.owner===ACTIVITY_OWNER||/^(?:discovery|external):/.test(device.owner||''))this.down.delete(id);
-   if(this.putDown&&this.pacer?.usage?.(id,now)&&!this.inSession(id,row,now)){
+   if(this.putDown&&this.pacer&&(this.pacer.usage?.(id,now)||this.pacer.sleepWindow?.(id,now)||this.pacer.batteryState?.(id,now))&&!this.inSession(id,row,now)){
     if(!this.down.has(id)&&!device.owner&&!this.handoff.has(id)&&this.available(device,row))this.lay(device);
     continue;
    }

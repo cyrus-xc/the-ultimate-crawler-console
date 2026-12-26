@@ -19,7 +19,6 @@ const XHS_CAPS = [
 test('Redmi (android:7e9c701e) permanently excludes search.posts during and past 2026-12-17 probation while allowing profile/post ops', t => {
   const profile = loadProfile('human_v1');
   assert.deepEqual(profile.android.devices[REDMI].exclude_ops, ['search.posts']);
-  assert.deepEqual(profile.android.probation[REDMI].exclude_ops, ['search.posts']);
 
   let now = Date.parse('2026-12-17T15:00:00+08:00');
   const store = new Store(':memory:', { now: () => now, leaseMs: 30000 });
@@ -30,11 +29,8 @@ test('Redmi (android:7e9c701e) permanently excludes search.posts during and past
 
   const pacer = new Pacer(store, profile, { now: () => now, random: () => 0.5 });
 
-  // During probation (before 2026-12-17 23:59:59 CST): excludes both unpinned and pinned search.posts
-  assert.ok(pacer.probation(REDMI, now), 'Redmi probation active before 2026-12-17 23:59:59 CST');
   assert.equal(pacer.deviceExcludes(REDMI, 'search.posts'), true);
   assert.equal(pacer.excludes(REDMI, 'search.posts', now), true);
-  assert.equal(pacer.excludes(REDMI, 'search.posts', now, { pinned: true }), true, 'probation blocks pinned search.posts too');
   assert.equal(pacer.excludes(REDMI, 'profile.posts', now), false);
   assert.equal(pacer.excludes(REDMI, 'profile.get', now), false);
   assert.equal(pacer.excludes(REDMI, 'post.detail', now), false);
@@ -96,11 +92,9 @@ test('Safety controls remain intact alongside permanent Redmi search.posts exclu
   assert.deepEqual(profile.android.sleep[OPPO], ['23:30', '04:30']);
   assert.deepEqual(profile.android.sleep[REDMI], ['05:00', '10:00']);
   assert.equal(profile.android.sleep_after[REDMI], OPPO);
-  assert.deepEqual(profile.android.usage, { hours: 8, jitter_h: 1, block_min: [30, 120] });
+  assert.deepEqual(profile.post_brake_cap, { hours: 24, factor: 0.65 });
   assert.equal(profile.android.phone_cross_stagger_s, 30);
   assert.deepEqual(profile.android.devices[OPPO].exclude_ops, ['search.posts']);
-  assert.equal(profile.android.probation[OPPO].until, '2026-12-23T05:00:00+08:00');
-  assert.deepEqual(profile.android.probation[OPPO].exclude_ops, ['search.posts']);
   assert.equal(profile.web.devices[XHS_WEB].reserve.campaign.daily, 10);
   assert.equal(profile.web.devices[XHS_WEB].reserve.normal.daily, 30);
   assert.equal(profile.web.devices['web:douyin:default'].reserve.campaign.daily, 6);
@@ -122,11 +116,8 @@ test('OPPO (android:c7dee0b3) permanently excludes search.posts during and past 
 
   const pacer = new Pacer(store, profile, { now: () => now, random: () => 0.5 });
 
-  // Before 2026-12-23 05:00 CST: probation blocks both unpinned and pinned search.posts
-  assert.ok(pacer.probation(OPPO, now));
   assert.equal(pacer.deviceExcludes(OPPO, 'search.posts'), true);
   assert.equal(pacer.excludes(OPPO, 'search.posts', now), true);
-  assert.equal(pacer.excludes(OPPO, 'search.posts', now, { pinned: true }), true);
   assert.equal(pacer.excludes(OPPO, 'profile.posts', now), false);
 
   // Past 2026-12-23 05:00 CST and far future: OPPO STILL excludes unpinned search.posts permanently

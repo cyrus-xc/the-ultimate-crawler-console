@@ -40,10 +40,8 @@ test('web:douyin:default (02:00-07:00) & web:xhs:default (02:00-06:30) enforce o
   const dy = pacer.settings('web:douyin:default');
   assert.equal(dy.daily_cap, 135);
   assert.deepEqual(dy.daily_cap_range, [125, 145]);
-  assert.equal(dy.hourly_cap, 13);
-  assert.deepEqual(dy.hourly_cap_range, [10, 15]);
-  assert.equal(dy.rate.per_hour, 13);
-  assert.equal(dy.op_caps['search.posts'].daily, 9);
+  assert.equal(dy.hourly_cap, 14);
+  assert.equal(dy.op_caps['search.posts'].daily, 7);
   assert.equal(dy.op_caps['search.posts'].hourly, 2);
   assert.deepEqual(dy.op_caps['search.posts'].gap_min, [12, 20]);
   assert.deepEqual(dy.night_exclude_ops, { hours: [2, 7], ops: ['search.posts'] });

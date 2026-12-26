@@ -10,7 +10,7 @@ const { PhoneWarmup } = require('../service/phone_warmup');
 const { WebActivity } = require('../service/web_activity');
 const { Watcher, WEB_SELF_FIX } = require('../tools/watcher/watcher');
 const { Checkup, gather } = require('../tools/watcher/checkup');
-const bp = require('../tools/watcher/behavior_planner');
+const { collectFleetShare, FLEET_TARGET_SHARE, devicePlatform } = require('../tools/watcher/common');
 
 const MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 const REDMI = 'android:7e9c701e', OPPO = 'android:c7dee0b3';
@@ -44,19 +44,16 @@ test('Q2: PhoneWarmup browseEnabled=false skips feed browsing while keeping putD
   );
   t.after(async () => { await warmup.close(); store.close(); });
 
-  const use = pacer.usage(REDMI, now);
-  assert.ok(use && use.blocks.length > 0, 'phone keeps usage blocks');
-
-  // Inside an active usage block: warmup must NEVER browse, and view reports enabled=false
-  now = use.blocks[0][0] + 5 * MIN;
+  // Awake daytime: warmup must NEVER browse, and view reports enabled=false
+  now = Date.parse('2026-12-20T14:00:00+08:00');
   warmup.tick();
   await settle(warmup);
   assert.equal(browseCalls, 0, 'CRAWLER_PHONE_WARMUP=0 must never run idle feed browsing');
   assert.equal(warmup.view(store.devices().find(d => d.id === REDMI)).enabled, false);
   assert.equal(store.db.prepare('SELECT count(*) n FROM phone_warmup WHERE device_id=?').get(REDMI).n, 0);
 
-  // Outside usage block (gap/sleep): putDown HOME-key guard MUST still fire!
-  now = use.blocks[0][1] + 2 * MIN;
+  // Inside Redmi sleep window (05:00-10:00 CST): putDown HOME-key guard MUST still fire!
+  now = Date.parse('2026-12-21T07:00:00+08:00');
   warmup.tick();
   await settle(warmup);
   assert.equal(putDownCalls, 1, 'putDown HOME-key guard must still run when leaving usage blocks');
@@ -127,9 +124,7 @@ test('Q3: web:bili:default dedicated caps + RATE_LIMITED backs off cleanly inste
   const bs = pacer.settings(BILI_WEB);
   assert.equal(bs.daily_cap, 105);
   assert.deepEqual(bs.daily_cap_range, [95, 115]);
-  assert.equal(bs.hourly_cap, 13);
-  assert.deepEqual(bs.hourly_cap_range, [10, 16]);
-  assert.equal(bs.rate.per_hour, 16);
+  assert.equal(bs.hourly_cap, 16);
   assert.deepEqual(bs.op_caps['search.posts'], { daily: 8, hourly: 2, gap_min: [8, 15] });
   assert.equal(pacer.kept(BILI_WEB, 'campaign'), 0);
   assert.equal(pacer.kept(BILI_WEB, 'normal'), 6);
@@ -255,43 +250,13 @@ test('Brain: 5-device Qwen behavior_planner (incl. web:bili:default), 65/25/10 s
   addAttempts(BILI_WEB, 'bili', 2);
   store.event(null, 'device.rate_limit_backoff', { device_id: BILI_WEB, code: 'RATE_LIMITED', until: now + 900000, repeat: false });
 
-  // Verify 5 default PERSONAS include web:bili:default
-  assert.deepEqual(Object.keys(bp.PERSONAS).sort(), [OPPO, REDMI, BILI_WEB, DY_WEB, XHS_WEB].sort());
-
-  // 1 batched Qwen call plans ALL 5 devices and receives 65/25/10 fleet_share telemetry
-  const pacingCfg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'pacing.json'), 'utf8'));
-  const planFile = path.join(dir, 'watcher', 'rhythm-plan.json');
-  let capturedPrompt = null, askCalls = 0;
-  const planRes = await bp.planDailyRhythm({
-    db: store.db,
-    pacingCfg,
-    outFile: planFile,
-    now,
-    ask: async (sys, usr) => {
-      askCalls++;
-      capturedPrompt = { sys, usr: JSON.parse(usr) };
-      return JSON.stringify({
-        [REDMI]: { daily_cap: 118, peak_hours: [12, 21], quiet_hours: [15], burst_style: 'medium_casual', gap_multiplier: 1.0, friction_prebrake: false, reason: 'Steady Redmi' },
-        [OPPO]: { daily_cap: 114, peak_hours: [9, 19], quiet_hours: [14], burst_style: 'short_snappy', gap_multiplier: 0.96, friction_prebrake: false, reason: 'Anti-correlated OPPO' },
-        [XHS_WEB]: { daily_cap: 158, peak_hours: [10, 16], quiet_hours: [4], burst_style: 'medium_casual', gap_multiplier: 1.02, friction_prebrake: false, reason: '24/7 XHS web' },
-        [DY_WEB]: { daily_cap: 136, peak_hours: [11, 15, 20], quiet_hours: [3, 4], burst_style: 'medium_casual', gap_multiplier: 0.98, friction_prebrake: false, reason: '25% Douyin scale' },
-        [BILI_WEB]: { daily_cap: 102, peak_hours: [11, 18], quiet_hours: [5], burst_style: 'short_snappy', gap_multiplier: 0.95, friction_prebrake: false, reason: '10% Bili scale' },
-      });
-    },
-  });
-  assert.equal(askCalls, 1, 'all 5 devices planned in 1 single batched Qwen call');
-  assert.equal(planRes.planned.length, 5);
-  assert.equal(capturedPrompt.usr.fleet_share.actual_24h.pct.xiaohongshu, 65);
-  assert.equal(capturedPrompt.usr.fleet_share.actual_24h.pct.douyin, 25);
-  assert.equal(capturedPrompt.usr.fleet_share.actual_24h.pct.bili, 10);
-  assert.match(capturedPrompt.sys, /independent per-platform safe ceilings/i);
-
-  // Pacer reads Qwen caps for all 5 devices (including web:bili:default & web:douyin:default)
-  pacer._rhythmCache = { at: 0, data: null };
-  assert.equal(pacer.effectiveDailyCap(BILI_WEB, now).source, 'qwen');
-  assert.equal(pacer.effectiveDailyCap(BILI_WEB, now).cap, 102);
-  assert.equal(pacer.effectiveDailyCap(DY_WEB, now).source, 'qwen');
-  assert.equal(pacer.effectiveDailyCap(DY_WEB, now).cap, 136);
+  // Lean pacer ignores stale rhythm-plan.json and computes seeded caps inside each platform's safe ceiling
+  const share = collectFleetShare(store.db, now);
+  assert.equal(share.actual_24h.pct.xiaohongshu, 65);
+  assert.equal(share.actual_24h.pct.douyin, 25);
+  assert.equal(share.actual_24h.pct.bili, 10);
+  assert.equal(pacer.effectiveDailyCap(BILI_WEB, now).source, 'seeded');
+  assert.equal(pacer.effectiveDailyCap(DY_WEB, now).source, 'seeded');
 
   // Watcher daily summary writes daily-summary-latest.json + journal without standalone Feishu push by default;
   // WATCHER_DAILY_FEISHU=1 re-enables standalone English summary send.

@@ -116,16 +116,16 @@ class Guard {
   return row?.pace||1;
  }
  perHour(id,now=this.w.now()){
-  const a=this.pacer?.profile?.android;
-  const prob=id&&a?.probation?.[id]&&now<Date.parse(a.probation[id].until)?a.probation[id]:null;
-  const rec=a?.devices?.[id]?.recovery_tier;
-  let inRec=false;
-  if(rec?.clean_hours&&this.w.has('device_pacing')){
-   const r=this.w.db.prepare('SELECT last_brake_at,brake_until FROM device_pacing WHERE device_id=?').get(id);
-   const ref=Math.max(r?.last_brake_at||0,r?.brake_until||0);
-   if(ref>0&&now-ref<rec.clean_hours*HOUR)inRec=true;
+  const a=this.pacer?.profile?.android,dev=a?.devices?.[id];
+  const base=dev?.hourly_cap||a?.rate?.per_hour||this.rules.profile_cap_per_pace;
+  const hours=Number(this.pacer?.profile?.post_brake_cap?.hours)||24,factor=Number(this.pacer?.profile?.post_brake_cap?.factor)||0.65;
+  if(dev&&this.w.has('device_pacing')){
+   const r=this.w.db.prepare('SELECT * FROM device_pacing WHERE device_id=?').get(id);
+   const hard=Math.max(r?.last_hard_brake_at||0,r?.last_brake_at||0);
+   const ref=r?.brake_class==='B'?hard:Math.max(hard,r?.brake_until||0);
+   if(hard>0&&now-ref<hours*HOUR)return Math.max(1,Math.round(base*factor));
   }
-  return (inRec?rec?.rate?.per_hour:null)||prob?.rate?.per_hour||a?.devices?.[id]?.rate?.per_hour||a?.rate?.per_hour||this.rules.profile_cap_per_pace;
+  return base;
  }
  // The phone's current service cap and the deep-link burst limit derived from it.
  limits(id,now=this.w.now()){const pace=this.pace(id),perHour=this.perHour(id,now);

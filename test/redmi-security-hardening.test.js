@@ -15,7 +15,7 @@ const AFTERNOON = localDay(Date.UTC(2026, 11, 12, 6)) + 14 * HOUR;
 const REDMI = 'android:7e9c701e';
 const WEB = 'web:xhs:default';
 
-test('Q1+Q6 Redmi speed.max clamps persisted pace 1.477 -> 1.0 and probation caps apply through Dec 17', (t) => {
+test('Q1+Q6 Redmi keeps flat pace=1, excludes search.posts, and applies flat 24h 0.65x post-Class-C cap', (t) => {
   const now = AFTERNOON;
   const store = new Store(':memory:', { now: () => now });
   t.after(() => store.close());
@@ -23,19 +23,21 @@ test('Q1+Q6 Redmi speed.max clamps persisted pace 1.477 -> 1.0 and probation cap
   store.register({ id: WEB, kind: 'web' });
   const pacer = new Pacer(store, loadProfile('human_v1'), { now: () => now, random: () => 0.5 });
 
-  // Simulate persisted accelerated pace from prior days
   pacer.row(REDMI, now);
-  store.db.prepare('UPDATE device_pacing SET pace=1.477, pace_since=? WHERE device_id=?').run(now - 3600e3, REDMI);
+  assert.equal(pacer.pace(REDMI, now), 1, 'pace is always fixed at 1');
+  assert.equal(pacer.excludes(REDMI, 'search.posts', now), true);
+  assert.equal(pacer.excludes(REDMI, 'profile.posts', now), false);
+  const steady = pacer.effectiveDailyCap(REDMI, now);
+  assert.equal(steady.tier, 'steady');
+  assert.ok(steady.cap >= 105 && steady.cap <= 130);
+  assert.equal(pacer.effectiveHourlyCap(REDMI, now), 20);
 
-  assert.equal(pacer.pace(REDMI, now), 1.0, 'persisted pace > speed.max must clamp immediately to 1.0');
-  // Simulate recent brake -> 48h recovery_tier (~80 [68,92], 18/h) applies
-  store.db.prepare('UPDATE device_pacing SET last_brake_at=?, brake_until=? WHERE device_id=?').run(now - 3600e3, now - 600e3, REDMI);
-  const set = pacer.settings(REDMI, now);
-  assert.equal(set.daily_cap, 80, '48h recovery_tier daily_cap (~80)');
-  assert.deepEqual(set.daily_cap_range, [68, 92]);
-  assert.equal(set.hourly_cap, 13, '48h recovery_tier hourly_cap');
-  assert.equal(set.rate.per_hour, 18);
-  assert.deepEqual(set.runs['profile.posts'].run, [2, 5]);
+  // Recent Class C brake -> 24h 0.65x post-Class-C cap
+  store.db.prepare("UPDATE device_pacing SET last_brake_at=?, last_hard_brake_at=?, brake_until=?, brake_class='C' WHERE device_id=?").run(now - 3600e3, now - 3600e3, now - 600e3, REDMI);
+  const rec = pacer.effectiveDailyCap(REDMI, now);
+  assert.equal(rec.tier, 'recovery');
+  assert.equal(rec.cap, Math.round(steady.cap * 0.65));
+  assert.equal(pacer.effectiveHourlyCap(REDMI, now), 13);
 });
 
 test('Q2 Web->Phone campaign stagger blocks phone campaign read for 45s after a web campaign attempt', (t) => {

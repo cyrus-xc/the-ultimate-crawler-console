@@ -11,7 +11,7 @@ const path = require('node:path');
 const { Store } = require('../service/store');
 const playbook = require('../tools/watcher/playbook');
 const reflection = require('../tools/watcher/reflection');
-const bp = require('../tools/watcher/behavior_planner');
+const { collectFleetShare, collectFaultedPlatforms, effectiveTargets } = require('../tools/watcher/common');
 const ck = require('../tools/watcher/checkup');
 
 const HOUR = 3600000;
@@ -156,81 +156,21 @@ test('a platform whose every device waits for verification leaves the split: XHS
   setFault(OPPO, { xiaohongshu: 'VERIFICATION_REQUIRED' });
 
   // Redmi still reads XHS, so only Douyin leaves the split.
-  assert.deepEqual(bp.collectFaultedPlatforms(store.db), ['douyin']);
-  const fleetShare = { excluded_platforms: ['douyin'], actual_24h: { core_total: 300, counts: { xiaohongshu: 224, douyin: 0, bili: 76 }, pct: { xiaohongshu: 74.7, douyin: 0, bili: 25.3 } } };
-  const xhs = bp.computeShareStatus('xiaohongshu', fleetShare);
-  assert.equal(xhs.target_pct, 80.8);
-  assert.notEqual(xhs.status, 'OVER_TARGET', 'XHS is not braked for Douyin being down');
-  assert.equal(bp.computeShareStatus('bili', fleetShare).target_pct, 19.2);
-  assert.equal(bp.computeShareStatus('douyin', fleetShare), null, 'excluded platform gets no share status');
-  // Pre-12-18 semantics at the same numbers: 74.7 vs 65 sat 0.3 pp from the brake; at 75.0 it braked.
-  assert.equal(bp.computeShareStatus('xiaohongshu', { actual_24h: { core_total: 300, counts: { xiaohongshu: 225, douyin: 0, bili: 75 }, pct: { xiaohongshu: 75, douyin: 0, bili: 25 } } }).status, 'INDEPENDENT_CEILING');
-  assert.notEqual(bp.computeShareStatus('xiaohongshu', { ...fleetShare, actual_24h: { core_total: 300, counts: { xiaohongshu: 225, douyin: 0, bili: 75 }, pct: {} } }).status, 'OVER_TARGET');
+  assert.deepEqual(collectFaultedPlatforms(store.db), ['douyin']);
+  assert.deepEqual(effectiveTargets(['douyin']), { xiaohongshu: 80.8, douyin: 0, bili: 19.2 });
 
   // All XHS devices down too -> XHS also excluded; quarantined counts as down.
   store.db.prepare('UPDATE devices SET quarantined=1 WHERE id=?').run(REDMI);
   setFault(XHS_WEB, { xiaohongshu: 'LOGIN_REQUIRED' });
-  assert.deepEqual(bp.collectFaultedPlatforms(store.db), ['douyin', 'xiaohongshu']);
-  assert.deepEqual(bp.effectiveTargets(['douyin', 'xiaohongshu']), { xiaohongshu: 0, douyin: 0, bili: 100 });
+  assert.deepEqual(collectFaultedPlatforms(store.db), ['douyin', 'xiaohongshu']);
+  assert.deepEqual(effectiveTargets(['douyin', 'xiaohongshu']), { xiaohongshu: 0, douyin: 0, bili: 100 });
 
   // Resume restores the 65/25/10 split automatically.
   store.db.prepare("UPDATE devices SET quarantined=0, faults='{}'").run();
-  assert.deepEqual(bp.collectFaultedPlatforms(store.db), []);
-  const fs2 = bp.collectFleetShare(store.db, Date.now());
+  assert.deepEqual(collectFaultedPlatforms(store.db), []);
+  const fs2 = collectFleetShare(store.db, Date.now());
   assert.deepEqual(fs2.excluded_platforms, []);
   assert.deepEqual(fs2.effective_target_pct, { xiaohongshu: 63, douyin: 22, bili: 15 });
-  store.close();
-});
-
-test('planDailyRhythm: Douyin verification wait renormalizes XHS target and the cap is not moderated; sleep hours come from pacing.json', async (t) => {
-  const dir = tmpDir(t, 'rhythm-');
-  const now = Date.parse('2026-12-18T20:00:00+08:00');
-  const store = new Store(':memory:', { now: () => now });
-  store.register({ id: REDMI, kind: 'android', serial: '7e9c701e', capabilities: [{ platform: 'xiaohongshu', operation: 'profile.posts' }] });
-  store.register({ id: XHS_WEB, kind: 'web', capabilities: [{ platform: 'xiaohongshu', operation: 'profile.posts' }] });
-  store.register({ id: DY_WEB, kind: 'web', capabilities: [{ platform: 'douyin', operation: 'profile.posts' }] });
-  store.register({ id: BILI_WEB, kind: 'web', capabilities: [{ platform: 'bili', operation: 'profile.posts' }] });
-  store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(JSON.stringify({ douyin: 'VERIFICATION_REQUIRED' }), DY_WEB);
-  let n = 0;
-  const attempt = (dev) => {
-    const i = ++n;
-    store.db.prepare('INSERT INTO requests(id,scope,key,hash,payload,state,created,updated,queued_at) VALUES (?,?,?,?,?,?,?,?,?)').run(`r${i}`, 'p', `k${i}`, `h${i}`, '{}', 'succeeded', now - HOUR, now - HOUR, now - HOUR);
-    store.db.prepare('INSERT INTO units(id,request_id,target,state) VALUES (?,?,?,?)').run(`u${i}`, `r${i}`, '{}', 'succeeded');
-    store.db.prepare('INSERT INTO attempts(id,unit_id,device_id,state,started,finished) VALUES (?,?,?,?,?,?)').run(`a${i}`, `u${i}`, dev, 'succeeded', now - HOUR, now - HOUR + 1000);
-  };
-  for (let i = 0; i < 12; i++) attempt(REDMI);
-  for (let i = 0; i < 12; i++) attempt(XHS_WEB);
-  for (let i = 0; i < 6; i++) attempt(BILI_WEB);   // XHS 80% / Bili 20%: old rule braked XHS (+15 pp)
-
-  const pacingCfg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'pacing.json'), 'utf8'));
-  const sleepMap = bp.phoneSleepHours(pacingCfg);
-  assert.deepEqual(sleepMap[REDMI], [5, 6, 7, 8, 9]);
-  assert.deepEqual(sleepMap[OPPO], [23, 0, 1, 2, 3, 4]);
-  const custom = bp.phoneSleepHours({ human_v1: { android: { sleep: { [REDMI]: ['01:00', '06:00'], [OPPO]: ['bad'] } } } });
-  assert.deepEqual(custom[REDMI], [1, 2, 3, 4, 5], 'pacing.json window wins');
-  assert.deepEqual(custom[OPPO], bp.PHONE_SLEEP_HOURS[OPPO], 'invalid window falls back');
-  assert.deepEqual(bp.phoneSleepHours(null), bp.PHONE_SLEEP_HOURS);
-
-  const bounds = bp.boundsForDevice(pacingCfg, XHS_WEB, null);
-  let payload = null;
-  const res = await bp.planDailyRhythm({
-    db: store.db, pacingCfg, now, deviceIds: [XHS_WEB, REDMI], outFile: path.join(dir, 'rhythm-plan.json'),
-    ask: async (_sys, usr) => {
-      payload = JSON.parse(usr);
-      return JSON.stringify({
-        [XHS_WEB]: { daily_cap: bounds.daily_max, peak_hours: [10, 16], quiet_hours: [4], burst_style: 'medium_casual', gap_multiplier: 1.0, friction_prebrake: false, reason: 'clean' },
-        [REDMI]: { daily_cap: 120, peak_hours: [12, 21], quiet_hours: [15], burst_style: 'medium_casual', gap_multiplier: 1.0, friction_prebrake: false, reason: 'clean' },
-      });
-    },
-  });
-  assert.deepEqual(payload.fleet_share.excluded_platforms, ['douyin']);
-  const xhsDev = payload.devices.find((d) => d.device_id === XHS_WEB);
-  assert.equal(xhsDev.share_status.target_pct, 80.8);
-  assert.equal(xhsDev.share_status.status, 'INDEPENDENT_CEILING');
-  const redmiDev = payload.devices.find((d) => d.device_id === REDMI);
-  assert.deepEqual(redmiDev.sleep_hours, sleepMap[REDMI]);
-  const xhsPlan = res.planned.find((p) => p.device_id === XHS_WEB);
-  assert.equal(xhsPlan.daily_cap, bounds.daily_max, 'no OVER_TARGET moderation while Douyin waits for a human');
   store.close();
 });
 

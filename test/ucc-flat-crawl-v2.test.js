@@ -16,7 +16,6 @@ const { Watcher, explainAlert } = require('../tools/watcher/watcher');
 const { gather } = require('../tools/watcher/checkup');
 const { TIMERS, JOBS } = require('../tools/watcher/checkup_units');
 const { meaningOf } = require('../tools/watcher/facts');
-const bp = require('../tools/watcher/behavior_planner');
 const { PLAYBOOKS, PlaybookExecutor, FIRST_CHECK, LAST_CHECK } = require('../tools/brain/playbooks');
 const { assertSafeModalDismiss, assertServiceCall } = require('../tools/brain/red_lines');
 const { openEpisodes } = require('../tools/brain/episodes');
@@ -58,9 +57,8 @@ test('Req 1: pure crawl fleet excised posting/personas/social artifacts and keep
   assert.equal(actCfg.mode, 'pure_crawl');
   assert.deepEqual(actCfg.devices, {});
 
-  // Persona names & posting copy stripped from behavior_planner
-  const bpSrc = fs.readFileSync(path.join(ROOT, 'tools/watcher/behavior_planner.js'), 'utf8');
-  assert.doesNotMatch(bpSrc, /阿杰|小满|林夏|follow\/DM\/post/);
+  // behavior_planner.js retired cleanly in Package 3A
+  assert.equal(fs.existsSync(path.join(ROOT, 'tools/watcher/behavior_planner.js')), false);
 
   const store = new Store(':memory:');
   t.after(() => store.close());
@@ -153,21 +151,7 @@ test('Req 3: independent safe ceilings, reclaimed Douyin reserve, no OVER_TARGET
   assert.deepEqual(prof.web.sleep[WEB_XHS], ['02:00', '06:30']);
   assert.deepEqual(prof.android.sleep[REDMI], ['05:00', '10:00']);
 
-  // No relative-share OVER_TARGET throttling in behavior_planner when XHS pauses
-  const share = {
-    actual_24h: { core_total: 200, counts: { xiaohongshu: 20, douyin: 110, bili: 70 }, pct: { xiaohongshu: 10, douyin: 55, bili: 35 } },
-    actual_7d: { core_total: 1000, counts: { xiaohongshu: 300, douyin: 400, bili: 300 }, pct: { xiaohongshu: 30, douyin: 40, bili: 30 } },
-  };
-  const dyStatus = bp.computeShareStatus('douyin', share);
-  assert.notEqual(dyStatus.status, 'OVER_TARGET');
-  const dyPlan = bp.parseBehaviorAnswer(
-    JSON.stringify({ daily_cap: 145, peak_hours: [10, 14, 20], quiet_hours: [3, 4], burst_style: 'short_snappy', gap_multiplier: 0.95, friction_prebrake: false, reason: 'healthy independent ceiling' }),
-    { daily_min: 125, daily_max: 145 },
-    { shareStatus: dyStatus }
-  );
-  assert.equal(dyPlan.daily_cap, 145, 'healthy Douyin lane is NOT throttled when XHS pauses');
-  assert.equal(dyPlan.burst_style, 'short_snappy');
-
+  // Independent per-platform safe ceilings (behavior_planner retired in Package 3A)
   // 3-Class Safety Brake tests
   let now = Date.parse('2026-12-26T14:00:00+08:00');
   const store = new Store(':memory:', { now: () => now });
@@ -268,8 +252,8 @@ test('Req 4: Campaign Express Preemption bypasses break_until + gets +4/h burst,
   // +4/h hourly burst headroom for campaign when normal hourly cap is full
   const hCap = pacer.effectiveHourlyCap(WEB_XHS, now);
   const times = Array.from({ length: hCap }, (_, i) => now - (i + 1) * 1000);
-  store.db.prepare('UPDATE device_pacing SET break_until=0,next_at=0,hour_times=?,rate_times=? WHERE device_id=?')
-    .run(JSON.stringify(times), JSON.stringify(times), WEB_XHS);
+  store.db.prepare('UPDATE device_pacing SET break_until=0,next_at=0,hour_times=? WHERE device_id=?')
+    .run(JSON.stringify(times), WEB_XHS);
   assert.equal(pacer.state(WEB_XHS, now, { priority: 'normal' }).state, 'hourly_cap');
   assert.equal(pacer.state(WEB_XHS, now, { priority: 'campaign' }).state, 'ready', 'campaign gets +4/h hourly burst headroom');
   assert.equal(pacer.hourly(WEB_XHS, now, { priority: 'campaign' }).remaining, 4);
@@ -516,20 +500,6 @@ test('Adversarial QA Fixes 1-6: canary endpoint + Tier-0 trigger, campaign coold
     capabilities: [{ platform: 'bili', operation: 'profile.posts' }],
   });
 
-  // Fix 6e: Real anti-correlated intra-day cool-off blocks between Redmi & OPPO
-  const fullProf = loadProfile('human_v1');
-  const rotPacer = new Pacer(store, fullProf, { now: () => now, random: () => 0.5 });
-  const oppoUse = rotPacer.usage(OPPO, now);
-  const redmiUse = rotPacer.usage(REDMI, now);
-  assert.ok(oppoUse?.blocks?.length > 0 && redmiUse?.blocks?.length > 0);
-  assert.equal(redmiUse.anti_correlated_with, OPPO);
-  // Every Redmi block falls inside an OPPO cool-off gap (zero overlap with OPPO active blocks during shared wake span)
-  for (const [rf, rt] of redmiUse.blocks) {
-    for (const [of_, ot] of oppoUse.blocks) {
-      const overlap = Math.min(rt, ot) - Math.max(rf, of_);
-      assert.ok(overlap <= 0, `Redmi [${rf},${rt}] should not overlap OPPO [${of_},${ot}]`);
-    }
-  }
 
   // Test pacer without sleep/usage blocks for deterministic scheduling checks
   const prof = loadProfile('human_v1');

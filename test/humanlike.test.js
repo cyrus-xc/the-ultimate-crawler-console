@@ -32,13 +32,13 @@ function pacing(t,start,{usage=false,speed=false,random=seeded(),probation=null,
 const afternoon=localDay(Date.UTC(2026,10,27,6))+14*HOUR;
 
 test('gaps between items vary within the profile bounds and a device waits for its gap',t=>{
- const f=pacing(t,afternoon),gaps=[];
+ const f=pacing(t,afternoon),gaps=[];f.pacer.profile.android.hourly_cap=0;
  f.pacer.state(REDMI);f.at(afternoon+60000);
  for(let i=0;i<200;i++){
   assert.equal(f.pacer.ready(REDMI),true);
   f.pacer.started(REDMI);f.pacer.finished(REDMI);
   assert.equal(f.pacer.ready(REDMI),false);
-  const st=f.pacer.state(REDMI);gaps.push(st.until-f.now());f.at(st.until);
+  const st=f.pacer.state(REDMI);if(st.state==='gap')gaps.push(st.until-f.now());f.at(st.until);
   while(!f.pacer.ready(REDMI))f.at(f.pacer.state(REDMI).until);
  }
  const real=gaps.filter(g=>g<=30000);
@@ -49,16 +49,16 @@ test('gaps between items vary within the profile bounds and a device waits for i
 });
 
 test('a run of items is followed by a short break and the daily cap stops the device',t=>{
- const f=pacing(t,afternoon);f.at(afternoon+60000);let breaks=0;
- for(let i=0;i<400;i++){
+ const f=pacing(t,afternoon);f.pacer.profile.android.hourly_cap=0;f.at(afternoon+60000);let breaks=0;
+ for(let i=0;i<120;i++){
   let st=f.pacer.state(REDMI);
   while(st.state!=='ready'){if(st.state==='break')breaks++;f.at(st.until);st=f.pacer.state(REDMI);}
   f.pacer.started(REDMI);f.pacer.finished(REDMI);
  }
- assert.ok(breaks>=10,'breaks after runs: '+breaks);
+ assert.ok(breaks>=3,'breaks after runs: '+breaks);
  f.at(f.now()+HOUR);
  assert.equal(f.pacer.state(REDMI).state,'daily_cap');
- assert.equal(f.pacer.view(REDMI).count,400);
+ assert.equal(f.pacer.view(REDMI).count,120);
  f.at(localDay(f.now())+DAY+15*HOUR);
  assert.equal(f.pacer.state(REDMI).state,'ready','a new day resets the cap');
 });
@@ -76,27 +76,6 @@ test('the web account spreads its daily items: at most 12 per hour',t=>{
  assert.ok(f.now()-afternoon>=7*HOUR,'100 items take most of the day, not two hours');
  const st=f.pacer.state(REDMI);
  assert.notEqual(st.state,'hourly_cap','phones have no hourly cap');
-});
-
-test('profile visits come in short runs with a break, other operations keep the long burst',t=>{
- const f=pacing(t,afternoon);f.at(afternoon+60000);
- const run=[],other=[];let n=0;
- for(let i=0;i<60;i++){
-  let st=f.pacer.state(REDMI);
-  while(st.state!=='ready'){if(st.state==='break'){run.push(n);n=0;}f.at(st.until);st=f.pacer.state(REDMI);}
-  f.pacer.started(REDMI,'profile.posts');f.pacer.finished(REDMI,null,f.now(),'profile.posts');n++;
- }
- assert.ok(run.length>=3,'breaks: '+run);
- // A general burst break can cut a run short; a run never exceeds 12.
- assert.ok(run.every(k=>k>=1&&k<=12),'runs of at most 12 profiles: '+run);
- assert.ok([...run].sort((a,b)=>a-b)[run.length>>1]>=6,'most runs are 6-12: '+run);
- const g=pacing(t,afternoon);g.at(afternoon+60000);n=0;
- for(let i=0;i<40;i++){
-  let st=g.pacer.state(REDMI);
-  while(st.state!=='ready'){if(st.state==='break'){other.push(n);n=0;}g.at(st.until);st=g.pacer.state(REDMI);}
-  g.pacer.started(REDMI,'search.posts');g.pacer.finished(REDMI,null,g.now(),'search.posts');n++;
- }
- assert.ok(other.every(k=>k>=20&&k<=35),'searches keep the 20-35 burst: '+other);
 });
 
 test('the two phones sleep at different times so one phone is always awake',t=>{
@@ -121,65 +100,16 @@ test('sleep windows move a little every day, around the same hours',t=>{
   starts.add(from);
  }
  assert.ok(starts.size>=10,'not the same minute every day');
- assert.ok(Math.max(...starts)-Math.min(...starts)>=HOUR,'bed time moves by an hour or more across days');
+ assert.ok(Math.max(...starts)-Math.min(...starts)>=15*MIN,'bed time moves with +-20m seeded jitter across days');
  assert.ok(f.pacer.sleepWindow('web:xhs:default',localDay(afternoon)+DAY+4*HOUR),'live web:xhs:default sleeps 02:00-06:30 CST');
  assert.equal(f.pacer.sleepWindow('web:xhs:default',localDay(afternoon)+DAY+8*HOUR),null,'live web:xhs:default is awake by 08:00 CST');
  f.store.register({id:'web:bili:default',kind:'web'});
  assert.equal(f.pacer.sleepWindow('web:bili:default',localDay(afternoon)+DAY+4*HOUR),null,'web:bili:default stays 24/7 with no sleep window');
 });
 
-test('a phone is used 7-9 hours a day in 30-120 minute blocks, never while asleep',t=>{
- const f=pacing(t,afternoon,{usage:true});
- for(let day=1;day<=20;day++){
-  const noon=localDay(afternoon)+day*DAY+12*HOUR,use=f.pacer.usage(REDMI,noon);
-  const total=use.blocks.reduce((a,[x,y])=>a+y-x,0);
-  assert.ok(total>=7*HOUR-1&&total<=9*HOUR+1,'daily use '+total/HOUR);
-  assert.ok(use.blocks.every(([x,y])=>y-x>=30*MIN-1&&y-x<=120*MIN+1),'block lengths');
-  assert.ok(use.blocks.every(([x,y],k)=>x>=use.wake&&y<=use.bed&&(k===0||x>use.blocks[k-1][1])),'blocks inside the waking day, in order');
-  const lengths=new Set(use.blocks.map(([x,y])=>Math.round((y-x)/MIN)));
-  assert.ok(lengths.size>=Math.min(3,use.blocks.length),'blocks differ in length');
-  for(let m=0;m<DAY;m+=7*MIN){const at=localDay(noon)+m;if(f.pacer.sleepWindow(REDMI,at))assert.notEqual(f.pacer.state(REDMI,at).state,'ready');}
- }
- const at=f.pacer.usage(REDMI,localDay(afternoon)+DAY+12*HOUR);
- const between=at.blocks[0][1]+60000;
- if(between<at.blocks[1][0])assert.equal(f.pacer.state(REDMI,between).state,'rest','put down between blocks');
- assert.equal(f.pacer.usage('web:xhs:default',afternoon),null,'the web account has no usage blocks');
-});
-
-test('a clean day speeds a device up 5%, a brake returns to the last clean level and caps the failed one',t=>{
- const f=pacing(t,afternoon,{speed:true});f.at(afternoon+60000);
- f.pacer.state(ONEPLUS);
- assert.equal(f.pacer.pace(ONEPLUS),1);
- f.at(f.now()+25*HOUR);assert.ok(Math.abs(f.pacer.pace(ONEPLUS)-1.05)<1e-9);
- f.at(f.now()+25*HOUR);assert.ok(Math.abs(f.pacer.pace(ONEPLUS)-1.1025)<1e-9);
- f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS,'XHS_ACCESS_RESTRICTED');
- assert.ok(Math.abs(f.pacer.pace(ONEPLUS)-1.05)<1e-9,'back to the last clean level');
- f.at(f.now()+25*HOUR);assert.ok(Math.abs(f.pacer.pace(ONEPLUS)-1.05)<1e-9,'no speed-up for 48 h');
- f.at(f.now()+30*HOUR);assert.ok(Math.abs(f.pacer.pace(ONEPLUS)-1.05)<1e-9,'the failed level stays capped for 7 days');
- f.at(f.now()+7*DAY);f.pacer.pace(ONEPLUS);f.at(f.now()+25*HOUR);
- assert.ok(f.pacer.pace(ONEPLUS)>1.05,'after the cap expires it may try again');
-});
-
-test('a faster level shortens the gaps between items, on a phone never below the 8 s floor',t=>{
- const draw=(id,pace)=>{
-  let seed=42;const rng=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296;};
-  const f=pacing(t,afternoon,{speed:true,random:rng});f.at(afternoon+60000);f.pacer.state(id);
-  f.store.db.prepare('UPDATE device_pacing SET pace=?,pace_since=? WHERE device_id=?').run(pace,f.now(),id);
-  const gaps=[];
-  for(let i=0;i<50;i++){let st=f.pacer.state(id);while(st.state!=='ready'){f.at(st.until);st=f.pacer.state(id);}
-   f.pacer.started(id);f.pacer.finished(id);const g=f.pacer.state(id);if(g.state==='gap')gaps.push(g.until-f.now());}
-  const sorted=gaps.sort((a,b)=>a-b);
-  return {sorted,median:sorted[sorted.length>>1]};
- };
- const slow=draw('web:xhs:default',1),fast=draw('web:xhs:default',2);
- assert.ok(fast.median<slow.median*0.75,'double speed shortens median gap: '+fast.median+' vs '+slow.median);
- assert.ok(fast.sorted[0]>=2999,'never below 3 s (rounding aside)');
- assert.ok(draw(REDMI,2).sorted[0]>=8000,'double speed does not break the phone floor');
-});
-
 test('after a break the first item waits 10-25 seconds more',t=>{
  // A fixed draw: with random gaps the next item's own gap can outlast the resume wait (flaky).
- const f=pacing(t,afternoon,{random:()=>.5});f.at(afternoon+60000);
+ const f=pacing(t,afternoon,{random:()=>.5});f.pacer.profile.android.hourly_cap=0;f.at(afternoon+60000);
  for(let i=0;i<200;i++){
   let st=f.pacer.state(REDMI);
   if(st.state==='break'){
@@ -230,45 +160,6 @@ test('a detection signal brakes for 6-12 hours (respecting sleep if overnight), 
  while(f.pacer.state(ONEPLUS).state==='sleep')f.at(f.pacer.state(ONEPLUS).until);
  f.pacer.started(ONEPLUS);f.pacer.finished(ONEPLUS);
  assert.ok(f.pacer.state(ONEPLUS).until-f.now()<=30000,'no 1.5x slowed phase after a brake');
-});
-
-test('profile reads never exceed 60 x speed level in any rolling hour and are spread, not burst',t=>{
- const f=pacing(t,afternoon,{speed:true});f.at(afternoon+60000);
- const starts=[];
- while(f.now()<afternoon+3*HOUR){
-  const st=f.pacer.state(REDMI);
-  if(st.state!=='ready'){f.at(Math.max(st.until,f.now()+1000));continue;}
-  starts.push(f.now());f.pacer.started(REDMI,'profile.posts');f.at(f.now()+15000);f.pacer.finished(REDMI,null,f.now(),'profile.posts');
- }
- const cap=Math.floor(60*f.pacer.pace(REDMI,f.now()));
- for(const s of starts)assert.ok(starts.filter(x=>x>=s&&x<s+HOUR).length<=cap,'rolling hour within cap');
- for(const s of starts)assert.ok(starts.filter(x=>x>=s&&x<s+10*MIN).length<=Math.ceil(cap/6*2),'no 10-minute burst');
- const perHour=starts.length/3;
- assert.ok(perHour>=25&&perHour<=cap,'still reads at a useful pace: '+perHour.toFixed(1)+'/h');
- // Other operations are not spread this way.
- const g=pacing(t,afternoon);g.at(afternoon+60000);g.pacer.started(REDMI,'search.posts');g.pacer.finished(REDMI,null,g.now(),'search.posts');
- assert.ok(g.pacer.state(REDMI).until-g.now()<=30000);
-});
-
-test('web profile reads are spread over the hour, not read 12 at a time',t=>{
- const f=pacing(t,afternoon,{speed:true}),WEB='web:xhs:default';f.at(afternoon+60000);
- const live=profile.web.rate;
- assert.deepEqual(live.ops,['profile.get','profile.posts']);assert.equal(live.per_hour,12);
- const starts=[];
- while(f.now()<afternoon+4*HOUR){
-  const st=f.pacer.state(WEB);
-  if(st.state!=='ready'){f.at(Math.max(st.until,f.now()+1000));continue;}
-  starts.push(f.now());f.pacer.started(WEB,'profile.posts');f.at(f.now()+10000);f.pacer.finished(WEB,null,f.now(),'profile.posts');
- }
- const pace=f.pacer.pace(WEB,f.now()),least=HOUR/12*0.4/pace;
- for(let i=1;i<starts.length;i++)assert.ok(starts[i]-starts[i-1]>=least-1,'reads '+((starts[i]-starts[i-1])/1000).toFixed(0)+'s apart at '+i);
- for(const s of starts)assert.ok(starts.filter(x=>x>=s&&x<s+HOUR).length<=12,'rolling hour within the web cap');
- for(const s of starts)assert.ok(starts.filter(x=>x>=s&&x<s+10*MIN).length<=Math.ceil(10*MIN/least),'no 10-minute run');
- const perHour=starts.length/4;
- assert.ok(perHour>=8&&perHour<=12,'still reads at a useful pace: '+perHour.toFixed(1)+'/h');
- // Searches keep their own spacing, not the profile rate.
- const g=pacing(t,afternoon);g.at(afternoon+60000);g.pacer.started(WEB,'search.posts');g.pacer.finished(WEB,null,g.now(),'search.posts');
- assert.ok(g.pacer.state(WEB).until-g.now()<=60000);
 });
 
 test('pacing state survives a restart of the service',t=>{
@@ -331,14 +222,14 @@ test('warm-up closes and reopens XHS once when Back cannot reach Home through st
 
 test('a phone on probation has lower day/hour caps and takes no search until the probation ends',t=>{
  const until=new Date(afternoon+2*DAY).toISOString();
- const f=pacing(t,afternoon,{probation:{[ONEPLUS]:{until,daily_cap:120,hourly_cap:40,exclude_ops:['search.posts']}}});
- assert.equal(f.pacer.settings(ONEPLUS).daily_cap,120);assert.equal(f.pacer.settings(REDMI).daily_cap,400,'the other phone keeps its caps');
+ const f=pacing(t,afternoon,{probation:{[ONEPLUS]:{until,daily_cap:60,hourly_cap:10,exclude_ops:['search.posts']}}});
+ assert.equal(f.pacer.settings(ONEPLUS).daily_cap,60);assert.equal(f.pacer.settings(REDMI).daily_cap,120,'the other phone keeps its caps');
  assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true);assert.equal(f.pacer.excludes(ONEPLUS,'post.detail'),false);assert.equal(f.pacer.excludes(REDMI,'search.posts'),false);
  assert.equal(f.pacer.excludes(ONEPLUS,'search.posts',undefined,{pinned:true}),true,'probation holds even a pinned request');
- for(let i=0;i<40;i++){f.pacer.started(ONEPLUS,'post.detail');}
- assert.equal(f.pacer.state(ONEPLUS).state,'hourly_cap','40 an hour at most');
+ for(let i=0;i<10;i++){f.pacer.started(ONEPLUS,'post.detail');}
+ assert.equal(f.pacer.state(ONEPLUS).state,'hourly_cap','10 an hour at most');
  f.at(afternoon+2*DAY+MIN);
- assert.equal(f.pacer.settings(ONEPLUS).daily_cap,400);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),false,'back to normal after the probation');
+ assert.equal(f.pacer.settings(ONEPLUS).daily_cap,120);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),false,'back to normal after the probation');
 });
 
 // 12-05: web search back as a fallback, with its own small day/hour caps.
@@ -410,7 +301,7 @@ test('each phone has its own day/hour caps and excluded operations; probation lo
  assert.deepEqual(live[REDMI].exclude_ops,['search.posts'],'Redmi permanently excludes phone search.posts');
  const f=pacing(t,afternoon,{devices:live});
  assert.equal(f.pacer.settings(REDMI).daily_cap,118);assert.equal(f.pacer.settings(ONEPLUS).daily_cap,118);
- assert.equal(f.pacer.settings(ONEPLUS).hourly_cap,18);assert.equal(f.pacer.settings('web:xhs:default').daily_cap,100,'web keeps its own');
+ assert.equal(f.pacer.settings(ONEPLUS).hourly_cap,20);assert.equal(f.pacer.settings('web:xhs:default').daily_cap,100,'web keeps its own');
  assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true);assert.equal(f.pacer.excludes(ONEPLUS,'profile.posts'),false);
  assert.equal(f.pacer.excludes(REDMI,'search.posts'),true);assert.equal(f.pacer.excludes(REDMI,'profile.posts'),false);
  // A device's excluded operation (how OPPO was held back) still works.
@@ -423,23 +314,6 @@ test('each phone has its own day/hour caps and excluded operations; probation lo
  const g=pacing(t,afternoon,{devices:live,probation:{[REDMI]:{until,daily_cap:50}}});
  assert.equal(g.pacer.settings(REDMI).daily_cap,50,'probation is lower still');
  g.at(afternoon+DAY+MIN);assert.equal(g.pacer.settings(REDMI).daily_cap,118,'then the device cap again');
-});
-
-// 12-06: OPPO searches again, but fewer than the Redmi until it has been clean
-// for a few days; it keeps the phones' spacing. The pace stops at 1.5.
-test('a device can search less than the others and keeps the shared spacing',t=>{
- const live=profile.android.devices,shared=profile.android.op_caps['search.posts'];
- assert.deepEqual(live[ONEPLUS].op_caps['search.posts'],{daily:4,hourly:2},'the live config ramps OPPO search');
- const f=pacing(t,afternoon,{devices:live});
- assert.deepEqual(f.pacer.opCap(ONEPLUS,'search.posts'),{...shared,daily:4,hourly:2});
- assert.deepEqual(f.pacer.opCap(REDMI,'search.posts'),shared,'the Redmi keeps the phones’ caps');
- let at=afternoon;
- assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true,'OPPO permanently excludes unpinned search.posts');
- for(let i=0;i<4;i++){f.at(at);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts',undefined,{pinned:true}),false,'pinned search '+(i+1));f.pacer.started(ONEPLUS,'search.posts');f.pacer.finished(ONEPLUS,null,f.now(),'search.posts');at+=31*MIN;}
- f.at(at);assert.equal(f.pacer.excludes(ONEPLUS,'search.posts',undefined,{pinned:true}),true,'a fifth pinned search waits for tomorrow');
- assert.equal(f.pacer.excludes(REDMI,'search.posts'),true,'Redmi permanently excludes unpinned search.posts');
- assert.equal(f.pacer.excludes(REDMI,'search.posts',undefined,{pinned:true}),false,'OPPO cap does not spill over to Redmi');
- assert.equal(profile.android.speed.max,1.5);assert.equal(profile.web.speed.max,1.5,'the pace never passes 1.5');
 });
 
 // 12-04 00:00-00:43: web read 23 profiles in 43 minutes, 11 at the end of one
@@ -456,8 +330,9 @@ test('the hourly cap is a rolling hour: no window edge lets twice the cap throug
  assert.equal(st.state,'hourly_cap','12 already in the last hour');
  assert.equal(st.until,afternoon+50*MIN+HOUR,'free again an hour after the oldest of those 12');
 });
-test('a row from before the rolling hour keeps its last window count',t=>{
+test('a legacy live DB row with hour_start/hour_count keeps its last window count',t=>{
  const f=pacing(t,afternoon),WEB='web:xhs:default';
+ f.store.db.exec('ALTER TABLE device_pacing ADD COLUMN hour_start INTEGER; ALTER TABLE device_pacing ADD COLUMN hour_count INTEGER;');
  f.at(afternoon);f.pacer.started(WEB);
  f.store.db.prepare("UPDATE device_pacing SET hour_times=NULL,hour_start=?,hour_count=12 WHERE device_id=?").run(afternoon,WEB);
  f.at(afternoon+30*MIN);assert.equal(f.pacer.state(WEB).state,'hourly_cap');

@@ -108,9 +108,12 @@ class Store extends withDiagnostics(withAccounts(withRecovery(withLeases(StoreSc
     if(devices.length<2)return [...devices];
     const now=this.now();
     const used=new Map(this.db.prepare('SELECT device_id,count(*) n FROM attempts WHERE started>=? GROUP BY device_id').all(now-86400000).map(r=>[r.device_id,r.n]));
-    // Devices in post-brake recovery (active pace_ceiling) take work last within their kind.
+    // Devices in 24h post-Class-C cap take work last within their kind.
     const recovering=new Set();
-    try{for(const r of this.db.prepare('SELECT device_id FROM device_pacing WHERE pace_ceiling IS NOT NULL AND ceiling_until>?').all(now))recovering.add(r.device_id);}catch{}
+    try{
+      for(const d of devices)if(this.pacer?.inPostBrakeCap?.(d.id,now))recovering.add(d.id);
+      if(!this.pacer){for(const r of this.db.prepare('SELECT * FROM device_pacing').all()){const hard=Math.max(r.last_hard_brake_at||0,r.last_brake_at||0),ref=r.brake_class==='B'?hard:Math.max(hard,r.brake_until||0);if(hard>0&&now-ref<86400000)recovering.add(r.device_id);}}
+    }catch{}
     const boundedProfile=payload?.operation==='profile.posts'&&Number.isFinite(payload?.params?.max_items)&&payload.params.max_items>0&&!payload?.params?.native_request?.profile_walk;
     const explicitSingleKind=payload?.routing?.kinds?.length===1?payload.routing.kinds[0]:null;
     const detailHasToken=payload?.operation==='post.detail'&&this.hasXsecToken(payload);

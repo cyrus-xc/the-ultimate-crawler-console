@@ -42,9 +42,8 @@ test('Both Android phones configure reserve campaign=10, normal=20 (kept: 0/10/3
   }
   // Existing safety controls preserved intact
   assert.deepEqual(profile.android.devices[REDMI].exclude_ops, ['search.posts']);
-  assert.deepEqual(profile.android.probation[REDMI].exclude_ops, ['search.posts']);
-  assert.deepEqual(profile.android.probation[OPPO].exclude_ops, ['search.posts']);
-  assert.equal(profile.android.probation[OPPO].until, '2026-12-23T05:00:00+08:00');
+  assert.deepEqual(profile.android.devices[OPPO].exclude_ops, ['search.posts']);
+  assert.deepEqual(profile.post_brake_cap, { hours: 24, factor: 0.65 });
   assert.deepEqual(profile.android.sleep[OPPO], ['23:30', '04:30']);
   assert.deepEqual(profile.android.sleep[REDMI], ['05:00', '10:00']);
   assert.equal(profile.android.phone_cross_stagger_s, 30);

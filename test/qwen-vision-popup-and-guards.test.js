@@ -8,7 +8,6 @@ const { Store } = require('../service/store');
 const { XhsNavigation } = require('../adapters/xhs-phone/navigation');
 const { normalizeEpochMs, envelope } = require('../adapters/xhs-phone/projection');
 const vt = require('../tools/watcher/vision_triage');
-const bp = require('../tools/watcher/behavior_planner');
 const operator = require('../tools/watcher/operator');
 
 const mkNode = (text, extra = {}) => ({
@@ -160,39 +159,6 @@ test('3b. no tap by a model answer on risk wording, on a screen that cannot be r
   assert.ok(vt.isSafeDismissLabel("Don't show again.") && vt.isSafeDismissLabel('以后再说'));
 });
 
-test('5. behavior_planner excludes item-scope INVALID_BUDGET from anti-bot friction and blocks hallucinated error codes', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-test-'));
-  const store = new Store(path.join(dir, 'q.db'));
-  const now = Date.now();
-  store.db.prepare("INSERT INTO devices(id,kind,capabilities,health) VALUES('web:xhs:default','web','[]','ready')").run();
-  store.db.prepare("INSERT INTO requests(id,scope,key,hash,payload,state,created,updated,queued_at) VALUES('r1','s','k1','h','{\"platform\":\"xiaohongshu\",\"operation\":\"profile.posts\"}','failed',?,?,?)").run(now - 60000, now - 60000, now - 60000);
-  store.db.prepare("INSERT INTO units(id,request_id,target,state) VALUES('u1','r1','{}','failed')").run();
-  store.db.prepare("INSERT INTO attempts(id,unit_id,device_id,state,started,finished,error) VALUES('a1','u1','web:xhs:default','failed',?,?,?)").run(now - 50000, now - 49000, JSON.stringify({ code: 'INVALID_BUDGET', scope: 'item' }));
-  store.db.prepare("INSERT INTO attempts(id,unit_id,device_id,state,started,finished,error) VALUES('a2','u1','web:xhs:default','failed',?,?,?)").run(now - 40000, now - 39000, JSON.stringify({ code: 'INVALID_BUDGET', scope: 'item' }));
-  const tel = bp.collectDeviceTelemetry(store.db, 'web:xhs:default', now);
-  assert.equal(tel.friction_24h, 0);
-  assert.equal(tel.non_antibot_errors_24h, 2);
-  assert.equal(tel.non_antibot_codes[0].code, 'INVALID_BUDGET');
-
-  const plan = bp.parseBehaviorAnswer(
-    JSON.stringify({
-      daily_cap: 148,
-      peak_hours: [10, 15],
-      quiet_hours: [12, 17],
-      burst_style: 'cautious_slow',
-      gap_multiplier: 1.25,
-      friction_prebrake: true,
-      reason: 'Mitigate CRAWLER_ACCESS_UNAVAILABLE errors.',
-    }),
-    { daily_min: 142, daily_max: 176 },
-    { frictionCount: 0, yesterdayCount: 160, hoursSinceBrake: null, allowedCodes: new Set() },
-  );
-  assert.equal(plan.friction_prebrake, false);
-  assert.ok(!plan.reason.includes('CRAWLER_ACCESS_UNAVAILABLE'));
-  store.close();
-  fs.rmSync(dir, { recursive: true, force: true });
-});
-
 test('6. operator.js enforces code_change on chronic internal adapter failures (>=3x/14d)', () => {
   const facts = {
     failure: 'OBSERVER_DETACHED',
@@ -221,53 +187,6 @@ test('7. projection.js normalizes 10-digit phone seconds to 13-digit ms and reje
   }, 'profile.posts', { user_id: 'u1' });
   assert.equal(env.data.raw.feeds[0].noteCard.time, 1765000000000);
   assert.equal(env.data.native_list_observations[noteId].create_time, 1765000000);
-});
-
-test('behavior_planner strips phone sleep_hours from quiet/peak and deconflicts Redmi vs OPPO peak_hours', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-deconflict-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const planFile = path.join(dir, 'rhythm-plan.json');
-  const now = Date.parse('2026-12-18T00:05:00+08:00');
-  const store = new Store(':memory:', { now: () => now, leaseMs: 30000 });
-  t.after(() => store.close());
-  for (const id of ['android:7e9c701e', 'android:c7dee0b3']) {
-    store.register({ id, kind: 'android', serial: id, capabilities: [{ platform: 'xiaohongshu', operation: 'profile.posts' }] });
-  }
-  const pacingCfg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'pacing.json'), 'utf8'));
-  const res = await bp.planDailyRhythm({
-    db: store.db, pacingCfg, outFile: planFile,
-    deviceIds: ['android:7e9c701e', 'android:c7dee0b3'], now, force: true,
-    ask: async () => JSON.stringify({
-      'android:7e9c701e': {
-        daily_cap: 125, peak_hours: [12, 13, 21, 22], quiet_hours: [5, 6, 7, 8, 9],
-        burst_style: 'medium_casual', gap_multiplier: 1.05, friction_prebrake: false,
-        reason: 'Redmi schedule',
-      },
-      'android:c7dee0b3': {
-        daily_cap: 72, peak_hours: [8, 9, 12, 13], quiet_hours: [0, 1, 2, 3, 4],
-        burst_style: 'cautious_slow', gap_multiplier: 1.2, friction_prebrake: false,
-        reason: 'OPPO schedule',
-      },
-    }),
-  });
-  assert.equal(res.planned.length, 2);
-  const saved = JSON.parse(fs.readFileSync(planFile, 'utf8')).devices;
-  const redmi = saved['android:7e9c701e'];
-  const oppo = saved['android:c7dee0b3'];
-  // Neither phone has sleep hours in quiet_hours or peak_hours
-  for (const h of [5, 6, 7, 8, 9]) {
-    assert.ok(!redmi.quiet_hours.includes(h), `Redmi quiet_hours must exclude sleep hour ${h}`);
-    assert.ok(!redmi.peak_hours.includes(h), `Redmi peak_hours must exclude sleep hour ${h}`);
-  }
-  assert.ok(redmi.quiet_hours.length >= 2, 'Redmi must still get >=2 waking dip quiet_hours');
-  for (const h of [23, 0, 1, 2, 3, 4]) {
-    assert.ok(!oppo.quiet_hours.includes(h), `OPPO quiet_hours must exclude sleep hour ${h}`);
-    assert.ok(!oppo.peak_hours.includes(h), `OPPO peak_hours must exclude sleep hour ${h}`);
-  }
-  assert.ok(oppo.quiet_hours.length >= 2, 'OPPO must still get >=2 waking dip quiet_hours');
-  // ZERO overlap between Redmi and OPPO peak_hours
-  const overlap = oppo.peak_hours.filter(h => redmi.peak_hours.includes(h));
-  assert.deepEqual(overlap, [], `Redmi and OPPO peak_hours must not collide, got overlap ${overlap}`);
 });
 
 
@@ -554,28 +473,3 @@ test('V2 cutover: CRAWLER_BRAIN_PLAYBOOK.md stays well under MAX_PLAYBOOK_CHARS 
 
 
 
-test('Android post.detail obeys rate.ops spacing on Redmi and OPPO (steady + recovery) to prevent OPEN_LINK_BURST', () => {
-  const { Pacer, loadProfile } = require('../service/pacer');
-  const now = Date.parse('2026-12-18T16:00:00+08:00');
-  const store = new Store(':memory:', { now: () => now, leaseMs: 30000 });
-  try {
-    const profile = loadProfile('human_v1');
-    for (const devId of ['android:7e9c701e', 'android:c7dee0b3']) {
-      store.register({ id: devId, kind: 'android', serial: devId, capabilities: [{ platform: 'xiaohongshu', operation: 'post.detail' }] });
-    }
-    const pacer = new Pacer(store, profile, { now: () => now, random: () => 0.5 });
-    for (const devId of ['android:7e9c701e', 'android:c7dee0b3']) {
-      const rate = pacer.rateFor(devId, 'post.detail');
-      assert.ok(rate, `${devId} must register post.detail in rate.ops`);
-      assert.ok(rate.ops.includes('post.detail'));
-      pacer.started(devId, 'post.detail', now);
-      pacer.finished(devId, null, now + 5000, 'post.detail');
-      assert.equal(pacer.rateTimes(devId, now + 10000).length, 1, `${devId} post.detail must record into rate_times`);
-      const st = pacer.state(devId, now + 10000);
-      assert.notEqual(st.state, 'ready', `${devId} must space back-to-back post.detail deep links instead of firing immediately`);
-      assert.ok((st.until || 0) > now + 60000, `${devId} next post.detail gap should be >60s (got ${Math.round(((st.until || 0) - now)/1000)}s)`);
-    }
-  } finally {
-    store.close();
-  }
-});

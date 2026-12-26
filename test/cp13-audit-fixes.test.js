@@ -84,19 +84,16 @@ test('restoreLoneWebFailure restores a web device left unavailable by one lone P
   assert.equal(store.devices().find((d) => d.id === 'web:xhs:default').health, 'ready');
 });
 
-test('probation caps limit OPPO & Redmi search.posts to 1/hour, 2/day, 25-40min gap', (t) => {
+test('OPPO & Redmi permanently exclude unpinned search.posts via exclude_ops', (t) => {
   const now = localDay(Date.UTC(2026, 11, 13, 7)) + 15 * HOUR;
   const store = new Store(':memory:', { now: () => now });
   t.after(() => store.close());
   store.register({ id: 'android:c7dee0b3', kind: 'android', serial: 'c7dee0b3', capabilities: [{ platform: 'xiaohongshu', operation: 'search.posts' }] });
   store.register({ id: 'android:7e9c701e', kind: 'android', serial: '7e9c701e', capabilities: [{ platform: 'xiaohongshu', operation: 'search.posts' }] });
   const pacer = new Pacer(store, loadProfile('human_v1'), { now: () => now, random: () => 0 });
-
   for (const dev of ['android:c7dee0b3', 'android:7e9c701e']) {
-    const cap = pacer.opCap(dev, 'search.posts');
-    assert.equal(cap.hourly, 1);
-    assert.equal(cap.daily, 2);
-    assert.deepEqual(cap.gap_min, [25, 40]);
+    assert.equal(pacer.excludes(dev, 'search.posts', now), true);
+    assert.equal(pacer.excludes(dev, 'profile.posts', now), false);
   }
 });
 
@@ -110,8 +107,8 @@ test('incidentFacts identifies deep_search_swipe_burst on OPPO 15:13 replay & wa
   store.db.exec(`CREATE TABLE IF NOT EXISTS device_pacing (device_id TEXT PRIMARY KEY, last_brake_at INTEGER, brake_until INTEGER)`);
   store.db.prepare('INSERT INTO device_pacing(device_id,last_brake_at,brake_until) VALUES (?,?,?)').run('android:c7dee0b3', at - 3600e3, at - 600e3);
   const ctx = w.pacingContext('android:c7dee0b3', { pacing: { count_today: 18 } }, at);
-  assert.equal(ctx.dailyCap, 80, '48h recovery_tier daily_cap 80 must override steady-state 120');
-  assert.equal(ctx.searchGapMin, 25, 'probation search gap_min 25 must override steady-state 15');
+  assert.equal(ctx.dailyCap, 77, '24h 0.65x post-Class-C dailyCap (118 * 0.65 = 77) overrides steady-state 118');
+  assert.equal(ctx.searchGapMin, 15, 'android search gap_min is 15');
 
   const swipes = Array.from({ length: 96 }, (_, i) => ({ at: i * 10000, kind: 'swipe' }));
   const seq = {
@@ -125,7 +122,7 @@ test('incidentFacts identifies deep_search_swipe_burst on OPPO 15:13 replay & wa
   const r = incidentFacts({ code: 'XHS_NOTE_IDS_ALTERED', op: 'search.posts', labels: [] }, seq, swipes, ctx);
   assert.ok(r.candidates.some((c) => c.id === 'deep_search_swipe_burst'), 'must surface deep_search_swipe_burst');
   assert.ok(r.candidates.some((c) => c.id === 'search_burst'), '11.5 min < 25 min probation rule also surfaces search_burst');
-  assert.equal(r.facts.daily_cap, 80);
+  assert.equal(r.facts.daily_cap, 77);
 });
 
 test('pacingContext: one refusal is one signal, a discovery is a bypass only while this very phone sleeps, a shared exit is named', (t) => {

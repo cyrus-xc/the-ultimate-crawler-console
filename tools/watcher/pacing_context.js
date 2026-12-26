@@ -21,14 +21,16 @@ const methods={
   const kind=device.startsWith('web:')?'web':'android',p=profile?.[kind]||{};
   const prob=p.probation?.[device]&&at<Date.parse(p.probation[device].until)?p.probation[device]:null;
   const searchGapMin=prob?.op_caps?.['search.posts']?.gap_min?.[0]??p.devices?.[device]?.op_caps?.['search.posts']?.gap_min?.[0]??p.op_caps?.['search.posts']?.gap_min?.[0]??null;
-  const rec=p.devices?.[device]?.recovery_tier;
+  const baseCap=prob?.daily_cap??p.devices?.[device]?.daily_cap??p.daily_cap??null;
+  const hours=Number(profile?.post_brake_cap?.hours)||24,factor=Number(profile?.post_brake_cap?.factor)||0.65;
   let inRec=false;
-  if(rec?.clean_hours&&this.has('device_pacing')){
-   const pr=this.db.prepare('SELECT last_brake_at,brake_until FROM device_pacing WHERE device_id=?').get(device);
-   const ref=Math.max(pr?.last_brake_at||0,pr?.brake_until||0);
-   if(ref>0&&at-ref<rec.clean_hours*HOUR)inRec=true;
+  if(this.has('device_pacing')){
+   const pr=this.db.prepare('SELECT * FROM device_pacing WHERE device_id=?').get(device);
+   const hard=Math.max(pr?.last_hard_brake_at||0,pr?.last_brake_at||0);
+   const ref=pr?.brake_class==='B'?hard:Math.max(hard,pr?.brake_until||0);
+   if(hard>0&&at-ref<hours*HOUR)inRec=true;
   }
-  const dailyCap=(inRec?rec?.daily_cap:null)??prob?.daily_cap??p.devices?.[device]?.daily_cap??p.daily_cap??null;
+  const dailyCap=(inRec&&baseCap?Math.max(1,Math.round(baseCap*factor)):null)??baseCap;
   const ctx={searchGapMin,dailyCap,countToday:seq.pacing?.count_today??null};
   try{
    const since48=at-48*3600000,since7d=at-7*86400000,since3d=at-3*86400000;

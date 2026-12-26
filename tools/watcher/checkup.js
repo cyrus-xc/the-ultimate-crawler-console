@@ -18,10 +18,9 @@ const fs=require('node:fs');
 const {uiCode}=require('../../service/store');
 const {isAuthCode}=require('../../service/auth_risk');
 const {meaningOf,PLATFORM_SIGNALS}=require('./facts');
-const {collectFleetShare}=require('./behavior_planner');
 const {loadPhoneProxies,detectProxyCollisions}=require('./phone_proxy');
 const {brakedDevices,xhsPhones,outLines,XHS_FLEET}=require('./brake_report');
-const {stamp}=require('./common');
+const {stamp,collectFleetShare}=require('./common');
 const units=require('./checkup_units');
 const {parse,dayBucket,unitFindings,orchestratorFinding,classifyJobJournal,readUnits,readJobJournal,restartSystemdUnit,SOURCING_JOBS,ORCHESTRATOR_UNIT}=units;
 

@@ -43,16 +43,16 @@ test('a brake explains itself while it lasts; after it only last_brake keeps the
  assert.equal(after.brake_until,during.brake_until,'the brake itself is never touched');
  assert.equal(f.store.db.prepare('SELECT reason FROM device_pacing WHERE device_id=?').get(OPPO).reason,null);
 });
-test('a rhythm sentence written during a brake ends with it; one written after it stays',t=>{
- const f=fixture(t);f.pacer.finished(OPPO,'XHS_ACCESS_RESTRICTED');
- const row=f.store.db.prepare('SELECT * FROM device_pacing WHERE device_id=?').get(OPPO);
- f.store.db.prepare('UPDATE device_pacing SET stopped_day=NULL WHERE device_id=?').run(OPPO);
- let planned=row.last_brake_at+MIN;
- f.pacer.deviceRhythm=()=>({planned_at:planned});
- f.pacer.effectiveDailyCap=()=>({cap:68,source:'rhythm',tier:'quiet',reason:'recovering from the brake'});
- assert.equal(f.pacer.view(OPPO).rhythm_reason,'recovering from the brake');
- f.advance(row.brake_until-f.now()+MIN);
- assert.equal(f.pacer.view(OPPO).rhythm_reason,undefined);assert.equal(f.pacer.view(OPPO).cap,68);
- planned=row.brake_until+1;
- assert.equal(f.pacer.view(OPPO).rhythm_reason,'recovering from the brake');
+test('stale rhythm-plan.json is ignored cleanly and pace stays fixed at 1',t=>{
+ const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ucc-stale-rhythm-'));
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const stale=path.join(dir,'rhythm-plan.json');
+ fs.writeFileSync(stale,'{invalid-json-or-stale');
+ const f=fixture(t);
+ const p2=new Pacer(f.store,loadProfile('human_v1'),{now:f.now,rhythmPlanFile:stale});
+ const v=p2.view(OPPO);
+ assert.equal(v.pace,1);
+ assert.equal(v.cap_source,'seeded');
+ assert.equal(v.rhythm_reason,undefined);
 });

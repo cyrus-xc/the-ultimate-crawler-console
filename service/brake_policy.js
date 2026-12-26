@@ -26,7 +26,7 @@ function readOverflowGrant(overflowFile, deviceId, now = Date.now()) {
   return null;
 }
 // 3-Class Safety Brake classification for UCC Flat Crawl-First V2:
-//   Class A: transient UI / Frida / app glitches -> 0h brake, short 2-5m cooldown, never enters 48h recovery_tier.
+//   Class A: transient UI / Frida / app glitches -> 0h brake, short 2-5m cooldown, never enters 24h 0.65x post-Class-C cap.
 //   Class B: soft risk -> targeted op cooldown (Douyin search.posts verification 30-90m), escalating rate-limit
 //            backoff (RATE_LIMITED), or soft phone rest (XHS_NOTE_IDS_ALTERED: 2-4h first w/o recovery_tier,
 //            6-10h repeat <12h).
@@ -114,7 +114,7 @@ function classifyBrakeSignal({ profile, deviceId, op, code }) {
     };
   }
 
-  // Class B3: XHS_NOTE_IDS_ALTERED -> 2-4h first rest (no 48h recovery_tier), 6-10h repeat <12h
+  // Class B3: XHS_NOTE_IDS_ALTERED -> 2-4h first rest (no 24h 0.65x post-Class-C cap), 6-10h repeat <12h
   const altCfg = bc?.class_b?.note_ids_altered || DEFAULT_CLASS_B_NOTE_IDS;
   if ((altCfg.codes || DEFAULT_CLASS_B_NOTE_IDS.codes).includes(code)) {
     return {

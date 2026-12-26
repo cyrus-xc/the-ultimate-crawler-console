@@ -13,14 +13,14 @@ const { WebActivity } = require('../service/web_activity');
 const { PhoneWarmup } = require('../service/phone_warmup');
 const { readPowerBattery } = require('../service/fleet_roles');
 const { sharedExits } = require('../tools/watcher/phone_proxy');
-const planner = require('../tools/watcher/behavior_planner');
+const { collectFleetShare } = require('../tools/watcher/common');
 
 const MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 const NOON = Date.parse('2026-12-22T12:00:00+08:00');
 const [P1, P2, P3, P4, P5] = ['android:p1', 'android:p2', 'android:p3', 'android:p4', 'android:p5'];
 const FIVE = [P1, P2, P3, P4, P5];
 const HOURS = Object.fromEntries(FIVE.map((id) => [id, ['02:00', '07:00']]));
-const ROLES = { [P1]: {}, [P2]: {}, [P3]: { role: 'warm_in' }, [P4]: { role: 'hot_standby' }, [P5]: { role: 'hot_standby' } };
+const ROLES = { [P1]: {}, [P2]: {}, [P3]: {}, [P4]: { role: 'hot_standby' }, [P5]: { role: 'hot_standby' } };
 
 function fleet(t, { file = ':memory:', at = NOON, devices = ROLES, android = {}, random = () => 0.5, config = {} } = {}) {
   const clock = { at }, now = () => clock.at;
@@ -346,19 +346,6 @@ test('the standby that is awake covers, not the one that sleeps until morning', 
   assert.deepEqual(f.covers(), [P4]);
 });
 
-test('the ramp of a new phone starts with its first item and starts again after a night', (t) => {
-  const f = fleet(t, { at: Date.parse('2026-12-22T19:00:00+08:00'), android: { sleep: { [P3]: ['23:00', '04:00'] } } });
-  const ramp = (when) => { f.clock.at = Date.parse(when + ':00+08:00'); return f.pacer.view(P3).warm_in_progress; };
-  assert.equal(ramp('2026-12-22T19:00'), 0);
-  assert.equal(ramp('2026-12-22T22:00'), 0, 'three hours without work ramp nothing up');
-  f.pacer.started(P3, 'profile.posts');
-  assert.equal(ramp('2026-12-22T22:48'), 0.4);
-  assert.equal(ramp('2026-12-23T04:00'), 0, 'a phone that went to bed at 40 % does not get up at 100 %');
-  assert.equal(ramp('2026-12-23T05:00'), 0.5);
-  assert.equal(ramp('2026-12-23T06:00'), 1);
-  assert.equal(ramp('2026-12-24T04:30'), 1, 'the next night does not start it again');
-});
-
 test('a phone without its own line, or without its hours of sleep, in config/pacing.json takes no work and says why', (t) => {
   const { [P5]: left, ...listed } = ROLES;
   const f = fleet(t, { devices: listed });
@@ -369,7 +356,7 @@ test('a phone without its own line, or without its hours of sleep, in config/pac
   assert.deepEqual([seen.state, seen.reason, seen.role], ['standby', 'PACING_ENTRY_MISSING', 'unlisted']);
   f.store.db.prepare("UPDATE devices SET health='unavailable' WHERE id=?").run(P1);
   assert.deepEqual(f.covers(), [P4], 'and it covers for nobody');
-  f.profile.android.devices[P5] = { role: 'warm_in' };
+  f.profile.android.devices[P5] = { role: 'active' };
   f.profile.android.sleep = { ...HOURS };
   delete f.profile.android.sleep[P5];
   assert.equal(f.claim([P5]), null, 'it would read around the clock');
@@ -411,45 +398,11 @@ test('five phones, one tick: the active ones and the new one work, the standbys 
 
 // ---- the daily plan (tools/watcher/behavior_planner.js)
 
-const RANGE = { daily_cap: 80, daily_cap_range: [68, 95] };
-function planning(t, devices) {
-  const f = fleet(t, { devices }), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return { ...f, plan: (ask) => planner.planDailyRhythm({ db: f.store.db, pacingCfg: { human_v1: f.profile }, outFile: path.join(dir, 'watcher', 'plan.json'), now: NOON, ask }) };
-}
-
-test('every phone in config/pacing.json gets a daily plan, also one the planner has no persona for', async (t) => {
-  const f = planning(t, Object.fromEntries(FIVE.map((id) => [id, { ...RANGE }])));
-  let asked;
-  const answer = { daily_cap: 80, peak_hours: [12, 13, 20, 21], quiet_hours: [15, 16], burst_style: 'medium_casual', gap_multiplier: 1, friction_prebrake: false, reason: 'day' };
-  const res = await f.plan(async (_system, user, options) => {
-    asked = { devices: JSON.parse(user).devices, options };
-    return JSON.stringify(Object.fromEntries(asked.devices.map((d) => [d.device_id, answer])));
-  });
-  const phones = res.planned.filter((p) => p.device_id.startsWith('android:p'));
-  assert.deepEqual(phones.map((p) => p.device_id), FIVE);
-  assert.ok(asked.options.maxTokens >= 260 * asked.devices.length, 'room for the answer of every device');
-  // All five were given the same four busy hours; at most two may keep any of them.
-  const busy = new Map();
-  for (const p of phones) { assert.ok(p.peak_hours.length >= 2, p.device_id); for (const h of p.peak_hours) busy.set(h, (busy.get(h) || 0) + 1); }
-  assert.ok(Math.max(...busy.values()) <= 2, JSON.stringify([...busy]));
-  // The daily summary and the checkup ask without a list: one new phone that works keeps the platform in.
-  const out = () => planner.collectFleetShare(f.store.db, NOON).excluded_platforms;
+test('a new phone is counted in its platform share even when only it is healthy', (t) => {
+  const f = fleet(t, { devices: Object.fromEntries(FIVE.map((id) => [id, { daily_cap: 80 }])) });
+  const out = () => collectFleetShare(f.store.db, NOON).excluded_platforms;
   f.store.db.prepare("UPDATE devices SET health='unavailable' WHERE id<>?").run(P5);
   assert.deepEqual(out(), []);
   f.store.db.prepare("UPDATE devices SET health='unavailable'").run();
   assert.deepEqual(out(), ['xiaohongshu']);
-});
-
-// 12-23 01:00 KST: no usable answer, and both braked phones got cap 68, gap x1.18 and quiet hours 10, 15, 16.
-test('braked phones without an answer from the model get plans that differ', async (t) => {
-  const f = planning(t, Object.fromEntries(FIVE.map((id) => [id, { ...RANGE }])));
-  for (const id of FIVE) { f.pacer.row(id); f.store.db.prepare('UPDATE device_pacing SET last_brake_at=?,brake_until=? WHERE device_id=?').run(NOON - HOUR, NOON + HOUR, id); }
-  const { planned } = await f.plan(async () => null);
-  assert.deepEqual(planned.map((p) => p.device_id), FIVE);
-  for (const p of planned) {
-    assert.ok(p.friction_prebrake && p.burst_style === 'cautious_slow' && p.gap_multiplier >= 1.12, 'still protected');
-    assert.ok(p.daily_cap >= 68 && p.daily_cap <= 68 + Math.round(27 * 0.35), String(p.daily_cap));
-  }
-  assert.ok(new Set(planned.map((p) => [p.daily_cap, p.gap_multiplier, p.quiet_hours].join())).size >= 4, JSON.stringify(planned.map((p) => [p.daily_cap, p.gap_multiplier, p.quiet_hours])));
 });

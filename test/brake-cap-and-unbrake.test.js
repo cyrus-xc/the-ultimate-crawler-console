@@ -197,26 +197,17 @@ test('if capped brake ends inside a sleep window, state() naturally reports slee
   }
 });
 
-test('Option B clearBrake performs direct full reset of brake, recovery_tier, repeat counter, ceiling/freeze, and emits device.brake_cleared', (t) => {
+test('Option B clearBrake clears active brake, preserves last_brake_at for 24h 0.65x cap & repeat window, and emits device.brake_cleared', (t) => {
   const f = makeFixture(t, {
     start: Date.parse('2026-12-25T14:00:00+08:00'),
     random: () => 0.5,
-    mutateProfile: (p) => {
-      delete p.android.usage;
-      // Allow pace to rise past 1.0 on Redmi for testing pace_ceiling/pace_freeze reset
-      p.android.devices[REDMI].speed = { max: 1.5 };
-    },
   });
 
-  // Establish a clean pace increase: 1.0 -> 1.05 -> 1.1025
+  // Lean pacer always runs at pace === 1 (no compounding pace degradation)
   f.pacer.state(REDMI, f.now());
   assert.equal(f.pacer.pace(REDMI, f.now()), 1);
-  f.advance(25 * HOUR);
-  assert.ok(Math.abs(f.pacer.pace(REDMI, f.now()) - 1.05) < 1e-9);
-  f.advance(25 * HOUR);
-  assert.ok(Math.abs(f.pacer.pace(REDMI, f.now()) - 1.1025) < 1e-9);
 
-  // Trigger brake
+  // Trigger Class C brake
   const brakeAt = f.now();
   f.pacer.started(REDMI, 'profile.posts', brakeAt);
   f.pacer.finished(REDMI, 'VERIFICATION_REQUIRED', brakeAt, 'profile.posts');
@@ -224,14 +215,12 @@ test('Option B clearBrake performs direct full reset of brake, recovery_tier, re
   const beforeRow = f.store.db.prepare('SELECT * FROM device_pacing WHERE device_id=?').get(REDMI);
   assert.ok(beforeRow.brake_until > brakeAt);
   assert.equal(beforeRow.last_brake_at, brakeAt);
+  assert.equal(beforeRow.brake_class, 'C');
   assert.equal(beforeRow.reason, 'VERIFICATION_REQUIRED');
   assert.equal(beforeRow.last_brake_reason, 'VERIFICATION_REQUIRED');
-  assert.ok(beforeRow.pace_ceiling > 1);
-  assert.ok(beforeRow.ceiling_until > brakeAt);
-  assert.ok(beforeRow.pace_freeze > brakeAt);
   assert.equal(f.pacer.effectiveDailyCap(REDMI, brakeAt + MIN).tier, 'recovery');
 
-  // Execute Option B clearBrake
+  // Execute clearBrake
   const clearAt = brakeAt + 5 * MIN;
   f.at(clearAt);
   const res = f.pacer.clearBrake(REDMI, { by: 'console', reason: 'account_switched', now: clearAt });
@@ -241,24 +230,18 @@ test('Option B clearBrake performs direct full reset of brake, recovery_tier, re
   assert.equal(res.previous_brake_until, beforeRow.brake_until);
   assert.notEqual(res.pacing.state, 'brake');
   assert.equal(res.pacing.brake_until, null);
-  assert.equal(res.pacing.last_brake_at, brakeAt, 'V2 clearBrake preserves last_brake_at history');
+  assert.equal(res.pacing.last_brake_at, brakeAt, 'clearBrake preserves last_brake_at history');
   assert.equal(res.pacing.reason, null);
   assert.equal(res.pacing.stopped, false);
-  assert.equal(res.pacing.tier, 'recovery', 'preserved last_brake_at retains recovery_tier');
+  assert.equal(res.pacing.pace, 1);
+  assert.equal(res.pacing.tier, 'recovery', 'preserved last_brake_at retains 24h 0.65x post-Class-C cap');
 
-  // Inspect DB row directly
   const afterRow = f.store.db.prepare('SELECT * FROM device_pacing WHERE device_id=?').get(REDMI);
   assert.equal(afterRow.brake_until, 0);
-  assert.equal(afterRow.slow_until, 0);
-  assert.equal(afterRow.stopped_day, null);
   assert.equal(afterRow.reason, null);
   assert.equal(afterRow.last_brake_at, brakeAt);
-  assert.equal(afterRow.pace_ceiling, null);
-  assert.equal(afterRow.ceiling_until, null);
-  assert.equal(afterRow.pace_freeze, null);
-  assert.equal(afterRow.last_brake_reason, 'VERIFICATION_REQUIRED', 'last_brake_reason preserved for audit history');
+  assert.equal(afterRow.last_brake_reason, 'VERIFICATION_REQUIRED');
 
-  // Audit event emitted
   const ev = f.store.db.prepare("SELECT payload FROM events WHERE type='device.brake_cleared' ORDER BY seq DESC LIMIT 1").get();
   assert.ok(ev);
   assert.deepEqual(JSON.parse(ev.payload), {
@@ -272,11 +255,10 @@ test('Option B clearBrake performs direct full reset of brake, recovery_tier, re
     preserved_last_brake_at: brakeAt,
   });
 
-  // Pace freeze and ceiling were cleared -> after 25h clean, pace can climb back up to 1.1025+ (not frozen for 48h or capped for 7d)
-  f.advance(25 * HOUR);
-  assert.ok(f.pacer.pace(REDMI, f.now()) > 1.05 + 1e-9, 'pace_freeze and pace_ceiling cleared so pace can rise again');
+  // Automatically full 100% steady cap after 24h
+  assert.equal(f.pacer.effectiveDailyCap(REDMI, brakeAt + 25 * HOUR).tier, 'steady');
 
-  // V2: clearBrake preserves last_brake_at -> another brake 1h later is still treated as repeat (18-24h)
+  // Preserved last_brake_at keeps 24h repeat window active (18-24h repeat brake)
   const f2 = makeFixture(t, { random: () => 0.5 });
   const tStart = f2.now();
   f2.pacer.finished(OPPO, 'VERIFICATION_REQUIRED', tStart, 'profile.posts');

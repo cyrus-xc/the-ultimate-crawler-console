@@ -30,10 +30,10 @@ test('Q1.1 guard.limits uses probation & device rate.per_hour instead of global 
   store.db.exec(`CREATE TABLE IF NOT EXISTS device_pacing (device_id TEXT PRIMARY KEY, pace REAL, last_brake_at INTEGER, brake_until INTEGER)`);
   store.db.prepare('INSERT INTO device_pacing(device_id,pace,last_brake_at,brake_until) VALUES (?,?,?,?)').run('android:7e9c701e', 1.0, duringProb - 3600e3, duringProb - 600e3);
   store.db.prepare('INSERT INTO device_pacing(device_id,pace,last_brake_at,brake_until) VALUES (?,?,?,?)').run('android:c7dee0b3', 1.0, duringProb - 3600e3, duringProb - 600e3);
-  assert.equal(guard.limits('android:7e9c701e', duringProb).cap, 18, 'Redmi 48h recovery cap must be 18/h');
-  assert.equal(guard.limits('android:c7dee0b3', duringProb).cap, 18, 'OPPO 48h recovery cap must be 18/h');
-  assert.equal(guard.limits('android:7e9c701e', afterProb).cap, 24, 'Redmi steady-state cap must be 24/h');
-  assert.equal(guard.limits('android:c7dee0b3', afterProb).cap, 24, 'OPPO steady-state cap must be 24/h');
+  assert.equal(guard.limits('android:7e9c701e', duringProb).cap, 13, 'Redmi 24h 0.65x post-Class-C cap must be 13/h');
+  assert.equal(guard.limits('android:c7dee0b3', duringProb).cap, 13, 'OPPO 24h 0.65x post-Class-C cap must be 13/h');
+  assert.equal(guard.limits('android:7e9c701e', afterProb).cap, 20, 'Redmi steady-state cap must be 20/h');
+  assert.equal(guard.limits('android:c7dee0b3', afterProb).cap, 20, 'OPPO steady-state cap must be 20/h');
 });
 
 test('Q1.2 web:xhs:default search.posts daily cap is 14 while hourly remains 3', () => {
