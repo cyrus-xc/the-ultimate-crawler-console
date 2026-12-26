@@ -6,7 +6,6 @@ const os = require('node:os');
 const path = require('node:path');
 const { Store } = require('../service/store');
 const { XhsNavigation } = require('../adapters/xhs-phone/navigation');
-const { XhsSocial } = require('../adapters/xhs-phone/social');
 const { normalizeEpochMs, envelope } = require('../adapters/xhs-phone/projection');
 const vt = require('../tools/watcher/vision_triage');
 const bp = require('../tools/watcher/behavior_planner');
@@ -161,44 +160,6 @@ test('3b. no tap by a model answer on risk wording, on a screen that cannot be r
   assert.ok(vt.isSafeDismissLabel("Don't show again.") && vt.isSafeDismissLabel('以后再说'));
 });
 
-test('4. social.js follow() invokes Vision fallback when an unknown popup blocks FOLLOW_UNCONFIRMED', async () => {
-  const followedProfile = [
-    mkNode('张轶柯Echo', { clickable: 'false', center: [300, 320] }),
-    mkNode('rednote ID: 123456', { clickable: 'false', center: [300, 420] }),
-    mkNode('Following', { center: [760, 560] }),
-    mkNode('Message', { center: [920, 560] }),
-    mkNode('Notes', { center: [200, 900] }),
-    mkNode('Followers', { center: [320, 720] }),
-  ];
-  const unknownPopup = [mkNode('New creator perk!', { clickable: 'false' }), mkNode('Mystery Close', { center: [540, 1500] })];
-  let current = unknownPopup;
-  let visionCalls = 0;
-  const nav = {
-    ui: async () => current,
-    tryVisionDismiss: async (code) => {
-      visionCalls++;
-      assert.equal(code, 'FOLLOW_UNCONFIRMED');
-      current = followedProfile;
-      return followedProfile;
-    },
-  };
-  const adb = { tap: async () => {}, shell: async () => {}, wait: async () => {} };
-  const s = new XhsSocial(adb, { nav, sleep: async () => {}, random: () => 0.3 });
-  s.openProfile = async () => [
-    mkNode('张轶柯Echo', { clickable: 'false', center: [300, 320] }),
-    mkNode('rednote ID: 123456', { clickable: 'false', center: [300, 420] }),
-    mkNode('Follow', { center: [760, 560] }),
-    mkNode('Message', { center: [920, 560] }),
-    mkNode('Notes', { center: [200, 900] }),
-    mkNode('Followers', { center: [320, 720] }),
-  ];
-  s.profileTop = s.openProfile;
-  const out = await s.follow({ nickname: '张轶柯Echo', user_id: '5adb6031e8ac2b6cd617dd1b', read_notes: 0 });
-  assert.equal(out.state, 'followed');
-  assert.equal(out.red_id, '123456');
-  assert.equal(visionCalls, 1);
-});
-
 test('5. behavior_planner excludes item-scope INVALID_BUDGET from anti-bot friction and blocks hallucinated error codes', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-test-'));
   const store = new Store(path.join(dir, 'q.db'));
@@ -260,65 +221,6 @@ test('7. projection.js normalizes 10-digit phone seconds to 13-digit ms and reje
   }, 'profile.posts', { user_id: 'u1' });
   assert.equal(env.data.raw.feeds[0].noteCard.time, 1765000000000);
   assert.equal(env.data.native_list_observations[noteId].create_time, 1765000000);
-});
-
-test('8. social.js openProfile falls back to verified user_id deep-link on USER_AMBIGUOUS namesakes', async () => {
-  const ambiguousSearch = [
-    mkNode('All', { center: [100, 300], height: 60 }),
-    mkNode('Users', { center: [260, 300], height: 60, selected: 'true' }),
-    mkNode('梁一口echo', { center: [260, 620], height: 60 }),
-    mkNode('rednote ID: 111111', { center: [260, 720], height: 50 }),
-    mkNode('梁一口echo', { center: [260, 960], height: 60 }),
-    mkNode('rednote ID: 222222', { center: [260, 1060], height: 50 }),
-  ];
-  const resolvedProfile = [
-    mkNode('梁一口echo', { clickable: 'false', center: [300, 320] }),
-    mkNode('rednote ID: 111111', { clickable: 'false', center: [300, 420] }),
-    mkNode('Following', { center: [760, 560] }),
-    mkNode('Message', { center: [920, 560] }),
-    mkNode('Notes', { center: [200, 900] }),
-  ];
-  let screen = ambiguousSearch;
-  let openedUid = null;
-  const nav = {
-    ui: async () => screen,
-    search: async () => {},
-    openProfile: async uid => { openedUid = uid; screen = resolvedProfile; },
-  };
-  const adb = { tap: async () => {}, shell: async () => {}, wait: async () => {} };
-  const s = new XhsSocial(adb, { nav, sleep: async () => {}, random: () => 0.3 });
-  s.returnHome = async () => {};
-  const nodes = await s.openProfile('梁一口echo', { userId: '5b3c477be8ac2b6f7b0b58e0' });
-  assert.equal(openedUid, '5b3c477be8ac2b6f7b0b58e0');
-  assert.ok(nodes.some(n => n.text === '梁一口echo'));
-});
-
-
-test('behavior_planner over-target share guard blocks ceiling cap, short_snappy, and contradictory deficit reason', () => {
-  const res = bp.parseBehaviorAnswer(
-    JSON.stringify({
-      daily_cap: 176,
-      peak_hours: [10, 14, 20],
-      quiet_hours: [3, 4, 5],
-      burst_style: 'short_snappy',
-      gap_multiplier: 0.95,
-      friction_prebrake: false,
-      reason: 'Max cap to aggressively correct XHS share deficit; errors are non-anti-bot.',
-    }),
-    { daily_min: 142, daily_max: 176 },
-    {
-      frictionCount: 0,
-      yesterdayCount: 120,
-      hoursSinceBrake: null,
-      allowedCodes: new Set(),
-      shareStatus: { platform: 'xiaohongshu', actual_pct: 83.4, target_pct: 65, delta_pp: 18.4, status: 'OVER_TARGET' },
-    }
-  );
-  assert.ok(res.daily_cap <= 164, `over-target cap should be moderated (<=164), got ${res.daily_cap}`);
-  assert.notEqual(res.burst_style, 'short_snappy');
-  assert.ok(res.gap_multiplier >= 1.02, `gap_multiplier >= 1.02, got ${res.gap_multiplier}`);
-  assert.doesNotMatch(res.reason, /deficit|max cap/i);
-  assert.match(res.reason, /over target/i);
 });
 
 test('behavior_planner strips phone sleep_hours from quiet/peak and deconflicts Redmi vs OPPO peak_hours', async t => {

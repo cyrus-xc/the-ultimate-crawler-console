@@ -211,7 +211,6 @@ const methods={
   covered[d.id]=out;
   const code='PHONE_'+out,free=ctx.standbys().filter(id=>!readDirective(ctx,'standby','promoted')[id]);
   if(!standbyOf())for(const standby_id of free)if((await this.playbook('fleet.promote_hot_standby',{standby_id,for_device_id:d.id,reason:code},{code})).ok)break;
-  if(stopped)await this.playbook('fleet.reroute_or_park_activities',{from_device_id:d.id},{code});
  },
  // A web session that is down, with the lock of a dead browser in its profile. One in service is left alone: its next
  // browser takes over such a lock by itself.

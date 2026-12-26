@@ -55,7 +55,7 @@ const GLOSSARY={
  CRAWLER_RELOGIN_REQUIRED:'The XHS web session was logged out: a person has to scan its QR code again.',
  ACCOUNT_REQUIRED:'The App on the phone shows a login or verification page.',
  AUTH_REQUIRED:'The platform refused the read without a login.',
- XHS_ACCOUNT_RESTRICTED:'The XHS account is held until a person has checked it.',
+ XHS_ACCOUNT_RESTRICTED:'XHS account risk restriction (HTTP 461 / biz_code 300011 / security restriction screen): platform risk control, NOT logged out or re-login needed — wait out clean rest and canary-verify before resuming.',
  DOUYIN_WORKER_PROTOCOL:'The Douyin web worker wrote unexpected output on its protocol stream; transient worker glitch, auto-recoverable.',
  DOUYIN_READ_FAILED:'The Douyin web worker failed a read cleanly without a platform verification/login wall; transient worker glitch, auto-recoverable.',
  IP_COLLISION:'Two or more fleet phones share the same exit IP, proxy relay endpoint, or direct-Wi-Fi egress group: high cross-account correlation risk.',

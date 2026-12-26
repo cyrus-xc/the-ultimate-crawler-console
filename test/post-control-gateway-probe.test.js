@@ -72,7 +72,7 @@ test('T9: real DeviceGateway + defaultAndroidProbe reads uiautomator XML read-on
   assert.ok(executedArgs.every((a) => !a.join(' ').includes('input') && !a.join(' ').includes('am ')), 'probe must be strictly read-only');
 
   // 2) Screen cleared -> 200 recovered:true, brake_until preserved
-  xmlToServe = '<hierarchy><node package="com.xingin.xhs" text="Explore" class="android.widget.TextView" clickable="true" enabled="true" bounds="[100,100][300,180]"/></hierarchy>';
+  xmlToServe = '<hierarchy><node package="com.xingin.xhs" text="Explore" class="android.widget.TextView" clickable="true" enabled="true" bounds="[100,100][300,180]"/><node package="com.xingin.xhs" text="Following" class="android.widget.TextView" clickable="true" enabled="true" bounds="[320,100][520,180]"/><node package="com.xingin.xhs" text="Notes" class="android.widget.TextView" clickable="true" enabled="true" bounds="[540,100][740,180]"/></hierarchy>';
   const r2 = await call(`/v1/devices/${encodeURIComponent(REDMI)}/probe-recover`, { confirmed: true });
   assert.equal(r2.status, 200);
   assert.equal(r2.body.recovered, true);
@@ -160,7 +160,7 @@ test('T10: real DeviceGateway read-only probe abort/timeout kills child cleanly 
 test('T11: real DeviceGateway probes quarantined Android phone cleanly (read-only only) and blocks mutating commands', async (t) => {
   const { EventEmitter } = require('node:events');
   const { DeviceGateway } = require('../service/device_gateway');
-  const xmlOk = '<hierarchy><node package="com.xingin.xhs" text="Explore" class="android.widget.TextView" clickable="true" enabled="true" bounds="[100,100][300,180]"/></hierarchy>';
+  const xmlOk = '<hierarchy><node package="com.xingin.xhs" text="Explore" class="android.widget.TextView" clickable="true" enabled="true" bounds="[100,100][300,180]"/><node package="com.xingin.xhs" text="Following" class="android.widget.TextView" clickable="true" enabled="true" bounds="[320,100][520,180]"/><node package="com.xingin.xhs" text="Notes" class="android.widget.TextView" clickable="true" enabled="true" bounds="[540,100][740,180]"/></hierarchy>';
 
   const spawnProcess = (_bin, args) => {
     const child = new EventEmitter();

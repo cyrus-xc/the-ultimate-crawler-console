@@ -40,7 +40,7 @@ const {MIN,HOUR,DAY,OFFSET,localDay,stamp,nameOf,BAD_ACCOUNT_AUTH,DETECTION}=req
 const {isAuthCode}=require('../../service/auth_risk');
 const config=require('../settings');
 
-const AGENT='crawler',FIX_PER_DAY=3,WEB_FIX_PER_DAY=2,LLM_PER_HOUR=40,SAME_QUESTION_MS=10*MIN,FAST_MS=15000;
+const AGENT='crawler',FIX_PER_DAY=3,WEB_FIX_PER_DAY=2,LLM_PER_HOUR=40,SAME_QUESTION_MS=10*MIN,FAST_MS=15000,ALERT_DEDUPE_MS=45*MIN;
 // Out for hours, not only until the next repair (xhsPhones in brake_report.js).
 const LASTING=new Set(['BRAKED','STOPPED_TODAY','FAULTED','QUARANTINED']);
 const WEB_SELF_FIX=new Set(['ECONNRESET','ETIMEDOUT','ECONNREFUSED','CRAWLER_TIMEOUT','DOUYIN_WORKER_PROTOCOL','DOUYIN_READ_FAILED']);
@@ -60,9 +60,13 @@ function explainAlert(code){
   XHS_ANDROID_EXHAUSTED:'no XHS phone can work now. The web session still reads what it can, and follows and DMs wait. A brake or a stopped day ends by itself; please look at the phones for a login, verification or restriction notice.',
   WARMUP_FAILED:`warm-up failed (${detail}).`,
   PHONE_DISCONNECTED:'not connected for 30+ minutes: the PC cannot see it over USB. Check the cable and power, and that USB is set to "File transfer" with USB debugging on (not MIDI / charging only).',
-  DEVICE_FAULT:`platform/device fault (${detail||'unknown'}); human review or re-login needed.`,
+  DEVICE_FAULT:detail==='XHS_ACCOUNT_RESTRICTED'
+   ?`account risk restriction (${detail}): XHS risk control (461/300011), NOT logged out — wait out clean rest and canary-verify before resuming.`
+   :`platform/device fault (${detail||'unknown'}); human review or re-login needed.`,
   DEVICE_DOWN:`unavailable/quarantined (${detail||'unknown'}) for 15+ minutes.`,
-  ACCOUNT_AUTH:`account auth state is ${detail||'invalid'}; human login/verification check needed.`,
+  ACCOUNT_AUTH:detail==='restricted'
+   ?`account auth state is restricted (platform risk restriction, NOT logged out / re-login needed); wait for clean rest and canary verification.`
+   :`account auth state is ${detail||'invalid'}; human login/verification check needed.`,
   PHONE_PROXY_UNREACHABLE:`isolated phone proxy is down/unreachable (${detail||'unknown'}); XHS is blocked by Fail-Closed Kill-Switch. Check QiyunIP node/renewal or /data/adb/xhs-proxy/start.sh — skipped app restart.`,
   PROXY_FAIL_CLOSED:`kept offline on purpose: the phone proxy was restarted but its exit could not be proven (${detail||'unknown'}). The phone's firewall keeps XHS blocked and the phone rests; check the proxy node or its renewal, and the expected exit in config/phone-proxies.json.`,
   PROXY_IP_COLLISION:`fleet phone proxy IP/endpoint collision (${detail||'unknown'}): two phones share an exit IP, relay, or direct-Wi-Fi group. Isolate each phone on its own residential IP before resuming.`}[kind])||code;
@@ -82,8 +86,8 @@ class Watcher {
   Object.assign(this,{runtime,settings:env,until,intervalMs,fastIntervalMs,now,fetchImpl,serviceOverride:service});
   this.dir=path.join(runtime,'watcher');fs.mkdirSync(this.dir,{recursive:true,mode:0o700});
   this.stateFile=path.join(this.dir,'state.json');
-  this.state={cursor:0,eventCursor:0,inputOffsets:{},alerts:{},heldAlerts:{},summaries:{},fixes:{},llm:[],startedAt:startedAt||now(),...this.load()};
-  this.state.fixes=this.state.fixes||{};this.state.llm=this.state.llm||[];this.state.heldAlerts=this.state.heldAlerts||{};
+  this.state={cursor:0,eventCursor:0,inputOffsets:{},alerts:{},heldAlerts:{},alertCooldowns:{},summaries:{},fixes:{},llm:[],startedAt:startedAt||now(),...this.load()};
+  this.state.fixes=this.state.fixes||{};this.state.llm=this.state.llm||[];this.state.heldAlerts=this.state.heldAlerts||{};this.state.alertCooldowns=this.state.alertCooldowns||{};
   this.overnightHeldFile=path.join(this.dir,'overnight-held.json');
   this.dailySummaryFile=path.join(this.dir,'daily-summary-latest.json');
   this.lastFeishuResult=null;
@@ -186,6 +190,16 @@ class Watcher {
 
  // ---- Feishu ----
  env(){return this.settings||{};}
+ alertCooldownKey(deviceId,code){return `${deviceId}|${String(code||'UNKNOWN')}`;}
+ isAlertCoolingDown(deviceId,code,now=this.now()){
+  const map=(this.state.alertCooldowns??={});
+  for(const [k,ts] of Object.entries(map))if(now-ts>=DAY)delete map[k];
+  const last=map[this.alertCooldownKey(deviceId,code)];
+  return Number.isFinite(last)&&now-last<ALERT_DEDUPE_MS;
+ }
+ markAlertSent(deviceId,code,now=this.now()){
+  (this.state.alertCooldowns??={})[this.alertCooldownKey(deviceId,code)]=now;
+ }
  async feishu(text,{tier='action',all=false,key=null,source='crawler-watcher',alreadyJournaled=false}={}){
   const normTier=tier==='infra'?'infra':'action';
   const env=this.env(),now=this.now();
@@ -487,6 +501,13 @@ class Watcher {
    if(this.state.alerts[id]===value)continue;
    if(quiet&&held[id]===value)continue;
    const ids=sameCause(id);
+   const [firstKind,firstDetail]=value.split(',')[0].split(':');
+   const dedupeCode=/^[A-Z][A-Z_]{3,}$/.test(firstDetail||'')?firstDetail:firstKind;
+   if(ids.every(each=>this.isAlertCoolingDown(each,dedupeCode,now))){
+    this.journal(`Alert deduped (45m cooldown) · ${ids.join(',')}`,`- Suppressed duplicate Feishu alert for ${dedupeCode} [${value}]`);
+    for(const each of ids){this.state.alerts[each]=value;delete held[each];}
+    continue;
+   }
    const lines=value.split(',').map(c=>`- ${explainAlert(c)} [${c}]`).join('\n')+(ids.length>1?'\n- They went at the same time: look at the USB hub, its power supply and its cable first.':'')+(id===XHS_FLEET?'\n'+outLines(this.db,now,nameOf).join('\n'):'');
    const x=explain[id],decision=x?await this.decide(x.d,x.seq,now,['person'],this.state.fixes[id]?.day===day?this.state.fixes[id].n:0):null;
    const reading=decision?`\n${this.modelName}: ${decision.why}`+(decision.code_change?`\nOur code to look at: ${decision.code_change}`:''):'';
@@ -495,7 +516,7 @@ class Watcher {
    const told=held[id]===value;   // held overnight and only now sent: the same request for a person
    if(await this.feishu(`Crawler watcher alert (person needed): ${ids.map(nameOf).join(', ')}\n${lines}${reading}${incNote}`,{tier:'action',all:id!==XHS_FLEET,key:`alert:${ids.join('+')}:${value}`,source:'crawler-watcher'})){
     for(const each of ids)if(this.lastFeishuResult?.held)held[each]=value;
-    else{this.state.alerts[each]=value;delete held[each];}
+    else{this.state.alerts[each]=value;delete held[each];this.markAlertSent(each,dedupeCode,now);}
     if(!told)for(const each of ids){
      const [kind,detail]=value.split(',')[0].split(':'),inc=incidentContext[id];
      this.rememberEscalation({device:each,code:/^[A-Z][A-Z_]{3,}$/.test(detail||'')?detail:kind,op:inc?.incident.op||null,why:decision?.why||inc?.analysis.why||null,by:decision?this.state.model?.served||'local':'rule'},now);
@@ -582,6 +603,11 @@ class Watcher {
    const dedupKey=`${dev}:${incident.code}`;
    if(sentInBatch.has(dedupKey))continue;
    sentInBatch.add(dedupKey);
+   const nowTs=this.now();
+   if(this.isAlertCoolingDown(dev,incident.code,nowTs)){
+    this.journal(`Incident alert deduped (45m cooldown) · ${dev}`,`- Suppressed duplicate Feishu incident alert for ${incident.code}`);
+    continue;
+   }
    const isNotice=incident.code==='XHS_NOTICE';
    let autoFixedOverlay=false;
    if(incident.code==='UI_BLOCKED_BY_OVERLAY'){
@@ -593,8 +619,9 @@ class Watcher {
    }
    const tier=(isNotice||autoFixedOverlay)?'infra':'action';
    // Feishu is read by partners: written in English.
-   await this.feishu(`Crawler interruption: ${nameOf(dev)} ${incident.code} at ${stamp(incident.at).slice(11)}`+(incident.op?` during ${incident.op}`:'')+`\n${detailBlock}`,
+   const sent=await this.feishu(`Crawler interruption: ${nameOf(dev)} ${incident.code} at ${stamp(incident.at).slice(11)}`+(incident.op?` during ${incident.op}`:'')+`\n${detailBlock}`,
     {tier,key:`incident:${dev}:${incident.code}`,source:'crawler-watcher',alreadyJournaled:true});
+   if(sent&&!this.lastFeishuResult?.held)this.markAlertSent(dev,incident.code,nowTs);
    if(tier==='action')this.rememberEscalation({device:dev,code:incident.code,op:incident.op||null,why:analysis?.why,by:analysis?.by==='model'?this.state.model?.served||'local':'rule'},this.now());
   }
  }

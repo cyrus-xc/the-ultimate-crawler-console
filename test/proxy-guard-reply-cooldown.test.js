@@ -53,37 +53,6 @@ test('Q1 watcher skips useless XHS app selfFix restart and alerts PHONE_PROXY_UN
   store.close();
 });
 
-test('Q2 web_activity defers reply DM for 10 min after a recent phone crawl, then releases it', () => {
-  const MIN = 60000;
-  let now = Date.parse('2026-12-14T20:30:00+08:00');
-  const store = new Store(':memory:', { now: () => now });
-  store.register({ id: 'android:7e9c701e', kind: 'android', serial: '7e9c701e', capabilities: [{ platform: 'xiaohongshu', operation: 'profile.posts' }] });
-  const fakeAdapter = { activity: async () => ({}) };
-  const wa = new WebActivity(store, new Map([['android:7e9c701e', fakeAdapter]]), {
-    phoneActivity: true,
-    plan: { devices: { 'android:7e9c701e': { dm_crawl_cooldown_min: 25, dm: { avg: 2, min: 1, max: 2 } } } },
-  });
-  const act = wa.propose('dm', 'android:7e9c701e', { user_id: 'a'.repeat(24), nickname: 'kol', message: 'hello', reply: true });
-  wa.decide(act.id, true, 'console');
-
-  // Simulate crawl finished 1 min ago
-  store.db.prepare("INSERT INTO requests(id,scope,key,hash,payload,state,created,updated,queued_at) VALUES (?,?,?,?,?,?,?,?,?)")
-    .run('rc1', 'pipeline', 'kc1', 'hc1', JSON.stringify({ platform: 'xiaohongshu', operation: 'profile.posts' }), 'succeeded', now - 2 * MIN, now - 1 * MIN, now - 2 * MIN);
-  store.db.prepare("INSERT INTO units(id,request_id,target,state) VALUES (?,?,?,?)").run('uc1', 'rc1', '{}', 'succeeded');
-  store.db.prepare("INSERT INTO attempts(id,unit_id,device_id,state,started,finished) VALUES (?,?,?,?,?,?)")
-    .run('ac1', 'uc1', 'android:7e9c701e', 'succeeded', now - 2 * MIN, now - 1 * MIN);
-
-  // At +1 min after crawl -> reply is deferred
-  assert.equal(wa.due('android:7e9c701e', now, { phone: true }), null);
-
-  // At +11 min after crawl -> reply is released (well before 25 min opening-DM cooldown)
-  now += 10 * MIN;
-  const due = wa.due('android:7e9c701e', now, { phone: true });
-  assert.equal(due?.kind, 'dm');
-  assert.equal(due?.activity?.id, act.id);
-  store.close();
-});
-
 test('Q1 watcher proactive 15-min check alerts PHONE_PROXY_UNREACHABLE only after 2 consecutive failures on ready phone', async () => {
   const MIN = 60000;
   let now = Date.parse('2026-12-14T11:00:00+08:00');

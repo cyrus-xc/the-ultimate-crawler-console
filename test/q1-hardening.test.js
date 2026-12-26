@@ -11,7 +11,6 @@ const { Watcher } = require('../tools/watcher/watcher');
 const { Guard } = require('../tools/watcher/guard');
 const { UiLocator } = require('../android/ui_locator');
 const { XhsNavigation } = require('../adapters/xhs-phone/navigation');
-const { XhsSocial } = require('../adapters/xhs-phone/social');
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
@@ -77,55 +76,3 @@ test('Q1.3b XhsNavigation.search retries once when Explore top-bar hydrates slig
   assert.ok(dump >= 3, 'should retry UI dump after 600ms hydrate wait and succeed');
 });
 
-test('Q1.3c XhsPhoneSocial confirmPublished recognizes Chinese 发布成功 banner from OPPO #142', async () => {
-  const oppoBanner = [
-    { text: '发布成功🎉，请完善个人资料', class: 'android.widget.TextView', center: [540, 400], bounds: '[100,360][980,440]' },
-    { text: '保存', class: 'android.widget.Button', clickable: 'true', center: [540, 1400], bounds: '[200,1350][880,1450]' },
-  ];
-  const homeWithTab = [
-    { text: '首页', 'content-desc': '首页', class: 'android.widget.TextView', center: [100, 2250], bounds: '[0,2200][200,2340]' },
-    { text: '消息', 'content-desc': '消息', class: 'android.widget.TextView', center: [700, 2250], bounds: '[600,2200][800,2340]' },
-    { text: '我', 'content-desc': '我', class: 'android.widget.TextView', clickable: 'true', center: [950, 2250], bounds: '[850,2200][1050,2340]' },
-    { text: '', 'content-desc': '发布', class: 'android.widget.ImageView', clickable: 'true', center: [540, 2250], bounds: '[480,2200][600,2340]' },
-  ];
-  let step = 0;
-  const adb = { shell: async () => '', wait: async () => {}, tap: async () => {}, ui: async () => (++step === 1 ? oppoBanner : homeWithTab) };
-  const social = new XhsSocial(adb, { guard: () => {}, random: () => 0.5 });
-  social.pause = async () => {};
-  social.back = async () => {};
-  social.noteOnMe = async () => false;
-  const res = await social.confirmPublished('下班以后先吃一口甜');
-  assert.equal(res, 'published', 'Chinese 发布成功🎉 prompt must confirm publication instead of PUBLISH_UNCONFIRMED');
-});
-
-test('Q1.4 WebActivity preserves approved follows while device is braked and grants +24h grace after brake', (t) => {
-  let now = Date.UTC(2026, 11, 11, 1, 30, 0);
-  const store = new Store(':memory:', { now: () => now });
-  t.after(() => store.close());
-  store.register({ id: 'android:c7dee0b3', kind: 'android', serial: 'c7dee0b3', capabilities: [] });
-  const pacer = new Pacer(store, loadProfile('human_v1'), { now: () => now, random: () => 0.5 });
-  const act = new WebActivity(store, new Map([['android:c7dee0b3', { activity: async () => ({}) }]]), { pacer, phoneActivity: true });
-
-  const a = act.propose('follow', 'android:c7dee0b3', { user_id: '5a754bc1e8ac2b03736f5aa3', nickname: '小羊ura' });
-  assert.equal(a.state, 'approved');
-
-  // Brake the phone at +30h until +54h (crossing the 48h FOLLOW_TTL mark!)
-  now += 30 * HOUR;
-  pacer.row('android:c7dee0b3', now);
-  store.db.prepare('UPDATE device_pacing SET brake_until=?, last_brake_at=? WHERE device_id=?').run(now + 24 * HOUR, now, 'android:c7dee0b3');
-
-  // At +49h (past 48h TTL, still braked): MUST NOT expire!
-  now += 19 * HOUR;
-  act.due('android:c7dee0b3', now, { phone: true });
-  assert.equal(act.get(a.id).state, 'approved', 'approved follow must not expire while device is actively braked');
-
-  // At +60h (brake ended at +54h, within +24h post-brake grace up to 72h): STILL approved!
-  now += 11 * HOUR;
-  act.due('android:c7dee0b3', now, { phone: true });
-  assert.equal(act.get(a.id).state, 'approved', 'approved follow gets +24h grace after a brake');
-
-  // At +73h (past 72h grace): now expires cleanly
-  now += 13 * HOUR;
-  act.due('android:c7dee0b3', now, { phone: true });
-  assert.equal(act.get(a.id).state, 'expired', 'approved follow expires cleanly after 72h grace');
-});

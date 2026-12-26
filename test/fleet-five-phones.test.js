@@ -12,7 +12,6 @@ const { pacedAccepts } = require('../service/worker');
 const { WebActivity } = require('../service/web_activity');
 const { PhoneWarmup } = require('../service/phone_warmup');
 const { readPowerBattery } = require('../service/fleet_roles');
-const { applyReroutes } = require('../service/activity_reroute');
 const { sharedExits } = require('../tools/watcher/phone_proxy');
 const planner = require('../tools/watcher/behavior_planner');
 
@@ -241,13 +240,11 @@ test('a phone at 25 % keeps campaign work only, its other work goes to the healt
   assert.equal(f.claim([P1]).device_id, P1);
 });
 
-test('a phone at 15 % takes nothing at all, not even a campaign read, an approved follow or browsing', (t) => {
+test('a phone at 15 % takes nothing at all, not even a campaign read or browsing', (t) => {
   const f = powered(t);
-  const activity = new WebActivity(f.store, new Map(FIVE.map((id) => [id, { activity: async () => ({}) }])), { pacer: f.pacer, plan: { devices: {} }, phoneActivity: true });
-  activity.due = () => 'an approved follow';
   const warmup = new PhoneWarmup(f.store, {}, { browse: async () => {}, pacer: f.pacer });
-  const does = (id) => [activity.phoneJob(id, f.clock.at), warmup.inSession(id, { manual: 1 }, f.clock.at)];
-  assert.deepEqual(does(P1), ['an approved follow', true]);
+  const does = (id) => [warmup.inSession(id, { manual: 1 }, f.clock.at)];
+  assert.deepEqual(does(P1), [true]);
   f.say({ [P1]: 'CRITICAL_BATTERY_PARK' });
   for (const priority of ['background', 'normal', 'campaign']) {
     assert.equal(f.takes(priority).includes(P1), false, priority);
@@ -255,13 +252,13 @@ test('a phone at 15 % takes nothing at all, not even a campaign read, an approve
   }
   const seen = f.pacer.view(P1);
   assert.deepEqual([seen.state, seen.reason, seen.battery_state], ['rest', 'CRITICAL_BATTERY_PARK', 'CRITICAL_BATTERY_PARK']);
-  assert.deepEqual(does(P1), [null, false]);
+  assert.deepEqual(does(P1), [false]);
   f.read({ priority: 'campaign', routing: { device_ids: [P1] } });
   assert.equal(f.claim([P1]), null);
   assert.deepEqual(f.covers(), [P4]);
   // At 25 % it still does its approved work, and no longer browses to pass the time.
   f.say({ [P1]: 'LOW_BATTERY_SHED' });
-  assert.deepEqual(does(P1), ['an approved follow', false]);
+  assert.deepEqual(does(P1), [false]);
 });
 
 test('a phone that charges or is back above the mark works again at once, while its standby stays for half an hour', (t) => {
@@ -382,26 +379,6 @@ test('a phone without its own line, or without its hours of sleep, in config/pac
 });
 
 // 12-22 and 12-23: four moves were ordered and not one follow moved. The new follow is created a moment after the look.
-test('the follows of a stopped phone move to a phone that works, not to one that waits as a standby', (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reroute-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const f = fleet(t, { file: path.join(dir, 'queue.db') });
-  const activity = new WebActivity(f.store, new Map(FIVE.map((id) => [id, { activity: async () => ({}) }])), { pacer: f.pacer, plan: { devices: {} }, phoneActivity: true });
-  const follow = activity.propose('follow', P1, { user_id: 'a'.repeat(24) });
-  f.pacer.started(P1, 'profile.posts');
-  f.pacer.finished(P1, 'VERIFICATION_REQUIRED');
-  fs.mkdirSync(path.join(dir, 'brain'));
-  fs.writeFileSync(path.join(dir, 'brain', 'reroute.json'), JSON.stringify({ sources: { [P1]: { to: [P5, P2], since: NOON, expires_at: NOON + HOUR } } }));
-  assert.deepEqual(f.covers(), [P4], 'the first standby covers, the second one goes on waiting');
-  let at = NOON + MIN;
-  Object.defineProperty(f.clock, 'at', { get: () => at++ });
-  const [done] = applyReroutes(activity);
-  assert.deepEqual([done.moved.length, done.parked], [1, 0]);
-  const moved = activity.get(done.moved[0]);
-  assert.deepEqual([moved.device_id, moved.payload.user_id], [P2, 'a'.repeat(24)]);
-  assert.equal(activity.get(follow.id).result.code, 'REROUTED');
-});
-
 test('phones told to sleep after each other in a circle keep their own hours instead of stopping the scheduler', (t) => {
   const sleep = { [P1]: ['23:00', '04:00'], [P2]: ['03:00', '08:00'], [P3]: ['06:00', '10:00'] };
   const f = fleet(t, { android: { sleep, sleep_after: { [P1]: P2, [P2]: P1, [P3]: P3 } } });

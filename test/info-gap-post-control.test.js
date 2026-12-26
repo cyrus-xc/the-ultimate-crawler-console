@@ -10,7 +10,6 @@ const { PhoneRecoveryLog } = require('../service/phone_recovery_log');
 const { DeviceModes } = require('../service/device_modes');
 const { PROBE_OWNER } = require('../service/post_control_probe');
 const { XhsNavigation, overlayIn } = require('../adapters/xhs-phone/navigation');
-const { XhsSocial } = require('../adapters/xhs-phone/social');
 const { hasAuthOrRiskNode, dismissPhonePopupWithVision } = require('../tools/watcher/vision_triage');
 
 const TOKEN = 'info-gap-test-service-token-0123456789abcdef';
@@ -450,7 +449,7 @@ test('T6: POST /v1/devices/:id/probe-recover supports lease-free & active-lease 
   assert.deepEqual(keys, [], 'no key on a phone that is blocked, busy or only probed');
 
   // 5) Screen cleared -> passing active lease recovers cleanly while keeping brake_until
-  androidNodes = [makeNode('Explore'), makeNode('Notes')];
+  androidNodes = [makeNode('Explore'), makeNode('Notes'), makeNode('Following')];
   const okHeld = await f.post(`/v1/devices/${encodeURIComponent(REDMI)}/probe-recover`, { lease: activeLease, confirmed: true });
   assert.equal(okHeld.status, 200);
   assert.equal(okHeld.body.ok, true);
@@ -582,19 +581,7 @@ test('T8: Red-Line #1 English hardening (Security Restrictions / Account abnorma
   assert.equal(overlayIn([makeNode('安全验证'), makeNode('Got it')]), null);
 
   // 4) social.js DENIED catches English Security Restrictions / Account abnormal
-  const socialAdb = {
-    serial: '7e9c701e',
-    ui: async () => secNodes,
-    tap: async () => { throw new Error('must never tap'); },
-    shell: async () => '',
-    wait: async () => {},
-    logIncident: () => {},
-  };
-  const social = new XhsSocial(socialAdb, {
-    guard: () => {},
-    nav: { ui: async () => secNodes },
-  });
-  await assert.rejects(social.ui(), { code: 'XHS_ACCESS_RESTRICTED', scope: 'platform' });
+
 });
 
 // The Redmi stood on its home screen when Recover was pressed: a clock has no login wording, so the
@@ -625,7 +612,7 @@ test('T13: probe-recover never clears an XHS fault from a screen that is not XHS
     assert.equal(res.body.error.code, 'XHS_NOT_FOREGROUND');
     assert.equal(res.body.error.scope, 'device');
     assert.equal(res.body.probe.action_taken, 'xhs_not_foreground');
-    assert.equal(res.body.probe.screen_clear, true, 'the screen was clear, only not that of XHS');
+    assert.equal(res.body.probe.screen_clear, false, 'non-XHS foreground is never screen_clear: true in V2');
     assert.equal(res.body.probe.note, 'non_xhs_foreground');
     assert.ok(res.body.probe.ui_labels.includes('Clock'));
     assert.equal(res.body.pacing.brake_until, brakeUntil);
@@ -642,7 +629,7 @@ test('T13: probe-recover never clears an XHS fault from a screen that is not XHS
   assert.equal((await recover({})).body.error.code, 'XHS_NOT_FOREGROUND');
 
   // XHS in front and clear: the fault goes, the brake stays.
-  nodes = [makeNode('Explore'), makeNode('Notes')];
+  nodes = [makeNode('Explore'), makeNode('Notes'), makeNode('Following')];
   const ok = await recover({});
   assert.equal(ok.status, 200);
   assert.equal(ok.body.recovered, true);

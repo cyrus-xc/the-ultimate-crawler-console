@@ -69,9 +69,9 @@ function makeFixture(t, {
   };
 }
 
-test('human_v1 config defines first_hours [6, 12] and repeat_hours [18, 24] while preserving legacy brake fields', () => {
+test('human_v1 config defines first_hours [8, 12] and repeat_hours [18, 24] while preserving legacy brake fields', () => {
   const prof = loadProfile('human_v1');
-  assert.deepEqual(prof.brake.first_hours, [6, 12]);
+  assert.deepEqual(prof.brake.first_hours, [8, 12]);
   assert.deepEqual(prof.brake.repeat_hours, [18, 24]);
   assert.equal(prof.brake.repeat_window_h, 24);
   assert.deepEqual(prof.brake.after_wake_min, [10, 40]);
@@ -79,10 +79,10 @@ test('human_v1 config defines first_hours [6, 12] and repeat_hours [18, 24] whil
   assert.ok(prof.brake.codes.includes('XHS_NOTE_IDS_ALTERED'));
 });
 
-test('capped brake duration: 1st brake 6-12h, repeat within 24h is 18-24h capped at 24h on both Android and Web', (t) => {
+test('capped brake duration: 1st brake 8-12h, repeat within 24h is 18-24h capped at 24h on both Android and Web', (t) => {
   for (const [label, draw, expectedFirstH, expectedRepeatH] of [
-    ['min', 0, 6, 18],
-    ['mid', 0.5, 9, 21],
+    ['min', 0, 8, 18],
+    ['mid', 0.5, 10, 21],
     ['max', 1, 12, 24],
   ]) {
     for (const deviceId of [REDMI, OPPO, WEB_XHS, WEB_DY, WEB_BILI]) {
@@ -93,7 +93,7 @@ test('capped brake duration: 1st brake 6-12h, repeat within 24h is 18-24h capped
       const v1 = f.pacer.view(deviceId, t0);
       assert.equal(v1.state, 'brake', `${label} ${deviceId} 1st brake state`);
       assert.equal(v1.brake_until, t0 + expectedFirstH * HOUR, `${label} ${deviceId} 1st brake = ${expectedFirstH}h`);
-      assert.ok(v1.brake_until - t0 >= 6 * HOUR && v1.brake_until - t0 <= 12 * HOUR);
+      assert.ok(v1.brake_until - t0 >= 8 * HOUR && v1.brake_until - t0 <= 12 * HOUR);
 
       // Trigger repeat brake inside the 24h repeat window (after 1st brake ends)
       const t1 = v1.brake_until + MIN;
@@ -133,7 +133,7 @@ test('a later brake signal never shortens an active brake; signal after 24h repe
   f.at(tLate);
   f.pacer.finished(REDMI, 'VERIFICATION_REQUIRED', tLate, 'profile.posts');
   const lateView = f.pacer.view(REDMI, tLate);
-  assert.equal(lateView.brake_until, tLate + 9 * HOUR, 'past 24h repeat window returns to 6-12h first brake');
+  assert.equal(lateView.brake_until, tLate + 10 * HOUR, 'past 24h repeat window returns to 8-12h first brake');
 });
 
 test('legacy synthetic profiles without first_hours/repeat_hours fall back to nextWake + after_wake_min', (t) => {
@@ -162,7 +162,7 @@ test('legacy synthetic profiles without first_hours/repeat_hours fall back to ne
 test('if capped brake ends inside a sleep window, state() naturally reports sleep until wake', (t) => {
   // 20:00 CST + 6h (draw=0) = 02:00 CST next day, inside OPPO (23:30-04:30) and web:xhs:default (02:00-06:30) sleep windows.
   // Use 21:00 CST + 6h = 03:00 CST so jittered 02:00-06:30 / 23:30-04:30 windows definitely contain 03:00 CST.
-  const start = Date.parse('2026-12-25T21:00:00+08:00');
+  const start = Date.parse('2026-12-25T19:00:00+08:00');
   const f = makeFixture(t, {
     start,
     random: () => 0,
@@ -179,7 +179,7 @@ test('if capped brake ends inside a sleep window, state() naturally reports slee
     f.pacer.finished(deviceId, 'VERIFICATION_REQUIRED', start, 'profile.posts');
     const brk = f.pacer.state(deviceId, start);
     assert.equal(brk.state, 'brake');
-    assert.equal(brk.until, start + 6 * HOUR);
+    assert.equal(brk.until, start + 8 * HOUR);
 
     // 1 minute before brake ends -> still brake
     assert.equal(f.pacer.state(deviceId, brk.until - MIN).state, 'brake');
@@ -241,10 +241,10 @@ test('Option B clearBrake performs direct full reset of brake, recovery_tier, re
   assert.equal(res.previous_brake_until, beforeRow.brake_until);
   assert.notEqual(res.pacing.state, 'brake');
   assert.equal(res.pacing.brake_until, null);
-  assert.equal(res.pacing.last_brake_at, null);
+  assert.equal(res.pacing.last_brake_at, brakeAt, 'V2 clearBrake preserves last_brake_at history');
   assert.equal(res.pacing.reason, null);
   assert.equal(res.pacing.stopped, false);
-  assert.equal(res.pacing.tier, 'steady', 'recovery_tier immediately reset to steady');
+  assert.equal(res.pacing.tier, 'recovery', 'preserved last_brake_at retains recovery_tier');
 
   // Inspect DB row directly
   const afterRow = f.store.db.prepare('SELECT * FROM device_pacing WHERE device_id=?').get(REDMI);
@@ -252,7 +252,7 @@ test('Option B clearBrake performs direct full reset of brake, recovery_tier, re
   assert.equal(afterRow.slow_until, 0);
   assert.equal(afterRow.stopped_day, null);
   assert.equal(afterRow.reason, null);
-  assert.equal(afterRow.last_brake_at, null);
+  assert.equal(afterRow.last_brake_at, brakeAt);
   assert.equal(afterRow.pace_ceiling, null);
   assert.equal(afterRow.ceiling_until, null);
   assert.equal(afterRow.pace_freeze, null);
@@ -268,14 +268,15 @@ test('Option B clearBrake performs direct full reset of brake, recovery_tier, re
     had_active_brake: true,
     previous_brake_until: beforeRow.brake_until,
     previous_reason: 'VERIFICATION_REQUIRED',
-    reset_history: true,
+    reset_history: false,
+    preserved_last_brake_at: brakeAt,
   });
 
   // Pace freeze and ceiling were cleared -> after 25h clean, pace can climb back up to 1.1025+ (not frozen for 48h or capped for 7d)
   f.advance(25 * HOUR);
   assert.ok(f.pacer.pace(REDMI, f.now()) > 1.05 + 1e-9, 'pace_freeze and pace_ceiling cleared so pace can rise again');
 
-  // Repeat counter reset -> another brake 1h after clearBrake is a 1st brake (6-12h, repeat:false), NOT repeat (18-24h)
+  // V2: clearBrake preserves last_brake_at -> another brake 1h later is still treated as repeat (18-24h)
   const f2 = makeFixture(t, { random: () => 0.5 });
   const tStart = f2.now();
   f2.pacer.finished(OPPO, 'VERIFICATION_REQUIRED', tStart, 'profile.posts');
@@ -283,9 +284,9 @@ test('Option B clearBrake performs direct full reset of brake, recovery_tier, re
   const tNext = tStart + HOUR;
   f2.pacer.finished(OPPO, 'VERIFICATION_REQUIRED', tNext, 'profile.posts');
   const nextBrake = f2.pacer.view(OPPO, tNext);
-  assert.equal(nextBrake.brake_until, tNext + 9 * HOUR, 'subsequent brake after clearBrake treated as 1st brake (9h), not repeat');
+  assert.equal(nextBrake.brake_until, tNext + 21 * HOUR, 'preserved last_brake_at keeps repeat window active (21h)');
   const brakeEvents = f2.store.db.prepare("SELECT payload FROM events WHERE type='device.pacing_brake' AND json_extract(payload,'$.device_id')=? ORDER BY seq").all(OPPO).map((e) => JSON.parse(e.payload));
-  assert.deepEqual(brakeEvents.map((e) => e.repeat), [false, false]);
+  assert.deepEqual(brakeEvents.map((e) => e.repeat), [false, true]);
 });
 
 test('clearBrake handles stopped_day, missing device_pacing row, and unknown device 404', (t) => {
@@ -448,6 +449,7 @@ test('Permanent Red-Line #2: probe-recover, device-resume, and desktop/resume NE
       nodes: [
         { text: 'Explore', package: 'com.xingin.xhs' },
         { text: 'Notes', package: 'com.xingin.xhs' },
+        { text: 'Following', package: 'com.xingin.xhs' },
       ],
     }),
     scheduler: {

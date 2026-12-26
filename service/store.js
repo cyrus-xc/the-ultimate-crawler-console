@@ -7,6 +7,7 @@ const TERMINAL = new Set(['succeeded','partial','failed','cancelled']);
 const {persistResult}=require('./result_evidence');
 const {REPAIRABLE_UI_CODES,APP_ENDED_CODES,SEARCH_FILTER_MISSES,WEB_LONE_FAILURES,WEB_LONE_EXCLUDE_CODES,uiCode,profilePageMiss,appEnds}=require('./failure_codes');
 const {authStateOf}=require('./auth_risk');
+const {defaultPoisonFile,isTargetQuarantined}=require('./poison_targets');
 const {StoreSchema,parse,webDevicePlatform,DEFAULT_EXTERNAL_LEASE_IDLE_MS,parseExternalIdleTimeoutMs}=require('./store_schema');
 const {withLeases}=require('./store_leases'),{withRecovery}=require('./store_recovery'),{withAccounts}=require('./store_accounts'),{withDiagnostics}=require('./store_diagnostics');
 class Store extends withDiagnostics(withAccounts(withRecovery(withLeases(StoreSchema)))) {
@@ -111,12 +112,28 @@ class Store extends withDiagnostics(withAccounts(withRecovery(withLeases(StoreSc
     const recovering=new Set();
     try{for(const r of this.db.prepare('SELECT device_id FROM device_pacing WHERE pace_ceiling IS NOT NULL AND ceiling_until>?').all(now))recovering.add(r.device_id);}catch{}
     const boundedProfile=payload?.operation==='profile.posts'&&Number.isFinite(payload?.params?.max_items)&&payload.params.max_items>0&&!payload?.params?.native_request?.profile_walk;
-    const preferWeb=!payload?.params?.native_request?.representation&&payload?.priority!=='campaign'&&(boundedProfile||(payload?.priority==='background'&&['profile.posts','post.detail'].includes(payload?.operation)));
+    const explicitSingleKind=payload?.routing?.kinds?.length===1?payload.routing.kinds[0]:null;
+    const detailHasToken=payload?.operation==='post.detail'&&this.requiresXsecToken(payload);
+    const preferWeb=explicitSingleKind?explicitSingleKind==='web'
+      :(!payload?.params?.native_request?.representation&&(detailHasToken||(payload?.priority!=='campaign'&&(boundedProfile||(payload?.priority==='background'&&payload?.operation==='profile.posts')))));
     const kindRank=d=>preferWeb?(d.kind==='web'?0:1):(d.kind==='android'?0:1);
     return [...devices].sort((a,b)=>kindRank(a)-kindRank(b)||(recovering.has(a.id)?1:0)-(recovering.has(b.id)?1:0)||(used.get(a.id)||0)-(used.get(b.id)||0)||a.id.localeCompare(b.id));
   }
-  compatible(d,p) {
-    return (!p.params.native_request?.representation||d.kind===(p.params.native_request.representation==='ui_identity'?'android':'web')) && p.routing.kinds.includes(d.kind) && (!p.routing.device_ids.length||p.routing.device_ids.includes(d.id)) &&
+  requiresXsecToken(p){
+    if(!p)return false;
+    const nr=p.params?.native_request;
+    if(nr?.xsec_token||nr?.capture_share===true)return true;
+    if(nr?.representation&&nr.representation!=='ui_identity')return true;
+    return Array.isArray(p.targets)&&p.targets.some(t=>typeof t?.observed_url==='string'&&/[?&]xsec_token=/.test(t.observed_url));
+  }
+  allowsPostDetailFallback(p){
+    return p?.operation==='post.detail'&&['xiaohongshu','douyin'].includes(p.platform)&&!p.routing?.device_ids?.length
+      &&!p.params?.native_request?.representation&&!this.requiresXsecToken(p)
+      &&Array.isArray(p.routing?.kinds)&&p.routing.kinds.length>0&&p.routing.kinds.every(k=>k==='web'||k==='android');
+  }
+  compatible(d,p,{allowPostDetailFallback=false}={}) {
+    const kindOk=p.routing.kinds.includes(d.kind)||(allowPostDetailFallback&&this.allowsPostDetailFallback(p)&&['web','android'].includes(d.kind));
+    return (!p.params.native_request?.representation||d.kind===(p.params.native_request.representation==='ui_identity'?'android':'web')) && kindOk && (!p.routing.device_ids.length||p.routing.device_ids.includes(d.id)) &&
       d.capabilities.some(c=>c.platform===p.platform&&c.operation===p.operation && (p.params.native_request?.kind!=='location_page'||(c.native_kinds||[]).includes('location_page')) && (p.params.native_request?.representation==='ui_identity'?(c.representations||[]).includes('ui_identity'):(!c.representations||c.representations.includes(p.params.native_request?.representation))) &&
         (!p.params.sort || (Array.isArray(c.sorts)&&c.sorts.includes(p.params.sort))) &&
         (!p.params.filters || Object.keys(p.params.filters).every(k=>(c.filters||[]).includes(k))));
@@ -174,7 +191,7 @@ class Store extends withDiagnostics(withAccounts(withRecovery(withLeases(StoreSc
         if(this.now()-row.queued_at>=p.limits.queue_timeout_seconds*1000 && !running) {
           this.db.prepare("UPDATE units SET state='failed',error=? WHERE request_id=? AND state='queued'").run(canonical({code:'QUEUE_DEADLINE'}),r.id);this.settle(r.id);continue;
         }
-        const candidates=devices.filter(d=>this.compatible(d,p));
+        const candidates=devices.filter(d=>this.compatible(d,p,{allowPostDetailFallback:true}));
         const healthy=candidates.filter(d=>this.healthy(d,p));
         if(!healthy.length) {
           // No registered device yet is an initial configuration wait. Existing failed devices are terminal until explicit retry.
@@ -186,7 +203,13 @@ class Store extends withDiagnostics(withAccounts(withRecovery(withLeases(StoreSc
         }
         const free=this.preferredDevices(healthy.filter(d=>!d.owner && (deviceIds===null || deviceIds.includes(d.id)) && (!this.modes||this.modes.accepts(d.id,p)) && (!accepts||accepts(d.id,p))), p);
         let unit,device,waitingReason;
+        const poisonFile=defaultPoisonFile(this);
         for(const queued of units){
+          const qEntry=isTargetQuarantined(poisonFile,p.platform,parse(queued.target),this.now());
+          if(qEntry){
+            this.db.prepare("UPDATE units SET state='failed',error=? WHERE id=?").run(canonical({code:'TARGET_QUARANTINED',scope:'item',until:qEntry.expires_at}),queued.id);
+            continue;
+          }
           const excluded=parse(queued.excluded);
           device=free.find(d=>!excluded.includes(d.id));
           if(device){unit=queued;break;}

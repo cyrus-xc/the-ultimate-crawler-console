@@ -1,8 +1,8 @@
 'use strict';
-// Qwen 3.8FN Anti-Bot Daily Rhythm Planner:
-// Generates persona-shaped, anti-repeat daily caps, hourly activity curves, burst styles,
-// and proactive friction pre-brakes within code-enforced hard bounds from config/pacing.json
-// across all 5 active devices (65% XHS / 25% Douyin / 10% Bilibili fleet target).
+// Qwen Anti-Bot Daily Rhythm Planner (UCC Flat Crawl-First V2):
+// Generates anti-repeat daily caps, anti-correlated hourly curves, burst styles,
+// and proactive friction pre-brakes within independent per-platform safe ceilings
+// from config/pacing.json across all 5 active pure-crawl lanes (no relative-share throttling).
 const fs = require('node:fs');
 const path = require('node:path');
 const { configuredRoleConfig, computeWarmIn, scaleCap, readStandbyDirective } = require('../../service/fleet_roles');
@@ -16,14 +16,15 @@ const FORCED_PREBRAKE_HOURS = 48;
 const needsBrakeProtection = (brakeActive, hoursSinceBrake) =>
   Boolean(brakeActive) || (hoursSinceBrake !== null && hoursSinceBrake < FORCED_PREBRAKE_HOURS);
 
-const FLEET_TARGET_SHARE = { xiaohongshu: 65, douyin: 25, bili: 10 };
+// Steady-state observational reference (~63% XHS / ~22% Douyin / ~15% Bili); never used to throttle healthy lanes.
+const FLEET_TARGET_SHARE = { xiaohongshu: 63, douyin: 22, bili: 15 };
 
 const PERSONAS = {
-  'android:7e9c701e': { name: 'Redmi (阿杰)', profile: 'Shanghai tech worker / night owl; zero-warmup XHS crawl+social mode (follow/DM/post active), active lunch 12-13 and late evening 20-24 CST, sleeps 05-10' },
-  'android:c7dee0b3': { name: 'OPPO (小满)', profile: 'Shanghai foodie on isolated Unicom IP; zero-warmup XHS crawl+social mode (follow/DM/post active), active morning 08-10, lunch 12-14, evening 19-23 CST, sleeps 23:30-04:30' },
-  'web:xhs:default': { name: 'Web XHS (林夏)', profile: '24/7 conditional XHS web account (zero /browse warmup, strict daily/hourly/search caps); active daytime 09-18 and evening 19-23 CST with light overnight trickle' },
-  'web:douyin:default': { name: 'Web Douyin', profile: '24/7 Shanghai F&B Douyin browser (25% fleet share); daytime discovery+profiles 08-22 CST, overnight 02-07 CST profile-refresh-only (search.posts hard-blocked at night)' },
-  'web:bili:default': { name: 'Web Bilibili', profile: '24/7 Shanghai F&B Bilibili HTTP+WBI crawler (10% fleet share, zero phone contention, escalating backoff on RATE_LIMITED); steady daytime discovery+metrics and light overnight refresh' },
+  'android:7e9c701e': { name: 'Redmi XHS', profile: 'Pure-crawl XHS Android lane on isolated residential IP; independent safe ceiling [105,130]/day, active midday and evening CST with intra-day breaks, sleeps 05:00-10:00 CST' },
+  'android:c7dee0b3': { name: 'OPPO XHS', profile: 'Pure-crawl XHS Android lane on isolated residential IP; independent safe ceiling [105,130]/day, active morning/lunch/early evening CST anti-correlated with Redmi, sleeps 23:30-04:30 CST' },
+  'web:xhs:default': { name: 'Web XHS', profile: 'Pure-crawl XHS web lane; independent safe ceiling [145,175]/day, active daytime and evening CST with clean breaks, sleeps 02:00-06:30 CST' },
+  'web:douyin:default': { name: 'Web Douyin', profile: 'Pure-crawl Douyin web lane; independent safe ceiling [125,145]/day (never throttled by XHS pauses), daytime discovery+profiles, sleeps 02:00-07:00 CST' },
+  'web:bili:default': { name: 'Web Bilibili', profile: 'Pure-crawl Bilibili HTTP+WBI lane; independent safe ceiling [95,115]/day (never throttled by XHS pauses, escalating backoff on RATE_LIMITED), steady 24/7 crawl' },
 };
 
 // Fallback only: the live sleep windows come from config/pacing.json human_v1.android.sleep.
@@ -84,9 +85,9 @@ function computeShareStatus(platform, fleetShare) {
   const actual = use24 ? a24.pct : (Number.isFinite(a7.pct) ? a7.pct : null);
   if (!Number.isFinite(actual)) return null;
   const deltaPp = round1(actual - target);
-  const status = deltaPp >= 10 ? 'OVER_TARGET' : (deltaPp <= -10 ? 'UNDER_TARGET' : 'ON_TARGET');
+  // UCC V2: independent per-platform safe ceilings — never throttle a healthy platform via OVER_TARGET.
   return {
-    platform, actual_pct: actual, target_pct: target, delta_pp: deltaPp, status,
+    platform, actual_pct: actual, target_pct: target, delta_pp: deltaPp, status: 'INDEPENDENT_CEILING',
     ...(excluded.size ? { renormalized: true, excluded_platforms: [...excluded] } : {}),
   };
 }
@@ -162,14 +163,14 @@ function collectFleetShare(db, now = Date.now(), { deviceIds = Object.keys(PERSO
   };
 }
 
-const SYSTEM = `You are an anti-bot human behavior designer for a 5-device Xiaohongshu / Douyin / Bilibili crawler fleet targeting a 65% XHS / 25% Douyin / 10% Bilibili split.
-Operating modes: zero-warmup phone/web mode (no idle feed browsing; real follow/DM/post stay active), staggered 5h sleep on Android phones, and 24/7 web mode (Douyin 02:00-07:00 CST is profile-refresh-only with search.posts blocked; XHS & Bili web run 24/7 under strict caps).
-Given a device's persona, day-of-week, past 3 days' actual item counts, recent friction signals (timeouts, UI warnings, brakes), fleet 24h/7d platform share % vs 65/25/10 target, and strict [daily_min, daily_max] bounds, output a realistic NON-ROBOTIC daily rhythm plan for TODAY.
+const SYSTEM = `You are an anti-bot pacing designer for a 5-lane pure-crawl Xiaohongshu / Douyin / Bilibili fleet operating under independent per-platform safe ceilings (no relative-share throttling).
+Operating modes: 100% pure-crawl mode (no posting, no social actions, no idle browse warmup; putDown HOME-key idle guard active), staggered sleep windows (OPPO 23:30-04:30, web:xhs 02:00-06:30, Redmi 05:00-10:00, web:douyin 02:00-07:00 CST), and active 5-lane rotation with clear intra-day cool-off breaks.
+Given a lane's profile, day-of-week, past 3 days' actual item counts, recent friction signals, and independent [daily_min, daily_max] safe bounds, output a realistic NON-ROBOTIC daily rhythm plan for TODAY.
 Hard rules:
 1. NEVER pick the same daily_cap two days in a row — deliberately vary by at least 6-15% from yesterday's actual count while staying strictly inside [daily_min, daily_max].
 2. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier between 1.12 and 1.30. If telemetry.brake_active is true the device is STILL INSIDE an active platform brake (brake_remaining_hours left, hours_since_brake is 0): this is NOT "no friction"; plan the hours after it resumes with the same conservative post-brake protection. Client/item validation bugs in non_antibot_errors_24h (e.g. INVALID_BUDGET) are NOT anti-bot friction and must NEVER trigger friction_prebrake. NEVER cite any error code in reason that does not appear verbatim in this device's telemetry.friction_codes or last_brake_reason.
-3. When clean (no pre-brake), strictly obey share_status (when fleet_share.excluded_platforms is non-empty, every device of those platforms waits for human verification: share_status already uses fleet_share.effective_target_pct renormalized over the healthy platforms, so never raise caps to compensate for an excluded platform): if status is "OVER_TARGET" (actual_pct > target_pct + 10pp), keep daily_cap MODERATE (<= lower-to-mid 65% of [daily_min, daily_max]), burst_style="medium_casual", gap_multiplier >= 1.02, and NEVER claim a "deficit" or raise to max. If "UNDER_TARGET", lean higher within bounds.
-4. Build a natural 24-hour CST human curve using peak_hours (2-4 active hours) and quiet_hours (2-4 WAKING dip hours like 10-11 or 15-17; on phones NEVER include any hour listed in sleep_hours; for 24/7 web accounts include light overnight hours if appropriate) matching the persona & weekday/weekend.
+3. Independent per-platform safe ceilings: NEVER throttle healthy Douyin or Bilibili lanes down because an XHS lane paused or braked. Each healthy lane plans freely inside its own [daily_min, daily_max] safe ceiling.
+4. Build a natural 24-hour CST human curve using peak_hours (2-4 active hours) and quiet_hours (2-4 WAKING cool-off dip hours like 10-11 or 15-17; on phones NEVER include any hour listed in sleep_hours).
 Return strict JSON only:
 {
   "daily_cap": <int inside [daily_min, daily_max]>,
@@ -260,17 +261,7 @@ function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount
     style = 'medium_casual';
     gMul = Math.min(gMul, 1.08);
   }
-  // Share-direction guard: when platform is significantly OVER_TARGET (+10pp+), prevent ceiling cap / short_snappy / contradictory "deficit" reason
-  const overTarget = !prebrake && shareStatus && shareStatus.status === 'OVER_TARGET';
-  if (overTarget) {
-    const moderateMax = Math.round(lo + (hi - lo) * 0.65);
-    if (cap > moderateMax) cap = moderateMax;
-    if (Number.isFinite(yesterdayCount) && Math.abs(cap - yesterdayCount) < 3 && moderateMax - lo >= 10) {
-      cap = cap - 7 >= lo ? cap - 7 : Math.min(moderateMax, cap + 7);
-    }
-    if (style === 'short_snappy') style = 'medium_casual';
-    gMul = Math.max(gMul, 1.02);
-  }
+  // UCC V2: independent per-platform safe ceilings — never throttle healthy lanes based on relative fleet share.
 
   const sleepSet = new Set(Array.isArray(sleepHours) ? sleepHours.map(Number).filter(h => Number.isInteger(h) && h >= 0 && h < 24) : []);
   const uniq = arr => [...new Set(arr)];
@@ -294,7 +285,7 @@ function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount
     if (bogus.length) {
       reason = prebrake
         ? `Friction/recovery pre-brake active (friction=${frictionCount}, brake_h=${hoursSinceBrake ?? 'none'}).`
-        : 'Clean telemetry (0 anti-bot friction); pacing tuned to 65/25/10 fleet target.';
+        : 'Clean telemetry (0 anti-bot friction); pacing within independent safe ceiling.';
     }
   }
   // The model denied (or never gave) the protection the code enforces: its reason would contradict the plan.
@@ -303,9 +294,7 @@ function parseBehaviorAnswer(answer, bounds, { frictionCount = 0, yesterdayCount
       ? 'Active platform brake; conservative post-brake resume enforced by code.'
       : `Brake ended ${hoursSinceBrake}h ago (<${FORCED_PREBRAKE_HOURS}h); conservative post-brake pacing enforced by code.`;
   }
-  if (overTarget && /\b(deficit|boost|raise[ds]?\s+to\s+max|max\s+cap|under[- ]?target)\b/i.test(reason)) {
-    reason = `${shareStatus.platform} over target (${shareStatus.actual_pct}% vs ${shareStatus.target_pct}%); kept moderate cap (${cap}) with steady pacing.`;
-  }
+
   return {
     daily_cap: cap,
     hourly_weights: buildHourlyWeights(peak, quiet),
@@ -346,8 +335,9 @@ function collectDeviceTelemetry(db, deviceId, now) {
   const nonAntibotTotal = nonAntibotCodes.reduce((s, r) => s + r.n, 0);
   let pacingRow = {};
   try { pacingRow = db.prepare("SELECT * FROM device_pacing WHERE device_id=?").get(deviceId) || {}; } catch {}
-  const brakeRef = Math.max(pacingRow.last_brake_at || 0, pacingRow.brake_until || 0);
-  const brakeActive = Boolean(pacingRow.brake_until && pacingRow.brake_until > now);
+  const isFirstClassB = pacingRow.brake_class === 'B' && !pacingRow.last_hard_brake_at;
+  const brakeRef = isFirstClassB ? 0 : Math.max(pacingRow.last_hard_brake_at || pacingRow.last_brake_at || 0, pacingRow.brake_until || 0);
+  const brakeActive = Boolean(!isFirstClassB && pacingRow.brake_until && pacingRow.brake_until > now);
   // Never negative: 12-22 a brake with 11 h left read as -11 and the model called it "no friction".
   // Floor, so "within 48 h" does not end half an hour early.
   const hoursSinceBrake = brakeRef > 0 ? Math.max(0, Math.floor((now - brakeRef) / HOUR)) : null;
@@ -402,14 +392,14 @@ function boundsForDevice(pacingCfg, deviceId, hoursSinceBrake, { now = Date.now(
   return { daily_min: lo, daily_max: hi, tier: inRec ? 'recovery' : 'steady', ...(roleCfg.role !== 'active' ? { role: roleCfg.role } : {}) };
 }
 
-const BATCH_SYSTEM = `You are an anti-bot human behavior architect coordinating a 5-device Xiaohongshu / Douyin / Bilibili crawler fleet targeting 65% XHS / 25% Douyin / 10% Bilibili share.
-Fleet mode: zero-warmup phone & web mode (idle feed browsing OFF; real follow/DM/post preserved), staggered 5h sleep on Android phones, and 24/7 web mode (Douyin 02:00-07:00 CST is profile-refresh-only with search.posts blocked; XHS web & Bilibili web run 24/7 under strict caps).
-Given all devices with their personas, weekday, fleet 24h/7d platform share % vs 65/25/10 target, past 3 days' item counts, 24h friction counts, and strict [daily_min, daily_max] bounds, output a realistic NON-ROBOTIC daily rhythm plan for EACH device.
+const BATCH_SYSTEM = `You are an anti-bot pacing architect coordinating a 5-lane pure-crawl Xiaohongshu / Douyin / Bilibili fleet under independent per-platform safe ceilings (no relative-share throttling).
+Fleet mode: 100% pure-crawl mode (no posting, no social actions, no idle browse warmup; putDown HOME-key idle guard active), staggered sleep windows (OPPO 23:30-04:30, web:xhs 02:00-06:30, Redmi 05:00-10:00, web:douyin 02:00-07:00 CST), and active 5-lane rotation with clear intra-day cool-off breaks.
+Given all lanes with their profiles, weekday, past 3 days' item counts, 24h friction counts, and independent [daily_min, daily_max] safe bounds, output a realistic NON-ROBOTIC daily rhythm plan for EACH lane.
 Hard rules:
 1. NEVER pick the same daily_cap two days in a row — vary by at least 6-15% from yesterday's count while staying strictly inside [daily_min, daily_max].
-2. ANTI-CORRELATE devices: Android phones (Redmi vs OPPO) MUST have ZERO overlapping peak_hours, DIFFERENT daily_cap values, varied burst_style, and quiet_hours picked strictly from WAKING dip hours (NEVER include any hour from that phone's sleep_hours!). Also stagger peak_hours across web:xhs:default, web:douyin:default, and web:bili:default.
+2. ANTI-CORRELATE lanes: Android phones (Redmi vs OPPO) MUST have ZERO overlapping peak_hours, DIFFERENT daily_cap values, varied burst_style, and quiet_hours picked strictly from WAKING cool-off dip hours (NEVER include any hour from that phone's sleep_hours!). Also stagger peak_hours across web:xhs:default, web:douyin:default, and web:bili:default.
 3. If friction_24h >= 2 OR (hours_since_brake !== null && hours_since_brake < 72), set friction_prebrake=true, pick daily_cap in the LOWER third of [daily_min, daily_max], burst_style="cautious_slow", and gap_multiplier in [1.12, 1.30]. If telemetry.brake_active is true the device is STILL INSIDE an active platform brake (brake_remaining_hours left, hours_since_brake is 0): this is NOT "no friction"; plan the hours after it resumes with the same conservative post-brake protection. Client/item validation errors (non_antibot_errors_24h, e.g. INVALID_BUDGET) are NOT anti-bot friction and must NEVER trigger friction_prebrake. NEVER invent or cite an error code that is not verbatim in telemetry.friction_codes or last_brake_reason.
-4. When clean (no pre-brake), strictly follow each device's share_status (actual_pct vs target_pct; if fleet_share.excluded_platforms is non-empty those platforms wait for human verification and target_pct is already renormalized over healthy platforms — never compensate for them): if share_status.status === "OVER_TARGET", keep daily_cap MODERATE (<= lower-to-mid 65% of bounds, NEVER max cap, NEVER burst_style="short_snappy", NEVER call it a "deficit"). Only nudge caps higher when share_status.status === "UNDER_TARGET" (e.g., Douyin/Bilibili below target; keep Douyin 02-07 CST quiet for overnight profile refreshes).
+4. Independent per-platform safe ceilings: NEVER throttle healthy Douyin or Bilibili lanes down because an XHS lane paused or braked. Each healthy lane plans freely inside its own [daily_min, daily_max] safe ceiling.
 5. Output STRICT JSON ONLY mapping EVERY requested device_id -> plan object:
 {
   "<device_id>": {

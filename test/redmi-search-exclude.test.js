@@ -104,7 +104,7 @@ test('Safety controls remain intact alongside permanent Redmi search.posts exclu
   assert.equal(profile.web.devices[XHS_WEB].reserve.campaign.daily, 10);
   assert.equal(profile.web.devices[XHS_WEB].reserve.normal.daily, 30);
   assert.equal(profile.web.devices['web:douyin:default'].reserve.campaign.daily, 6);
-  assert.equal(profile.web.devices['web:douyin:default'].reserve.normal.daily, 20);
+  assert.equal(profile.web.devices['web:douyin:default'].reserve.normal.daily, 5);
   assert.equal(profile.web.devices['web:bili:default'].reserve.campaign.daily, 6);
   assert.equal(profile.web.devices['web:bili:default'].reserve.normal.daily, 15);
 });

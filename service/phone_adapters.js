@@ -254,7 +254,7 @@ function createPhoneMultiplexer({ xhs = null, douyin = null, bili = null, utilit
     execute: (ctx) => pickAdapter(ctx).execute(ctx),
     // No clipboard helper (Redmi: no Chrome) = no Chinese text: no DM, post or topic read.
     textInput: xhs ? xhs.textInput !== false : attached.some((a) => a.textInput === true),
-    activity: activityEnabled && typeof xhs?.activity === 'function' ? (...args) => xhs.activity(...args) : undefined,
+    activity: undefined,
     finishCleanup: async (lease) => {
       let firstError = null;
       for (const adapter of attached) {

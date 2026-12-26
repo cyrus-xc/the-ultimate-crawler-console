@@ -88,23 +88,8 @@ async function start({env=process.env,listen=true}={}){
     browseEnabled:phoneWarmupBrowse,
     // With a pacing profile, warm-up runs as daytime sessions and in pacing breaks.
     pacer,sessions:!!pacer,
-    // Approved phone activities take the phone from browsing (webActivity is set below).
-    activityDue:id=>!!webActivity?.phoneWants(id),
     onError:error=>process.stderr.write((error.code||'WARMUP_SCHEDULER_FAILED')+'\n'),
    }).start();
-  }
-  // Web activity (browse in breaks, approved follows/posts/DMs/inbox) needs a pacing profile.
-  // CRAWLER_WEB_BROWSE_MINUTES=0 disables /browse warmup while preserving follow/DM/post/inbox/topics/reply.
-  if(pacer&&env.CRAWLER_WEB_ACTIVITY!=='0'){
-   const {WebActivity}=require('./web_activity');
-   const rawBrowse=env.CRAWLER_WEB_BROWSE_MINUTES;
-   const parsedBrowse=rawBrowse!==undefined&&rawBrowse!==''?Number(rawBrowse):undefined;
-   const browseMinutesPerDay=Number.isFinite(parsedBrowse)&&parsedBrowse>=0?parsedBrowse:undefined;
-   const autoApproveFollow=env.FOLLOW_AUTO_APPROVE!=='0';
-   webActivity=new WebActivity(store,adapters,{pacer,
-    ...(browseMinutesPerDay!==undefined?{browseMinutesPerDay}:{}),autoApproveFollow,
-    // PHONE_ACTIVITY=1 for every phone, or a comma list of phone ids.
-    phoneActivity,onError:error=>process.stderr.write((error.code||'WEB_ACTIVITY_FAILED')+String.fromCharCode(10))}).start();
   }
   const {ResultRetention,retentionDays}=require('./result_retention');
   retention=new ResultRetention(store,{days:retentionDays(env.CRAWLER_RESULT_RETENTION_DAYS),onError:error=>process.stderr.write((error.code||'RESULT_RETENTION_FAILED')+'\n')}).start();

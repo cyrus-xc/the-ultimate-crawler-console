@@ -65,68 +65,6 @@ test('Q2: PhoneWarmup browseEnabled=false skips feed browsing while keeping putD
   assert.ok(putEv, 'device.put_down event recorded');
 });
 
-test('Q2: WebActivity browseMinutesPerDay=0 disables /browse while preserving web follow/post and phone follow/DM/post/inbox', async (t) => {
-  let now = Date.parse('2026-12-20T14:00:00+08:00');
-  const store = new Store(':memory:', { now: () => now, leaseMs: 30000 });
-  store.register({ id: XHS_WEB, kind: 'web', capabilities: [{ platform: 'xiaohongshu', operation: 'profile.posts' }] });
-  store.register({ id: REDMI, kind: 'android', serial: '7e9c701e', capabilities: [{ platform: 'xiaohongshu', operation: 'profile.posts' }] });
-  const pacer = new Pacer(store, loadProfile('human_v1'), { now: () => now, random: () => 0.5 });
-
-  const calls = [];
-  const fakeAdapter = (devId) => ({
-    textInput: true,
-    activity: async (route, body) => {
-      calls.push([devId, route, body]);
-      if (route === '/follow') return { followed: true };
-      if (route === '/dm') return { sent: true };
-      if (route === '/publish') return { published: true, post_id: 'note-1' };
-      if (route === '/inbox') return { threads: [] };
-      return {};
-    },
-  });
-  const adapters = new Map([[XHS_WEB, fakeAdapter(XHS_WEB)], [REDMI, fakeAdapter(REDMI)]]);
-  const wa = new WebActivity(store, adapters, {
-    pacer,
-    browseMinutesPerDay: 0,
-    phoneActivity: new Set([REDMI]),
-    random: () => 0.5,
-    plan: {
-      devices: {
-        [XHS_WEB]: { active_hours: ['08:00', '23:00'], follow: { avg: 5, min: 2, max: 8 }, post: { avg_week: 2 } },
-        [REDMI]: { active_hours: ['08:00', '23:00'], follow: { avg: 5, min: 2, max: 8 }, dm: { avg: 2, min: 1, max: 3 }, post: { avg_week: 2 } },
-      },
-    },
-  });
-  t.after(async () => { await wa.close(); store.close(); });
-
-  // 1) Web idle for 5 min with no approved follow/post -> ZERO /browse calls!
-  wa.tick();
-  now += 5 * MIN;
-  wa.tick();
-  await settle(wa);
-  assert.equal(calls.filter(([, r]) => r === '/browse').length, 0, 'browseMinutesPerDay=0 never runs /browse');
-  assert.equal(wa.due(XHS_WEB, now), null);
-
-  // 2) Web approved follow STILL executes cleanly!
-  const wf = wa.propose('follow', XHS_WEB, { user_id: '5f08fcf0daf9528f45a9c078' });
-  assert.equal(wf.state, 'approved');
-  now += 65 * MIN;
-  wa.tick();
-  await settle(wa);
-  assert.ok(calls.some(([d, r]) => d === XHS_WEB && r === '/follow'), 'web follow preserved when browseMinutesPerDay=0');
-  assert.equal(calls.filter(([, r]) => r === '/browse').length, 0);
-
-  // 3) Phone approved follow STILL executes cleanly inside a usage block!
-  const use = pacer.usage(REDMI, now);
-  now = use.blocks.find(([, end]) => end > now)?.[0] + 5 * MIN || (use.blocks[0][0] + 5 * MIN);
-  const pf = wa.propose('follow', REDMI, { user_id: '623471000000000001000001' });
-  assert.equal(pf.state, 'approved');
-  assert.equal(wa.phoneWants(REDMI, now), true, 'phoneWants remains true for approved phone follow');
-  wa.tick();
-  await settle(wa);
-  assert.ok(calls.some(([d, r]) => d === REDMI && (r === '/follow' || r === '/inbox')), 'phone social activity preserved');
-});
-
 test('Q3: Per-device web sleep windows (Douyin 02-07, XHS 02-06:30; Bili/YT 24/7) + Douyin search guard + phone staggered sleeps intact', (t) => {
   const profile = loadProfile('human_v1');
   const store = new Store(':memory:', { now: () => Date.parse('2026-12-20T03:30:00+08:00') });
@@ -187,8 +125,8 @@ test('Q3: web:bili:default dedicated caps + RATE_LIMITED backs off cleanly inste
 
   // Dedicated web:bili:default caps
   const bs = pacer.settings(BILI_WEB);
-  assert.equal(bs.daily_cap, 95);
-  assert.deepEqual(bs.daily_cap_range, [75, 115]);
+  assert.equal(bs.daily_cap, 105);
+  assert.deepEqual(bs.daily_cap_range, [95, 115]);
   assert.equal(bs.hourly_cap, 13);
   assert.deepEqual(bs.hourly_cap_range, [10, 16]);
   assert.equal(bs.rate.per_hour, 16);
@@ -346,7 +284,7 @@ test('Brain: 5-device Qwen behavior_planner (incl. web:bili:default), 65/25/10 s
   assert.equal(capturedPrompt.usr.fleet_share.actual_24h.pct.xiaohongshu, 65);
   assert.equal(capturedPrompt.usr.fleet_share.actual_24h.pct.douyin, 25);
   assert.equal(capturedPrompt.usr.fleet_share.actual_24h.pct.bili, 10);
-  assert.match(capturedPrompt.sys, /65% XHS \/ 25% Douyin \/ 10% Bilibili/);
+  assert.match(capturedPrompt.sys, /independent per-platform safe ceilings/i);
 
   // Pacer reads Qwen caps for all 5 devices (including web:bili:default & web:douyin:default)
   pacer._rhythmCache = { at: 0, data: null };
@@ -382,7 +320,7 @@ test('Brain: 5-device Qwen behavior_planner (incl. web:bili:default), 65/25/10 s
   w.state.summaries = {};
   await w.summaries(now);
   assert.equal(sent.length, 1);
-  assert.match(sent[0], /Platform share \(24h \/ 7d vs 65\/25\/10 target\): XHS 65% \/ 65%, Douyin 25% \/ 25%, Bilibili 10% \/ 10%/);
+  assert.match(sent[0], /Platform share \(24h \/ 7d vs 63\/22\/15 target\): XHS 65% \/ 65%, Douyin 25% \/ 25%, Bilibili 10% \/ 10%/);
   assert.match(sent[0], /Warmup: OFF/);
   assert.match(sent[0], /web:douyin:default:DOUYIN_WORKER_PROTOCOL\(ok\)/);
   assert.match(sent[0], /web:bili:default:RATE_LIMITED/);

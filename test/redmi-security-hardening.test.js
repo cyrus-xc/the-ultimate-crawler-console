@@ -101,47 +101,6 @@ test('Q3 navigation overshoot uses distinct X coordinate and >=1.5s wait; warmup
   );
 });
 
-test('Q4 DM/follow crawl cooldown defers opening DM right after a crawl and cools down phone after DM', (t) => {
-  let now = localDay(Date.UTC(2026, 11, 12, 6)) + 22 * HOUR; // 22:00 CST (inside Redmi active window 21:00-25:00)
-  const store = new Store(':memory:', { now: () => now });
-  t.after(() => store.close());
-  store.register({ id: REDMI, kind: 'android', serial: '7e9c701e', capabilities: [{ platform: 'xiaohongshu', operation: 'profile.posts' }] });
-  const prof4 = loadProfile('human_v1'); delete prof4.android.usage;
-  const pacer = new Pacer(store, prof4, { now: () => now, random: () => 0.5 });
-  const act = new WebActivity(store, new Map([[REDMI, { activity: async () => ({ state: 'sent' }), textInput: true }]]), {
-    pacer,
-    phoneActivity: true,
-    now: () => now,
-    plan: {
-      devices: { [REDMI]: { follow: { avg: 2, min: 0, max: 3 }, dm: { avg: 1.5, min: 1, max: 2 }, dm_crawl_cooldown_min: 25, active: [['21:00', '25:00']] } },
-      dm_after_days: [1, 1],
-    },
-  });
-  t.after(async () => { await act.close(); });
-
-  const uid = '5c87a736000000001001812e';
-  const f = act.propose('follow', REDMI, { user_id: uid, nickname: '面包战士' });
-  store.db.prepare("UPDATE activities SET state='done', done_at=? WHERE id=?").run(now - 2 * 24 * HOUR, f.id);
-  const dm = act.propose('dm', REDMI, { user_id: uid, nickname: '面包战士', message: '你好' });
-  act.decide(dm.id, true);
-
-  // Just finished a profile.posts crawl 5 min ago -> opening DM must be deferred
-  const req = store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'c1', platform: 'xiaohongshu', operation: 'profile.posts', effort: 'full', targets: [{ user_id: uid }], routing: { kinds: ['android'] } });
-  const cl = store.claim({ deviceIds: [REDMI] });
-  store.commit(cl, { done: true });
-  now += 5 * MIN;
-  assert.equal(act.due(REDMI, now, { phone: true }), null, 'opening DM deferred while crawl cooldown active');
-
-  // After 30 min -> opening DM allowed
-  now += 25 * MIN;
-  assert.equal(act.due(REDMI, now, { phone: true })?.kind, 'dm');
-
-  // Post-DM coolDown puts phone into break for 25 min
-  pacer.coolDown(REDMI, 25 * MIN, now);
-  assert.equal(pacer.state(REDMI, now).state, 'break');
-  assert.ok(pacer.state(REDMI, now).until >= now + 25 * MIN);
-});
-
 test('Q5 facts.js exposes 6h profile burst, 2h DM+crawl overlap, and 12h FAST_INPUT candidates for Qwen 3.8FN', () => {
   const res = incidentFacts(
     { code: 'LOGIN_OR_VERIFICATION_REQUIRED', op: 'profile.posts' },

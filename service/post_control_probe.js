@@ -49,6 +49,22 @@ function extractUiLabels(nodes) {
   return out;
 }
 
+const MIN_MEANINGFUL_UI_LABELS = 3;
+
+function meaningfulUiLabels(uiLabels) {
+  if (!Array.isArray(uiLabels)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of uiLabels) {
+    const s = String(raw || '').trim();
+    if (!s || /^[\s\p{P}\p{S}]+$/u.test(s)) continue;
+    if (seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  return out;
+}
+
 function evaluateAndroidNodes(nodes) {
   const list = Array.isArray(nodes) ? nodes : [];
   const packages = [...new Set(list.map((n) => n?.package).filter(Boolean))];
@@ -56,10 +72,18 @@ function evaluateAndroidNodes(nodes) {
   const xhsForeground = appPackages.includes('com.xingin.xhs');
   const blocked = hasAuthOrRiskNode(list);
   const uiLabels = extractUiLabels(list);
+  const meaningful = meaningfulUiLabels(uiLabels);
+  const degenerateDump = list.length > 0 && !blocked && meaningful.length < MIN_MEANINGFUL_UI_LABELS;
+  // Require real feed/profile/home structure (>=3 meaningful labels + xhsForeground === true).
+  // Degenerate 1-2 label dumps (e.g. ["关注"]) MUST be rejected as screenClear: false.
+  const screenClear = list.length === 0
+    ? null
+    : (!blocked && xhsForeground && !degenerateDump);
   return {
     xhsForeground,
     blocked,
-    screenClear: list.length > 0 ? !blocked : null,
+    screenClear,
+    degenerateDump,
     uiLabels,
     packages: packages.slice(0, 5),
   };
@@ -119,7 +143,12 @@ async function defaultAndroidProbe({ gateway, lease, device, signal, timeoutMs }
     authOk: null,
     xhsForeground: ev.xhsForeground,
     blocked: ev.blocked,
-    note: ev.blocked ? 'auth_or_risk_visible' : (ev.xhsForeground ? 'xhs_screen_clear' : 'non_xhs_foreground'),
+    degenerateDump: ev.degenerateDump,
+    note: ev.blocked
+      ? 'auth_or_risk_visible'
+      : (!ev.xhsForeground
+        ? 'non_xhs_foreground'
+        : (ev.degenerateDump ? 'degenerate_ui_dump' : 'xhs_screen_clear')),
     uiLabels: ev.uiLabels,
   };
 }
@@ -221,7 +250,14 @@ class PostControlProbe {
             authOk: null,
             xhsForeground: ev.xhsForeground,
             blocked: ev.blocked,
-            note: res.note ?? (ev.blocked ? 'auth_or_risk_visible' : (ev.xhsForeground ? 'xhs_screen_clear' : (ev.screenClear ? 'non_xhs_foreground' : 'empty_ui_tree'))),
+            degenerateDump: ev.degenerateDump,
+            note: res.note ?? (ev.blocked
+              ? 'auth_or_risk_visible'
+              : (!res.nodes.length
+                ? 'empty_ui_tree'
+                : (!ev.xhsForeground
+                  ? 'non_xhs_foreground'
+                  : (ev.degenerateDump ? 'degenerate_ui_dump' : 'xhs_screen_clear')))),
             uiLabels: ev.uiLabels,
           };
         }
@@ -331,8 +367,12 @@ class PostControlProbe {
             actionTaken = 'probe_failed';
           }
         } else if (dev.kind === 'android') {
-          if (res.blocked || res.screenClear === false) {
+          if (res.blocked) {
             actionTaken = 'still_blocked';
+          } else if (!res.xhsForeground) {
+            actionTaken = 'screen_clear_needs_confirm';
+          } else if (res.degenerateDump) {
+            actionTaken = 'probe_failed';
           } else if (res.screenClear === true) {
             const canAutoClear = res.xhsForeground && latestFaults.every(([, code]) => ANDROID_AUTO_CLEAR_FAULTS.has(code));
             if (canAutoClear) {
@@ -502,7 +542,7 @@ class PostControlProbe {
         }
 
         if (device.kind === 'android') {
-          if (res.blocked || res.screenClear === false) {
+          if (res.blocked) {
             const probe = this.recordProbeEvent(deviceId, {
               trigger: 'manual_probe',
               had_user_input: false,
@@ -521,29 +561,10 @@ class PostControlProbe {
               },
             };
           }
-          if (!res.ok || res.screenClear !== true) {
-            const probe = this.recordProbeEvent(deviceId, {
-              trigger: 'manual_probe',
-              had_user_input: false,
-              screen_clear: null,
-              auth_ok: null,
-              action_taken: 'probe_failed',
-              note: res.note || 'PROBE_FAILED',
-              ui_labels: res.uiLabels,
-            });
-            return {
-              status: 409,
-              body: {
-                error: { code: 'PROBE_FAILED', scope: 'device' },
-                probe,
-                pacing: this.pacingFor(deviceId),
-              },
-            };
-          }
           // The home screen or a clock says nothing about the XHS login: an XHS fault
           // goes only when XHS itself is on screen, clear of login and risk wording.
           const clearingXhs = platform === 'xiaohongshu' || (platform === null && Boolean(device.faults?.xiaohongshu));
-          if (clearingXhs && res.xhsForeground !== true) {
+          if (res.ok && clearingXhs && res.xhsForeground !== true) {
             const probe = this.recordProbeEvent(deviceId, {
               trigger: 'manual_probe',
               had_user_input: false,
@@ -557,6 +578,26 @@ class PostControlProbe {
               status: 409,
               body: {
                 error: { code: 'XHS_NOT_FOREGROUND', scope: 'device' },
+                probe,
+                pacing: this.pacingFor(deviceId),
+              },
+            };
+          }
+          const screenOk = clearingXhs ? res.screenClear === true : (!res.blocked && !res.degenerateDump && res.screenClear !== null);
+          if (!res.ok || !screenOk) {
+            const probe = this.recordProbeEvent(deviceId, {
+              trigger: 'manual_probe',
+              had_user_input: false,
+              screen_clear: res.screenClear === false ? false : null,
+              auth_ok: null,
+              action_taken: 'probe_failed',
+              note: res.note || 'PROBE_FAILED',
+              ui_labels: res.uiLabels,
+            });
+            return {
+              status: 409,
+              body: {
+                error: { code: 'PROBE_FAILED', scope: 'device' },
                 probe,
                 pacing: this.pacingFor(deviceId),
               },

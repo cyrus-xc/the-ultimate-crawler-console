@@ -4,10 +4,14 @@ const {resumePlan}=require('./resume');
 // have stopped. An unresolved adapter remains quarantined, never silently freed.
 // The pacer's per-device filter for a request: probation, exclusions and per-op
 // caps, and the day's campaign reserve that only campaign work may use.
-function pacedAccepts(pacer){
+function pacedAccepts(pacer,{checkReady=false}={}){
   if(!pacer?.excludes)return null;
   const pinned=(id,p)=>p.routing?.device_ids?.length===1&&p.routing.device_ids[0]===id;
-  return (id,p)=>!pacer.excludes(id,p.operation,undefined,{pinned:pinned(id,p),priority:p.priority||'normal'});
+  return (id,p)=>{
+    const priority=p.priority||'normal';
+    if(checkReady&&pacer.ready&&!pacer.ready(id,undefined,{priority}))return false;
+    return !pacer.excludes(id,p.operation,undefined,{pinned:pinned(id,p),priority});
+  };
 }
 class LocalWorker {
   constructor(store,adapters,{heartbeatMs=5000,stopTimeoutMs=10000,pacer=null}={}) {
@@ -18,9 +22,8 @@ class LocalWorker {
     let count=0,claim;
     // A paced device receives no new item until its gap/break/sleep ends.
     const modes=this.store.modes;
-    const deviceIds=[...this.adapters.keys()].filter(id=>(!this.pacer||this.pacer.ready(id))&&(!modes||modes.takesQueue(id)));
-    const pinned=(id,p)=>p.routing?.device_ids?.length===1&&p.routing.device_ids[0]===id;
-    const accepts=pacedAccepts(this.pacer);
+    const deviceIds=[...this.adapters.keys()].filter(id=>(!this.pacer||this.pacer.ready(id,undefined,{priority:'campaign'}))&&(!modes||modes.takesQueue(id)));
+    const accepts=pacedAccepts(this.pacer,{checkReady:true});
     while((claim=this.store.claim({deviceIds,accepts}))) {
       this.pacer?.started(claim.device_id,claim.payload.operation);
       const adapter=this.adapters.get(claim.device_id);

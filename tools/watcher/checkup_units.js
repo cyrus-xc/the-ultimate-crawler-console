@@ -15,7 +15,6 @@ const OPTIONAL_SERVICES={
  ...V2_SERVICES,
 };
 const TIMERS={
- 'crawler-posts-tick.timer':'post drafting',
  'crawler-fix-draft.timer':'the fix drafts',
  'kol-asset-auditor.timer':'KOL unified asset auditor',
  'food-creator-daily-am.timer':'XHS food daily (am)',
@@ -35,7 +34,6 @@ const TIMERS={
  'rulab-fashion-hydrate.timer':'R.u.LAB fashion pool hydrate',
 };
 const JOBS={
- 'crawler-posts-tick.service':'post drafting',
  'crawler-fix-draft.service':'the fix drafts',
  'kol-asset-auditor.service':'KOL unified asset auditor',
  'food-creator-daily@am.service':'XHS food daily (am)',
@@ -81,7 +79,7 @@ const AUX_JOBS={
 };
 const AUX_TIMERS=Object.fromEntries(Object.values(AUX_JOBS).map(j=>[j.timer,j]));
 const LEGACY_TIMERS=new Set(Object.values(LEGACY_JOB_TO_TIMER));
-const SOURCING_JOBS=new Set(Object.keys(JOBS).filter(u=>!/^crawler-(?:posts-tick|fix-draft)\.service$/.test(u)));
+const SOURCING_JOBS=new Set(Object.keys(JOBS).filter(u=>!/^crawler-fix-draft\.service$/.test(u)));
 const ORCHESTRATOR_UNIT='kol-collector-orchestrator.service';
 const ORCHESTRATOR_INGEST_ERR_THRESHOLD=3;
 const DAY=24*3600000,OFFSET=8*3600000;

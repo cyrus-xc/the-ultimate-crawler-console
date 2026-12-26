@@ -111,12 +111,13 @@ async function world(t, { answer = 'x' } = {}) {
   };
 }
 
-test('only the seventeen agreed playbooks exist (promote and demote are one pair)', () => {
+test('only the agreed V2 playbooks exist (pure-crawl + 4 bounded autonomy tools)', () => {
   assert.deepEqual(Object.keys(PLAYBOOKS).sort(), [
     'device.dismiss_harmless_popup', 'device.recover_web_session', 'device.soft_rest',
-    'fleet.apply_collector_backpressure', 'fleet.clear_backpressure', 'fleet.demote_hot_standby', 'fleet.promote_hot_standby', 'fleet.reroute_or_park_activities',
-    'phone.adb_reconnect_single', 'phone.frida_recycle', 'phone.proxy_restart_and_verify', 'phone.thermal_charge_guard', 'phone.usb_port_power_cycle',
+    'fleet.apply_collector_backpressure', 'fleet.clear_backpressure', 'fleet.demote_hot_standby', 'fleet.promote_hot_standby', 'fleet.rebalance_lane_overflow',
+    'phone.adb_reconnect_single', 'phone.canary_probe_and_restore', 'phone.clear_modal_and_home', 'phone.frida_recycle', 'phone.proxy_restart_and_verify', 'phone.thermal_charge_guard', 'phone.usb_port_power_cycle',
     'phone.wifi_enable_single', 'phone.idle_power_save', 'phone.degrade_flapping_usb',
+    'queue.quarantine_poison_target',
     'vision.inspect_screen', 'web.clean_stale_session'].sort());
 });
 
@@ -198,16 +199,8 @@ test('a residential line may change its address within the pinned ASN, but never
   assert.equal((await run({ [OPPO]: pinned })).code, 'EXIT_ASN_MISMATCH', 'an answer without an ASN proves nothing');
 });
 
-test('a Redmi brake brings in the standby, moves its follows, and holds collectors only when nobody is ready', async (t) => {
+test('a Redmi brake brings in the standby and holds collectors only when nobody is ready', async (t) => {
   const f = await world(t);
-  const activity = new WebActivity(f.store, new Map([OPPO, REDMI, SPARE].map((id) => [id, { activity: async () => ({}) }])), { pacer: f.pacer, plan: { devices: {} }, phoneActivity: true });
-  const insert = (kind, n, { state = 'approved', device = REDMI, age = HOUR, result = null } = {}) => Number(f.store.db.prepare(`INSERT INTO activities(kind,device_id,payload,state,created,decided,done_at,result)
-    VALUES (?,?,?,?,?,?,?,?)`).run(kind, device, JSON.stringify({ user_id: CREATOR(n), message: 'hi' }), state, f.now() - age, f.now() - age, state === 'failed' ? f.now() - age : null, result && JSON.stringify({ code: result })).lastInsertRowid);
-  const plain = insert('follow', 1);
-  const restricted = insert('follow', 2);
-  insert('follow', 2, { state: 'failed', device: OPPO, result: 'TARGET_ACCOUNT_RESTRICTED' });
-  const withDm = insert('follow', 3);
-  const oldDm = insert('dm', 3, { age: 80 * HOUR });
   await f.later(0);
   assert.equal(f.file('standby'), null);
 
@@ -215,18 +208,8 @@ test('a Redmi brake brings in the standby, moves its follows, and holds collecto
   const pacing = f.pacing();
   await f.later(5 * MIN);
   assert.deepEqual(Object.entries(f.file('standby').promoted).map(([id, e]) => [id, e.for_device_id, e.reason]), [[SPARE, REDMI, 'PHONE_BRAKED']]);
-  const move = f.file('reroute').sources[REDMI];
-  assert.deepEqual(move.to, [SPARE, OPPO], 'the standby first');
-  assert.deepEqual([move.stale_dms, move.quarantined_targets], [[oldDm], [CREATOR(2)]]);
   assert.equal(f.file('backpressure'), null, 'two phones are still ready');
   assert.deepEqual(f.pacing(), pacing, 'no brake, cap or speed changed');
-
-  activity.tick();
-  const rows = f.store.db.prepare("SELECT id,device_id,state,json_extract(payload,'$.user_id') uid FROM activities WHERE kind='follow' AND state<>'failed' ORDER BY id").all();
-  assert.deepEqual(rows.filter((r) => r.uid === CREATOR(1)).map((r) => [r.device_id, r.state]), [[REDMI, 'expired'], [SPARE, 'approved']]);
-  assert.deepEqual(rows.filter((r) => [restricted, withDm].includes(r.id)).map((r) => [r.device_id, r.state]), [[REDMI, 'approved'], [REDMI, 'approved']], 'a bad target and a follow a message waits for stay');
-  assert.equal(activity.get(oldDm).device_id, REDMI, 'a message never moves');
-  assert.equal(activity.get(plain).result.code, 'REROUTED');
 
   for (const id of [OPPO, SPARE]) f.store.modes.set(id, { mode: 'off', hours: 5 });
   await f.later(5 * MIN);
@@ -234,7 +217,7 @@ test('a Redmi brake brings in the standby, moves its follows, and holds collecto
   assert.deepEqual(Object.keys(held), ['xiaohongshu'], 'Douyin still has its session');
   assert.deepEqual([held.xiaohongshu.pause_min, held.xiaohongshu.ready_devices, Date.parse(held.xiaohongshu.until)], [30, 0, f.now() + 30 * MIN]);
   await f.later(15 * MIN);
-  for (const tool of ['fleet.promote_hot_standby', 'fleet.reroute_or_park_activities']) assert.deepEqual(f.statuses(tool), ['healed'], tool);
+  assert.deepEqual(f.statuses('fleet.promote_hot_standby'), ['healed'], 'fleet.promote_hot_standby');
 
   f.pass(10 * HOUR);
   for (const id of [OPPO, SPARE]) f.store.modes.set(id, { mode: 'mixed' });
@@ -285,7 +268,7 @@ test('only the named arguments of the right type are taken', async (t) => {
   assert.equal(await refused('fleet.apply_collector_backpressure', { platform: 'xiaohongshu', pause_min: 30, reason: 'TEST_WAIT' }), 'PLATFORM_HAS_READY_DEVICE');
   assert.equal(await refused('fleet.promote_hot_standby', { standby_id: SPARE, for_device_id: REDMI, reason: 'TEST_COVER' }), 'COVER_NOT_NEEDED');
   assert.equal(await refused('fleet.promote_hot_standby', { standby_id: OPPO, for_device_id: REDMI, reason: 'TEST_COVER' }), 'NOT_A_STANDBY');
-  assert.equal(await refused('fleet.reroute_or_park_activities', { from_device_id: REDMI }), 'NO_ACTIVITIES');
+  assert.equal(await refused('fleet.reroute_or_park_activities', { from_device_id: REDMI }), 'PLAYBOOK_UNKNOWN');
   assert.deepEqual(f.commands, []);
 });
 

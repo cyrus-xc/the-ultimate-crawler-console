@@ -112,7 +112,7 @@
       },
       "devices": {
         "android:7e9c701e": {
-          "daily_cap": 120,
+          "daily_cap": 118,
           "exclude_ops": [
             "search.posts"
           ],
@@ -163,10 +163,10 @@
               ]
             }
           },
-          "why": "2026-12-15 Qwen-randomized anti-bot pacing: 48h recovery [68,92] (avg 80) -> auto-promote to [102,138] (avg 120) with hourly jitter [10,16]->[14,22]",
+          "why": "UCC V2 independent safe ceiling [105,130]/day (avg 118), staggered sleep 05:00-10:00 CST, intra-day bursts & cool-off breaks, 3-class safety brake",
           "daily_cap_range": [
-            102,
-            138
+            105,
+            130
           ],
           "hourly_cap_range": [
             14,
@@ -221,7 +221,7 @@
           }
         },
         "android:c7dee0b3": {
-          "daily_cap": 120,
+          "daily_cap": 118,
           "exclude_ops": [
             "search.posts"
           ],
@@ -241,7 +241,7 @@
               "hourly": 2
             }
           },
-          "why": "2026-12-15 Qwen-randomized anti-bot pacing: 48h recovery [68,92] (avg 80) -> auto-promote to [102,138] (avg 120) with hourly jitter [10,16]->[14,22]",
+          "why": "UCC V2 independent safe ceiling [105,130]/day (avg 118), staggered sleep 23:30-04:30 CST, intra-day bursts & cool-off breaks, 3-class safety brake",
           "speed": {
             "max": 1
           },
@@ -280,8 +280,8 @@
             }
           },
           "daily_cap_range": [
-            102,
-            138
+            105,
+            130
           ],
           "hourly_cap_range": [
             14,
@@ -422,10 +422,10 @@
               1.6
             ]
           },
-          "why": "2026-12-21 overnight sleep 02:00-06:30 CST (zero /browse warmup, strict [142,176]/day & [16,24]/h & 14/d search; reserve 10 campaign + 30 normal unchanged)",
+          "why": "UCC V2 independent safe ceiling [145,175]/day (avg 160), sleep 02:00-06:30 CST, pure-crawl mode",
           "daily_cap_range": [
-            142,
-            176
+            145,
+            175
           ],
           "hourly_cap_range": [
             16,
@@ -433,10 +433,10 @@
           ]
         },
         "web:douyin:default": {
-          "why": "2026-12-21 25% fleet scale with full overnight sleep 02:00-07:00 CST (including profile.posts, aligned with night_exclude_ops & Loop 1 rest; 130/day [115,145], 13/h [10,15], search 9/d 2/h 12-20m gap).",
-          "daily_cap": 130,
+          "why": "UCC V2 independent safe ceiling [125,145]/day (avg 135), sleep 02:00-07:00 CST, normal reserve reclaimed 20->5",
+          "daily_cap": 135,
           "daily_cap_range": [
-            115,
+            125,
             145
           ],
           "hourly_cap": 13,
@@ -456,12 +456,12 @@
             ]
           },
           "reserve": {
-            "why": "Keep 6/day for campaign Douyin reads and 20/day for normal discovery sessions; remaining budget drives 24/7 catalog refresh.",
+            "why": "UCC V2: reclaim stranded normal reserve 20->5 while keeping 6/day for campaign Douyin reads.",
             "campaign": {
               "daily": 6
             },
             "normal": {
-              "daily": 20
+              "daily": 5
             }
           },
           "op_caps": {
@@ -485,10 +485,10 @@
           }
         },
         "web:bili:default": {
-          "why": "2026-12-16 10% fleet scale (24/7 HTTP+WBI crawler, 0 phone contention, RATE_LIMITED escalating backoff instead of permanent fault).",
-          "daily_cap": 95,
+          "why": "UCC V2 independent safe ceiling [95,115]/day (avg 105), never throttled when XHS phones pause/brake",
+          "daily_cap": 105,
           "daily_cap_range": [
-            75,
+            95,
             115
           ],
           "hourly_cap": 13,
@@ -581,15 +581,17 @@
         "VERIFICATION_REQUIRED",
         "CRAWLER_VERIFICATION_REQUIRED",
         "LOGIN_OR_VERIFICATION_REQUIRED",
+        "LOGIN_REQUIRED",
+        "XHS_ACCOUNT_RESTRICTED",
         "XHS_ACCESS_RESTRICTED",
         "XHS_NOTE_IDS_ALTERED",
         "CRAWLER_ACCESS_RESTRICTED",
         "ACCESS_RESTRICTED",
-        "UI_BLOCKED_BY_OVERLAY"
+        "PHONE_CAPTCHA"
       ],
       "repeat_window_h": 24,
       "first_hours": [
-        6,
+        8,
         12
       ],
       "repeat_hours": [
@@ -631,6 +633,90 @@
         "normal",
         "background"
       ]
+    },
+    "campaign_hourly_burst": 4,
+    "brake_classes": {
+      "why": "UCC V2 3-Class Safety Brake: Class A transient (0h brake, 2-5m cooldown), Class B soft risk (targeted op cooldown / 2-4h first soft rest w/o 48h recovery_tier), Class C hard risk (8-12h clean rest, 18-24h repeat).",
+      "class_a": {
+        "codes": [
+          "UI_BLOCKED_BY_OVERLAY",
+          "OBSERVER_DETACHED",
+          "APP_MAIN_PROCESS_MISMATCH",
+          "APP_NOT_READY",
+          "CAPTURE_TIMEOUT",
+          "DOUYIN_WORKER_PROTOCOL"
+        ],
+        "cooldown_min": [
+          2,
+          5
+        ],
+        "brake_hours": 0
+      },
+      "class_b": {
+        "rate_limit": {
+          "codes": [
+            "RATE_LIMITED"
+          ],
+          "cooldown_min": [
+            15,
+            30
+          ],
+          "repeat_window_h": 2,
+          "repeat_cooldown_min": [
+            60,
+            120
+          ]
+        },
+        "douyin_search_verification": {
+          "device_prefix": "web:douyin:",
+          "op": "search.posts",
+          "codes": [
+            "VERIFICATION_REQUIRED",
+            "CRAWLER_VERIFICATION_REQUIRED"
+          ],
+          "op_cooldown_min": [
+            30,
+            90
+          ]
+        },
+        "note_ids_altered": {
+          "codes": [
+            "XHS_NOTE_IDS_ALTERED"
+          ],
+          "repeat_window_h": 12,
+          "first_hours": [
+            2,
+            4
+          ],
+          "repeat_hours": [
+            6,
+            10
+          ],
+          "recovery_tier_on_first": false
+        }
+      },
+      "class_c": {
+        "codes": [
+          "XHS_ACCOUNT_RESTRICTED",
+          "LOGIN_REQUIRED",
+          "LOGIN_OR_VERIFICATION_REQUIRED",
+          "XHS_ACCESS_RESTRICTED",
+          "CRAWLER_ACCESS_RESTRICTED",
+          "ACCESS_RESTRICTED",
+          "VERIFICATION_REQUIRED",
+          "CRAWLER_VERIFICATION_REQUIRED",
+          "PHONE_CAPTCHA"
+        ],
+        "repeat_window_h": 24,
+        "first_hours": [
+          8,
+          12
+        ],
+        "repeat_hours": [
+          18,
+          24
+        ]
+      }
     }
   }
 }

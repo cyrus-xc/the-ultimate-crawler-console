@@ -32,6 +32,7 @@ const SHELL = Object.freeze({
   brightnessRead: 'settings get system screen_brightness',
   xhsProcessRead: 'ps -A -o pcpu,pid,args',
   topWindowRead: 'dumpsys window',
+  pressHome: 'input keyevent KEYCODE_HOME',
 });
 const SHELL_ALLOWED = new Set(Object.values(SHELL));
 // The exit is read as the XHS app's own user, so the check uses the route the app uses.
@@ -56,8 +57,10 @@ const ROUTES = [
   [/^\/v1\/device-leases$/, (b) => only(b, ['device_id', 'owner'])],
   [/^\/v1\/device-leases\/(?:heartbeat|release)$/, (b) => only(b, ['lease'])],
   [/^\/v1\/desktop\/close$/, (b) => only(b, ['lease'])],
-  // Returns a session to work. It can never clear a platform fault or a quarantine: a person does that.
-  [/^\/v1\/devices\/[^/]+\/recover$/, (b) => only(b, ['clear_faults', 'unquarantine', 'by', 'reason']) && b.clear_faults === false && b.unquarantine === false],
+  // Returns a session to work. Can only clear faults via verified canary probe (canary_verified:true, by:'brain-canary'); never blindly.
+  [/^\/v1\/devices\/[^/]+\/recover$/, (b) =>
+    (only(b, ['clear_faults', 'unquarantine', 'by', 'reason']) && b.clear_faults === false && b.unquarantine === false)
+    || (only(b, ['platform', 'clear_faults', 'unquarantine', 'canary_verified', 'by', 'reason']) && b.canary_verified === true && b.by === 'brain-canary')],
 ];
 function assertServiceCall(route, body) {
   if (!ROUTES.some(([path, allowed]) => path.test(route) && allowed(body))) refuse('RED_LINE_SERVICE_CALL', String(route).slice(0, 80));
@@ -82,4 +85,21 @@ function assertTap(nodes, target) {
   if (!(Array.isArray(target) ? parseDismissBox(target) : safeLabel(target))) refuse('RED_LINE_TAP_TARGET');
 }
 
-module.exports = { SHELL, exitCommand, SERIAL, assertAdb, assertServiceCall, assertDirective, assertTap, safeLabel, TAP_REFUSED, refuse };
+// Hard-lock against tapping install/upgrade/allow/auth buttons inside modal dismissal.
+const INSTALL_OR_UNSAFE_RE = /install|download|update now|upgrade now|free upgrade|立即升级|立即更新|马上更新|安装|下载|允许|开启|同意|登录|验证|切换账号/i;
+const FORBIDDEN_VISION_RE = /captcha|login|verif|restrict|own_account/i;
+
+function assertSafeModalDismiss(nodes, target, vision = null) {
+  if (vision && FORBIDDEN_VISION_RE.test(`${vision.screen_class || ''} ${vision.subject || ''} ${vision.class || ''}`)) {
+    refuse('RED_LINE_AUTH_SCREEN');
+  }
+  if (typeof target === 'string' && INSTALL_OR_UNSAFE_RE.test(target)) {
+    refuse('RED_LINE_INSTALL_OR_UNSAFE_TAP', target.slice(0, 40));
+  }
+  assertTap(nodes, target);
+}
+
+module.exports = {
+  SHELL, exitCommand, SERIAL, assertAdb, assertServiceCall, assertDirective, assertTap,
+  assertSafeModalDismiss, INSTALL_OR_UNSAFE_RE, safeLabel, TAP_REFUSED, refuse,
+};

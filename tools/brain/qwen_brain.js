@@ -17,7 +17,9 @@ const path = require('node:path');
 const { PLAYBOOKS } = require('./playbooks');
 const { notReady } = require('./playbook_fleet');
 const { screenOff } = require('./playbook_phone');
-const { assertDirective, assertAdb, assertTap, safeLabel, refuse } = require('./red_lines');
+const { assertDirective, assertAdb, assertTap, assertSafeModalDismiss, safeLabel, refuse } = require('./red_lines');
+const { findPoisonTargets } = require('../../service/poison_targets');
+const { readDirective } = require('./directives');
 const { assertWritable } = require('./live_guard');
 const { devicePlatforms } = require('../../service/fleet_roles');
 const { REPAIRABLE_UI_CODES } = require('../../service/failure_codes');
@@ -47,6 +49,14 @@ async function runTier0(ctx, snapshot, events, now = ctx.now()) {
     try { await steps[name](...args); } catch (error) { broken.push(name); process.stderr.write(`[brain] ${name}: ${error.code || error.message}\n`); }
   };
   await step('holdCollectors', now);                               // fleet.clear_backpressure, fleet.apply_collector_backpressure
+  // Quarantine repeated poison targets (>=2 consecutive platform-signal failures) to stop 16s re-dispatch loops.
+  try {
+    const activePoison = readDirective(ctx.healer.ctx, 'poison-targets', 'targets');
+    for (const p of findPoisonTargets(ctx.db, now)) {
+      if (activePoison[`${p.platform}:${p.target}`]) continue;
+      await ctx.playbook('queue.quarantine_poison_target', { platform: p.platform, target: p.target, reason: p.code }, { code: p.code, by: 'rule', why: `${p.count} consecutive platform-signal failures on target` });
+    }
+  } catch {}
   const moved = new Set(events.filter((e) => e.type === 'device.presence').map((e) => e.device_id));
   for (const seen of snapshot.devices) {
     const d = ctx.db.prepare('SELECT * FROM devices WHERE id=?').get(seen.id);
@@ -139,9 +149,12 @@ const USE = {
   'device.recover_web_session': 'Return a web session after a transient failure; worker_restart also restarts its browser.',
   'web.clean_stale_session': 'Remove the lock of a dead browser and return its web session.',
   'device.soft_rest': 'Let a device that is out of service anyway rest longer.',
-  'fleet.reroute_or_park_activities': 'Move the waiting follows of a device that is out.',
   'fleet.apply_collector_backpressure': 'Ask collectors to leave a platform alone while no device is ready for it.',
   'fleet.clear_backpressure': 'Tell collectors at once that a device is ready again.',
+  'phone.clear_modal_and_home': 'Vision-verified dismissal of a harmless leftover modal (Got it / Later / Close) and return to Android Home.',
+  'phone.canary_probe_and_restore': 'After a Class C rest ends, run 1 safe canary read to verify API health before restoring dispatch or extending rest.',
+  'fleet.rebalance_lane_overflow': 'Rebalance XHS overflow to healthy peer lanes and lift stale backpressure when peers have headroom.',
+  'queue.quarantine_poison_target': 'Quarantine a target for 6h after >=2 consecutive platform-signal failures on the exact same (platform, target).',
 };
 const wire = (tool) => tool.replaceAll('.', '__');   // a function name has no dot
 const unwire = (name) => String(name || '').replaceAll('__', '.');
@@ -185,9 +198,11 @@ function toolsFor(ctx, anomaly, now = ctx.now()) {
     const open = (id) => !!ctx.brain()?.isOpen(id, anomaly.error_code, tool, now);
     const free = rows.filter((d) => !open(d.id) && !(spec.observe && screenOff(ctx.healer.ctx, d.serial)));
     const ids = (kind) => free.filter((d) => d.kind === kind).map((d) => d.id);
+    const targets = [...new Set((anomaly.evidence || []).map((e) => e.target).filter((t) => typeof t === 'string' && t.length > 0))];
     const parameters = schemaOf(spec, {
       phone: ids('android'), web: ids('web'), serial: free.filter((d) => d.kind === 'android' && d.serial).map((d) => d.serial),
       device: free.filter((d) => notReady(ctx.healer.ctx, d)).map((d) => d.id), platform: platforms.filter((p) => !open('fleet:' + p)), code: codes,
+      target_id: targets,
     });
     return parameters ? [{ type: 'function', function: { name: wire(tool), description: USE[tool] || tool, parameters } }] : [];
   });
@@ -230,10 +245,12 @@ function checkAction(ctx, { action: { tool, args }, code }, anomaly, tools, now)
   assertDirective({ [tool]: args });                                         // no cap, pace or brake, by any name or depth
   const line = [args.command, args.cmd, args.shell, args.argv, args.args].flat().filter((x) => typeof x === 'string').join(' ');
   if (line || (!known && /adb|shell|exec/i.test(tool))) assertAdb(args.serial, line.replace(/^\s*adb\s+/, '').split(/\s+/));
-  if (/tap|click|swipe|input|dismiss/i.test(tool)) {
+  if (/tap|click|swipe|input|dismiss|clear_modal/i.test(tool)) {
     const target = args.label_or_box ?? args.label ?? args.box;
     if (/captcha|login|verif|restrict/i.test(`${anomaly.vision?.screen_class} ${anomaly.vision?.subject}`)) refuse('RED_LINE_AUTH_SCREEN');
-    if (anomaly.labels?.length) assertTap(anomaly.labels.map((text) => ({ text })), target);
+    if (/clear_modal/i.test(tool)) {
+      if (target !== undefined) assertSafeModalDismiss(anomaly.labels?.length ? anomaly.labels.map((text) => ({ text })) : [{ text: 'ok' }], target, anomaly.vision);
+    } else if (anomaly.labels?.length) assertTap(anomaly.labels.map((text) => ({ text })), target);
     else if (!safeLabel(target)) refuse('RED_LINE_TAP_TARGET');
   }
   if (!known) no('PLAYBOOK_UNKNOWN');

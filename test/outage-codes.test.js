@@ -23,9 +23,9 @@ test('it holds what xhs-analysis relied on, and the phone codes it was missing',
 
 test('a signal that brakes a device, or a link that is gone, is always on the list; our own misses never are',()=>{
  const brake=JSON.parse(fs.readFileSync(path.join(root,'config','pacing.json'),'utf8')).human_v1.brake.codes;
- const signals=codesOf('verification','restriction','risk');
- // An overlay brakes the phone too, but it is ours to close.
- assert.deepEqual(brake.filter(c=>!signals.has(c)),['UI_BLOCKED_BY_OVERLAY']);
+ const signals=codesOf('auth','verification','restriction','risk');
+ // V2 3-class brake: UI_BLOCKED_BY_OVERLAY is Class A (0h brake); every hard brake code is on the outage list.
+ assert.deepEqual(brake.filter(c=>!signals.has(c)),[]);
  const transport=codesOf('transport');
  assert.deepEqual([...USB_BLIP_CODES].filter(c=>!transport.has(c)),[]);
  for(const c of ['RATE_LIMITED','QUEUE_DEADLINE','DEVICES_BUSY','LOW_BATTERY_SHED','CRAWLER_TIMEOUT','UI_BLOCKED_BY_OVERLAY'])assert.ok(!codes.includes(c),c);

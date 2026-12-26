@@ -38,8 +38,8 @@ test('web:douyin:default (02:00-07:00) & web:xhs:default (02:00-06:30) enforce o
 
   // Douyin 25% fleet settings with full 02:00-07:00 CST sleep + night search guard
   const dy = pacer.settings('web:douyin:default');
-  assert.equal(dy.daily_cap, 130);
-  assert.deepEqual(dy.daily_cap_range, [115, 145]);
+  assert.equal(dy.daily_cap, 135);
+  assert.deepEqual(dy.daily_cap_range, [125, 145]);
   assert.equal(dy.hourly_cap, 13);
   assert.deepEqual(dy.hourly_cap_range, [10, 15]);
   assert.equal(dy.rate.per_hour, 13);
@@ -53,7 +53,7 @@ test('web:douyin:default (02:00-07:00) & web:xhs:default (02:00-06:30) enforce o
   assert.equal(profile.web.sleep['web:youtube:default'], undefined);
 
   // Priority reserves: campaign=6, normal=20 -> background keeps 26
-  assert.equal(pacer.kept('web:douyin:default', 'background'), 26);
+  assert.equal(pacer.kept('web:douyin:default', 'background'), 11);
   assert.equal(pacer.kept('web:douyin:default', 'normal'), 6);
   assert.equal(pacer.kept('web:douyin:default', 'campaign'), 0);
 

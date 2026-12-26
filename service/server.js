@@ -209,11 +209,13 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         const hasBody=Number(req.headers['content-length']||0)>0||!!req.headers['transfer-encoding'];
         const input=hasBody?await body(req):{};
         if(!input||typeof input!=='object'||Array.isArray(input))throw problem('INVALID_REQUEST',400);
-        const allowed=new Set(['platform','clear_faults','unquarantine','confirmed','by','reason']);
+        const allowed=new Set(['platform','clear_faults','unquarantine','confirmed','canary_verified','by','reason']);
         if(Object.keys(input).some(k=>!allowed.has(k)))throw problem('INVALID_REQUEST',400);
         if(input.clear_faults!==undefined&&typeof input.clear_faults!=='boolean')throw problem('INVALID_REQUEST',400);
         if(input.unquarantine!==undefined&&typeof input.unquarantine!=='boolean')throw problem('INVALID_REQUEST',400);
-        const result=store.guardedRecover(id,{platform:input.platform??null,clearFaults:input.clear_faults??true,unquarantine:input.unquarantine??true,confirmed:input.confirmed===true,by:typeof input.by==='string'?input.by:'api',reason:typeof input.reason==='string'?input.reason:'manual_recover'});
+        if(input.canary_verified!==undefined&&typeof input.canary_verified!=='boolean')throw problem('INVALID_REQUEST',400);
+        const canaryConfirmed=input.canary_verified===true&&input.by==='brain-canary';
+        const result=store.guardedRecover(id,{platform:input.platform??null,clearFaults:input.clear_faults??true,unquarantine:input.unquarantine??true,confirmed:input.confirmed===true||canaryConfirmed,by:typeof input.by==='string'?input.by:'api',reason:typeof input.reason==='string'?input.reason:'manual_recover'});
         gateway?.recoveryFaults?.delete(id);
         return send(200,result);
       }
@@ -237,55 +239,21 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         const id=decodeURIComponent(planRoute[1]);
         const device=store.devices().find(d=>d.id===id);
         if(!device)throw problem('DEVICE_NOT_FOUND',404);
-        const plan=pacer.plan(id),now=plan.now,day=require('./web_activity').activityDay(now);
-        const counts={};
-        if(webActivity)for(const kind of ['follow','dm','post'])counts[kind]={done:store.db.prepare("SELECT count(*) n FROM activities WHERE kind=? AND device_id=? AND state='done' AND done_at>=? AND coalesce(json_extract(payload,'$.dry_run'),0)=0").get(kind,id,day).n,
-          target:kind==='post'?null:webActivity.target(id,kind,day)};
+        const plan=pacer.plan(id);
         const warm=warmup?.latest?.(id);
-        const {kinds,fan_follow_min}=webActivity?.settingsFor(id)||{};
-        const enabled=Boolean(webActivity?.capable?.(device));
-        return send(200,{device_id:id,...plan,used_ms:warm?.elapsed_ms??null,counts,activity:{enabled,...(kinds?{kinds}:{}),...(fan_follow_min!==undefined?{fan_follow_min}:{})}});
+        return send(200,{device_id:id,...plan,used_ms:warm?.elapsed_ms??null,counts:{},activity:{enabled:false,mode:'pure_crawl'}});
       }
       if(url.pathname==='/v1/dm/threads'&&req.method==='GET'){
-        if(!webActivity)throw problem('ACTIVITY_UNAVAILABLE',503);
-        return send(200,{threads:webActivity.threads({since:Number(url.searchParams.get('since'))||0})});
+        return send(200,{threads:[],disabled:true,mode:'pure_crawl'});
       }
-      if(url.pathname==='/v1/dm/reply'&&req.method==='POST'){
-        if(!webActivity)throw problem('ACTIVITY_UNAVAILABLE',503);
-        const input=await body(req);
-        if(!input||typeof input.device_id!=='string'||typeof input.user_id!=='string'||typeof input.text!=='string')throw problem('INVALID_ACTIVITY',400);
-        return send(201,webActivity.reply(input.device_id,input.user_id,input.text,typeof input.by==='string'?input.by.slice(0,60):'operator'));
-      }
-      if(url.pathname==='/v1/dm/annotate'&&req.method==='POST'){
-        if(!webActivity)throw problem('ACTIVITY_UNAVAILABLE',503);
-        const input=await body(req);
-        if(!input||typeof input.device_id!=='string'||typeof input.user_id!=='string'||typeof input.fields!=='object'||!input.fields)throw problem('INVALID_ACTIVITY',400);
-        return send(200,webActivity.annotate(input.device_id,input.user_id,input.fields));
-      }
-      if(url.pathname==='/v1/activities/decide'&&req.method==='POST'){
-        if(!webActivity)throw problem('ACTIVITY_UNAVAILABLE',503);
-        const input=await body(req);
-        if(!input||!Number.isInteger(input.id)||typeof input.approved!=='boolean')throw problem('INVALID_ACTIVITY',400);
-        return send(200,webActivity.decide(input.id,input.approved,typeof input.by==='string'?input.by.slice(0,60):'operator'));
-      }
-      if(url.pathname==='/v1/activities/cleanup'&&req.method==='POST'){
-        if(!webActivity)throw problem('ACTIVITY_UNAVAILABLE',503);
-        const input=await body(req);
-        if(!input||input.apply!==undefined&&typeof input.apply!=='boolean'||!Object.keys(input).every(k=>['ids','apply','by'].includes(k)))throw problem('INVALID_ACTIVITY',400);
-        return send(200,webActivity.cleanup(input.ids,{apply:input.apply===true,by:typeof input.by==='string'?input.by.slice(0,60):'operator'}));
+      if(['/v1/dm/reply','/v1/dm/annotate','/v1/activities/decide','/v1/activities/cleanup'].includes(url.pathname)&&req.method==='POST'){
+        throw problem('ACTIVITY_DISABLED',410);
       }
       const activityRoute=url.pathname.match(/^\/v1\/activities(?:\/(\d+)\/(approve|reject)|\/(propose))?$/);
       if(activityRoute){
-        if(!webActivity)throw problem('ACTIVITY_UNAVAILABLE',503);
-        const [,id,action]=activityRoute;
-        const list=k=>url.searchParams.get(k)?url.searchParams.get(k).split(','):null;
-        if(!id&&req.method==='GET')return send(200,{activities:webActivity.list({states:list('state'),kinds:list('kind'),limit:Number(url.searchParams.get('limit'))||50})});
-        if(!id&&req.method==='POST'){
-          const input=await body(req);
-          if(!input||typeof input.kind!=='string'||typeof input.device_id!=='string'||typeof input.payload!=='object'||!Object.keys(input).every(k=>['kind','device_id','payload','note'].includes(k)))throw problem('INVALID_ACTIVITY',400);
-          return send(201,webActivity.propose(input.kind,input.device_id,input.payload,{note:typeof input.note==='string'?input.note.slice(0,500):null}));
-        }
-        if(id&&req.method==='POST'){const input=await body(req).catch(()=>({}));return send(200,webActivity.decide(Number(id),action==='approve',typeof input?.by==='string'?input.by.slice(0,40):'operator'));}
+        const [,id]=activityRoute;
+        if(!id&&req.method==='GET')return send(200,{activities:[],disabled:true,mode:'pure_crawl'});
+        throw problem('ACTIVITY_DISABLED',410);
       }
       if(url.pathname==='/v1/devices/modes'&&req.method==='GET'){
         if(!store.modes)throw problem('MODES_UNAVAILABLE',503);

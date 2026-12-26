@@ -114,7 +114,7 @@ test('an answer may not drop a finding, and code changes need a failure that cam
 });
 
 test('systemd output becomes findings only when something is wrong',()=>{
- const units=parseUnits('Id=ultimate-crawler.service\nActiveState=active\nUnitFileState=enabled\nResult=success\nExecMainExitTimestamp=\n\nId=crawler-posts-tick.timer\nActiveState=inactive\nUnitFileState=enabled\nResult=success\n\nId=crawler-fix-draft.timer\nActiveState=inactive\nUnitFileState=disabled\nResult=success\n\nId=crawler-posts-tick.service\nActiveState=failed\nUnitFileState=static\nResult=timeout\nExecMainExitTimestamp=@1796703410\n');
+ const units=parseUnits('Id=ultimate-crawler.service\nActiveState=active\nUnitFileState=enabled\nResult=success\nExecMainExitTimestamp=\n\nId=crawler-fix-draft.timer\nActiveState=inactive\nUnitFileState=enabled\nResult=success\n\nId=kol-asset-auditor.timer\nActiveState=inactive\nUnitFileState=disabled\nResult=success\n\nId=crawler-fix-draft.service\nActiveState=failed\nUnitFileState=static\nResult=timeout\nExecMainExitTimestamp=@1796703410\n');
  assert.equal(units.length,4);
  const at=1796703410000;
  assert.deepEqual(unitFindings(units,at-HOUR,at+HOUR).map(f=>[f.kind,f.must]),[['schedule_stopped',true],['job_failed',true]],'a schedule somebody disabled is not a problem');

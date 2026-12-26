@@ -404,12 +404,12 @@ test('a phone takes at most its hourly searches, even at the shortest gaps',t=>{
 // page was fixed; a live OPPO search passed on 12-06 07:40 and it searches again.
 test('each phone has its own day/hour caps and excluded operations; probation lowers them further',t=>{
  const live=profile.android.devices;
- assert.equal(live[REDMI].daily_cap,120,'the live config caps the Redmi steady-state at 120 (randomized [102,138])');
- assert.equal(live[ONEPLUS].daily_cap,120,'and OPPO at 120');
+ assert.equal(live[REDMI].daily_cap,118,'the live config caps the Redmi steady-state at 118 (randomized [105,130])');
+ assert.equal(live[ONEPLUS].daily_cap,118,'and OPPO at 118');
  assert.deepEqual(live[ONEPLUS].exclude_ops,['search.posts'],'OPPO permanently excludes phone search.posts');
  assert.deepEqual(live[REDMI].exclude_ops,['search.posts'],'Redmi permanently excludes phone search.posts');
  const f=pacing(t,afternoon,{devices:live});
- assert.equal(f.pacer.settings(REDMI).daily_cap,120);assert.equal(f.pacer.settings(ONEPLUS).daily_cap,120);
+ assert.equal(f.pacer.settings(REDMI).daily_cap,118);assert.equal(f.pacer.settings(ONEPLUS).daily_cap,118);
  assert.equal(f.pacer.settings(ONEPLUS).hourly_cap,18);assert.equal(f.pacer.settings('web:xhs:default').daily_cap,100,'web keeps its own');
  assert.equal(f.pacer.excludes(ONEPLUS,'search.posts'),true);assert.equal(f.pacer.excludes(ONEPLUS,'profile.posts'),false);
  assert.equal(f.pacer.excludes(REDMI,'search.posts'),true);assert.equal(f.pacer.excludes(REDMI,'profile.posts'),false);
@@ -422,7 +422,7 @@ test('each phone has its own day/hour caps and excluded operations; probation lo
  const until=new Date(afternoon+DAY).toISOString();
  const g=pacing(t,afternoon,{devices:live,probation:{[REDMI]:{until,daily_cap:50}}});
  assert.equal(g.pacer.settings(REDMI).daily_cap,50,'probation is lower still');
- g.at(afternoon+DAY+MIN);assert.equal(g.pacer.settings(REDMI).daily_cap,120,'then the device cap again');
+ g.at(afternoon+DAY+MIN);assert.equal(g.pacer.settings(REDMI).daily_cap,118,'then the device cap again');
 });
 
 // 12-06: OPPO searches again, but fewer than the Redmi until it has been clean

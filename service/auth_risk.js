@@ -7,6 +7,7 @@ const any=(...parts)=>new RegExp(parts.map(p=>p.source).join('|'),'i');
 
 // ---- words on a screen ----
 // A check or a login where the page should be. The phone transports stop on these at every look.
+const ACCOUNT_RESTRICTED_TEXT=/安全限制|Account abnormal|切换账号|Switch account|Security restrictions?/i;
 const VERIFICATION_TEXT=/安全验证|验证码|Verification code|보안 인증|인증 코드/i;
 const LOGIN_TEXT=/请先登录|登录后|账号(?:已退出登录|下线提示)|Sign in|Log in|로그인/i;
 const ACCOUNT_TEXT=any(VERIFICATION_TEXT,LOGIN_TEXT);
@@ -55,5 +56,5 @@ const authStateOf=code=>/VERIFICATION|CAPTCHA/i.test(code)?'verification_require
 // On a phone an unverified App version stops the platform as well, until a person has looked.
 const stopsPhonePlatform=code=>ACCOUNT_CODES.has(code)||code==='APP_VERSION_MISMATCH';
 
-module.exports={VERIFICATION_TEXT,LOGIN_TEXT,ACCOUNT_TEXT,DENIED_TEXT,FORBIDDEN_SCREEN_RE,AUTH_WORDS,RISK_WORDS,FEED_CARD_RE,
+module.exports={ACCOUNT_RESTRICTED_TEXT,VERIFICATION_TEXT,LOGIN_TEXT,ACCOUNT_TEXT,DENIED_TEXT,FORBIDDEN_SCREEN_RE,AUTH_WORDS,RISK_WORDS,FEED_CARD_RE,
   nodeLabel,deniedIn,hasAuthOrRiskNode,tapBlock,PLATFORM_SIGNALS,ACCOUNT_CODES,isAuthCode,authStateOf,stopsPhonePlatform};

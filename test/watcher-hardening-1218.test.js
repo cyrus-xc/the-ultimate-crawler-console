@@ -159,12 +159,12 @@ test('a platform whose every device waits for verification leaves the split: XHS
   assert.deepEqual(bp.collectFaultedPlatforms(store.db), ['douyin']);
   const fleetShare = { excluded_platforms: ['douyin'], actual_24h: { core_total: 300, counts: { xiaohongshu: 224, douyin: 0, bili: 76 }, pct: { xiaohongshu: 74.7, douyin: 0, bili: 25.3 } } };
   const xhs = bp.computeShareStatus('xiaohongshu', fleetShare);
-  assert.equal(xhs.target_pct, 86.7);
+  assert.equal(xhs.target_pct, 80.8);
   assert.notEqual(xhs.status, 'OVER_TARGET', 'XHS is not braked for Douyin being down');
-  assert.equal(bp.computeShareStatus('bili', fleetShare).target_pct, 13.3);
+  assert.equal(bp.computeShareStatus('bili', fleetShare).target_pct, 19.2);
   assert.equal(bp.computeShareStatus('douyin', fleetShare), null, 'excluded platform gets no share status');
   // Pre-12-18 semantics at the same numbers: 74.7 vs 65 sat 0.3 pp from the brake; at 75.0 it braked.
-  assert.equal(bp.computeShareStatus('xiaohongshu', { actual_24h: { core_total: 300, counts: { xiaohongshu: 225, douyin: 0, bili: 75 }, pct: { xiaohongshu: 75, douyin: 0, bili: 25 } } }).status, 'OVER_TARGET');
+  assert.equal(bp.computeShareStatus('xiaohongshu', { actual_24h: { core_total: 300, counts: { xiaohongshu: 225, douyin: 0, bili: 75 }, pct: { xiaohongshu: 75, douyin: 0, bili: 25 } } }).status, 'INDEPENDENT_CEILING');
   assert.notEqual(bp.computeShareStatus('xiaohongshu', { ...fleetShare, actual_24h: { core_total: 300, counts: { xiaohongshu: 225, douyin: 0, bili: 75 }, pct: {} } }).status, 'OVER_TARGET');
 
   // All XHS devices down too -> XHS also excluded; quarantined counts as down.
@@ -178,7 +178,7 @@ test('a platform whose every device waits for verification leaves the split: XHS
   assert.deepEqual(bp.collectFaultedPlatforms(store.db), []);
   const fs2 = bp.collectFleetShare(store.db, Date.now());
   assert.deepEqual(fs2.excluded_platforms, []);
-  assert.deepEqual(fs2.effective_target_pct, { xiaohongshu: 65, douyin: 25, bili: 10 });
+  assert.deepEqual(fs2.effective_target_pct, { xiaohongshu: 63, douyin: 22, bili: 15 });
   store.close();
 });
 
@@ -225,8 +225,8 @@ test('planDailyRhythm: Douyin verification wait renormalizes XHS target and the 
   });
   assert.deepEqual(payload.fleet_share.excluded_platforms, ['douyin']);
   const xhsDev = payload.devices.find((d) => d.device_id === XHS_WEB);
-  assert.equal(xhsDev.share_status.target_pct, 86.7);
-  assert.equal(xhsDev.share_status.status, 'ON_TARGET');
+  assert.equal(xhsDev.share_status.target_pct, 80.8);
+  assert.equal(xhsDev.share_status.status, 'INDEPENDENT_CEILING');
   const redmiDev = payload.devices.find((d) => d.device_id === REDMI);
   assert.deepEqual(redmiDev.sleep_hours, sleepMap[REDMI]);
   const xhsPlan = res.planned.find((p) => p.device_id === XHS_WEB);

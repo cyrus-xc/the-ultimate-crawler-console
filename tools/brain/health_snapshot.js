@@ -128,8 +128,8 @@ function directiveView(ctx) {
   const power = (field) => each(readPower(ctx, field), (e) => pick(e, ['state', 'level_pct']));
   return {
     backpressure: each(readDirective(ctx, 'backpressure', 'platforms'), (e) => ({ scope: scopeOf(e), reason: codeOf(e.reason), pause_min: e.pause_min ?? null, ready_devices: e.ready_devices ?? null })),
-    // The people and messages it names stay in reroute.json.
-    reroute: each(readDirective(ctx, 'reroute', 'sources'), (e) => ({ to: e.to || [], reason: codeOf(e.reason), stale_dms: e.stale_dms?.length || 0, quarantined_targets: e.quarantined_targets?.length || 0 })),
+    overflow: each(readDirective(ctx, 'overflow', 'rebalance'), (e) => ({ from_device_id: e.from_device_id, peer_lanes: e.peer_lanes || [], reason: codeOf(e.reason) })),
+    poison_targets: each(readDirective(ctx, 'poison-targets', 'targets'), (e) => ({ platform: e.platform, target: e.target, reason: codeOf(e.reason), consecutive_failures: e.consecutive_failures ?? 0 })),
     standby: each(readDirective(ctx, 'standby', 'promoted'), (e) => ({ for_device_id: e.for_device_id, reason: codeOf(e.reason) })),
     power: { battery: power('battery'), cover: power('cover'), flapping: power('flapping') },
   };

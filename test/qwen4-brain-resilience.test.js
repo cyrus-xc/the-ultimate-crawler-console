@@ -67,13 +67,13 @@ test('2 · Redmi on its home screen: probe-recover answers 409 and leaves the XH
   const probe = () => f.post(`/v1/devices/${encodeURIComponent(REDMI)}/probe-recover`, { confirmed: true });
   for (let i = 0; i < 2; i++) {
     const r = await probe();
-    assert.deepEqual([r.status, r.body.error.code, r.body.probe.screen_clear], [409, 'XHS_NOT_FOREGROUND', true]);
+    assert.deepEqual([r.status, r.body.error.code, r.body.probe.screen_clear], [409, 'XHS_NOT_FOREGROUND', false]);
     assert.deepEqual(JSON.parse(f.row(REDMI).faults), { xiaohongshu: 'LOGIN_OR_VERIFICATION_REQUIRED' });
   }
   assert.ok(f.wire.sent.length && f.wire.sent.every((c) => /uiautomator|handygadgets-ui\.xml/.test(c)), 'it only looked: ' + f.wire.sent.join(' | '));
   assert.equal(f.store.db.prepare("SELECT count(*) n FROM events WHERE type='device.recovered'").get().n, 0);
   // XHS in front and clear: the fault goes, the brake stays.
-  f.wire.screen = xml(['com.xingin.xhs', 'Explore'], ['com.xingin.xhs', 'Notes']);
+  f.wire.screen = xml(['com.xingin.xhs', 'Explore'], ['com.xingin.xhs', 'Notes'], ['com.xingin.xhs', 'Following']);
   assert.equal((await probe()).status, 200);
   assert.deepEqual([f.row(REDMI).faults, f.pacer.view(REDMI).brake_until], ['{}', brake]);
 });

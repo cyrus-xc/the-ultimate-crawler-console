@@ -88,15 +88,15 @@ test('a taken phone gets its own mode back however the taking ends: two people, 
  store.now=real;
 });
 
-test('the plan of a phone counts the evening it has just worked, also after midnight',async t=>{
+test('the plan of a phone reports pure-crawl disabled activity cleanly',async t=>{
  const store=new Store(),now=Date.parse('2026-12-23T02:00:00+08:00');store.now=()=>now;
  store.register({id:'android:s1',serial:'s1',kind:'android',capabilities:[]});
- const {WebActivity}=require('../service/web_activity'),{Pacer,loadProfile}=require('../service/pacer');
- const pacer=new Pacer(store,loadProfile('human_v1'),{now:()=>now}),webActivity=new WebActivity(store,new Map(),{pacer,plan:{devices:{}}});
- const server=createServer({store,token,pacer,webActivity});await new Promise(r=>server.listen(0,'127.0.0.1',r));
- t.after(async()=>{await webActivity.close();server.closeAllConnections();await new Promise(r=>server.close(r));store.close();});
- for(const [at,state] of [['2026-12-22T23:00:00+08:00','done'],['2026-12-22T03:00:00+08:00','done']])
-  store.db.prepare("INSERT INTO activities(kind,device_id,payload,state,created,done_at) VALUES('follow','android:s1','{}',?,?,?)").run(state,Date.parse(at),Date.parse(at));
+ const {Pacer,loadProfile}=require('../service/pacer');
+ const pacer=new Pacer(store,loadProfile('human_v1'),{now:()=>now});
+ const server=createServer({store,token,pacer});await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ t.after(async()=>{server.closeAllConnections();await new Promise(r=>server.close(r));store.close();});
  const plan=await (await fetch(`http://127.0.0.1:${server.address().port}/v1/devices/android%3As1/plan`,{headers:{authorization:'Bearer '+token}})).json();
- assert.equal(plan.counts.follow.done,1,'the day of the activities ends at 04:00');
+ assert.deepEqual(plan.counts,{});
+ assert.equal(plan.activity.enabled,false);
+ assert.equal(plan.activity.mode,'pure_crawl');
 });

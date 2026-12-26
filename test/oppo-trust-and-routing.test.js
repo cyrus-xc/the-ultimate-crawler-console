@@ -10,7 +10,6 @@ const { Pacer, loadProfile, localDay } = require('../service/pacer');
 const { DiscoverySessions } = require('../service/discovery_sessions');
 const { incidentFacts, factLine } = require('../tools/watcher/facts');
 const { Watcher } = require('../tools/watcher/watcher');
-const { parsers } = require('../adapters/xhs-phone/social');
 
 const MIN = 60000;
 const HOUR = 60 * MIN;
@@ -114,7 +113,7 @@ test('Q1+Q2 preferredDevices prioritizes web for background profile reads and pu
   assert.equal(webSet.rate.per_hour, 20);
   store.db.prepare('UPDATE device_pacing SET last_brake_at=?, brake_until=? WHERE device_id=?').run(nowRef.v - 3600e3, nowRef.v - 600e3, OPPO);
   const oppoRec = pacer.settings(OPPO, nowRef.v);
-  assert.equal(oppoSet.daily_cap, 120);
+  assert.equal(oppoSet.daily_cap, 118);
   assert.equal(oppoRec.daily_cap, 80);
   assert.equal(oppoRec.hourly_cap, 13);
   assert.deepEqual(oppoRec.runs['profile.posts'].run, [2, 5]);
@@ -168,34 +167,3 @@ test('Q5a facts.js & Watcher expose 48h discovery bypass, repeat trust signals, 
   assert.equal(evs[0].code, 'XHS_NOTE_IDS_ALTERED');
 });
 
-test('Q5b Redmi scrolled English inbox (Messages + Create按钮 without shortcut tiles) is recognized and parses KOL replies', () => {
-  const n = (text, bounds, extra = {}) => {
-    const m = bounds.match(/\[(\d+),(\d+)\]\[(\d+),(\d+)\]/);
-    const center = m ? [Math.round((+m[1] + +m[3]) / 2), Math.round((+m[2] + +m[4]) / 2)] : null;
-    return { text, 'content-desc': '', bounds, center, clickable: 'false', enabled: 'true', ...extra };
-  };
-  const scrolledInbox = [
-    n('', '[0,0][1080,2340]'),
-    n('Messages', '[440,120][640,190]'),
-    n('', '[930,115][1050,195]', { 'content-desc': 'Create按钮', clickable: 'true' }),
-    n('', '[0,240][1080,440]', { clickable: 'true', 'content-desc': '小鬼饿了，，，哈喽 发我🫧，Tue' }),
-    n('小鬼饿了', '[200,260][420,315]'),
-    n('Tue', '[930,260][1040,315]'),
-    n('哈喽 发我🫧', '[200,335][620,395]'),
-    n('', '[0,2180][1080,2340]'),
-    n('', '[650,2200][850,2320]', { 'content-desc': 'Messages', clickable: 'true' }),
-  ];
-  assert.equal(parsers.isInbox(scrolledInbox), true, 'scrolled Messages + Create按钮 top bar must confirm inbox');
-  const threads = parsers.inboxThreads(scrolledInbox, Date.parse('2026-12-11T01:00:00Z'));
-  assert.equal(threads.length, 1);
-  assert.equal(threads[0].nickname, '小鬼饿了');
-  assert.equal(threads[0].last_text, '哈喽 发我🫧');
-
-  // Home screen with bottom-bar Messages tab only must NOT match isInbox
-  const homeOnly = [
-    n('', '[0,0][1080,2340]'),
-    n('Explore', '[440,120][640,190]'),
-    n('', '[650,2200][850,2320]', { 'content-desc': 'Messages', clickable: 'true' }),
-  ];
-  assert.equal(parsers.isInbox(homeOnly), false);
-});

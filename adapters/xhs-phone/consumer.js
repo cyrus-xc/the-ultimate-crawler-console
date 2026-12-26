@@ -7,7 +7,7 @@ const {XhsNavigation,SORT_LABELS}=require('./navigation');
 const {ObserverHost}=require('./capture');
 const {envelope,first,alteredNoteIds}=require('./projection');
 const {digest}=require('../../service/contract');
-const {VERIFICATION_TEXT,LOGIN_TEXT,stopsPhonePlatform}=require('../../service/auth_risk');
+const {ACCOUNT_RESTRICTED_TEXT,VERIFICATION_TEXT,LOGIN_TEXT,stopsPhonePlatform}=require('../../service/auth_risk');
 const {redactLog}=require('../../service/redact');
 const VERSION='xhs_ui_response_v1';
 // A pause this long between profile reads starts a new session: new habits.
@@ -82,6 +82,7 @@ function makeTransport({gateway,store,claim,context,cleanup=false,drainOnStop=fa
   const output=String(result.stdout||'');
   if(args[0]==='shell'&&args[1]==="'cat'"&&args[2]==="'/sdcard/handygadgets-ui.xml'"){
    const texts=nodesFromXml(output).map(n=>n.text||n['content-desc']||'');
+   if(texts.some(t=>ACCOUNT_RESTRICTED_TEXT.test(t)))throw failure('XHS_ACCOUNT_RESTRICTED','platform');
    if(texts.some(t=>VERIFICATION_TEXT.test(t)))throw failure('VERIFICATION_REQUIRED','platform');
    if(texts.some(t=>LOGIN_TEXT.test(t)))throw failure('LOGIN_REQUIRED','platform');
   }
@@ -170,10 +171,9 @@ class PhoneConsumer {
   stats.on_profile_ms=this.now()-visit.openedAt;
   try{this.onProfileVisit?.(stats);}catch{}
  }
- // Human activity (/follow, /dm, /inbox, /thread, /publish) on this phone,
- // under the caller's lease or an external one taken for the call.
- async activity(route,body={},options={}){
-  return require('./social').runPhoneActivity({store:this.store,gateway:this.gateway,deviceId:this.deviceId,transportFactory:this.transportFactory,searchInput:this.searchInput,textInput:this.textInput},route,body,options);
+ // Pure-crawl fleet: non-crawl social activities are disabled.
+ async activity(){
+  throw failure('ACTIVITY_DISABLED','item');
  }
  async execute(context){
   const {claim}=context,{operation,params,limits}=claim.payload;
@@ -376,9 +376,25 @@ class PhoneConsumer {
     const {value,captures}=combinedEnvelope(result,operation,claim.target);value.phase='result';lastCursor=observedCursor(captures.at(-1));
     if(operation==='profile.posts'&&context.discovery)Object.assign(context.discovery,{profileOpenedUid:uid,lastCursor});
     const records=value.data.raw.feeds||value.data.raw.comments?.list||[];
-    // Before the commit: a list with altered ids is no result. Another device reads it.
+    // Before the commit: a list with altered ids is no result. Guard against upgrade popups / blank screens
+    // falsely triggering XHS_NOTE_IDS_ALTERED (emit Class A UI_BLOCKED_BY_OVERLAY instead).
     const altered=alteredNoteIds(value.data.raw.feeds).length;
-    if(altered){const error=failure('XHS_NOTE_IDS_ALTERED','platform');error.altered={altered,notes:records.length};throw error;}
+    if(altered){
+     let overlayDetected=false;
+     try{
+      if(typeof adb.ui==='function'){
+       const nodes=await Promise.race([adb.ui(),new Promise((_,rej)=>setTimeout(()=>rej(new Error('UI_TIMEOUT')),3000))]);
+       if(Array.isArray(nodes)){
+        const labels=nodes.map(n=>String(n?.text||n?.['content-desc']||'').trim()).filter(Boolean);
+        const upgradePopup=labels.some(l=>/立即更新|版本更新|发现新版本|暂不升级|以后再说|free upgrade|update now|new version/i.test(l));
+        const blankScreen=nodes.length>0&&labels.length<3;
+        if(upgradePopup||blankScreen)overlayDetected=true;
+       }
+      }
+     }catch{/* ignore ui check failures; treat as real altered note ids */}
+     if(overlayDetected)throw failure('UI_BLOCKED_BY_OVERLAY','device');
+     const error=failure('XHS_NOTE_IDS_ALTERED','platform');error.altered={altered,notes:records.length};throw error;
+    }
     // Disconnected observations are preserved above, but cannot prove that
     // this sequential walk reached a date or anchor on its forward path.
     const progressRecords=[result,...(result.related_pages||[])].flatMap(r=>{const v=envelope(r,operation,claim.target);return v.data.raw.feeds||v.data.raw.comments?.list||[];});
@@ -404,7 +420,7 @@ class PhoneConsumer {
     if(operation==='post.comments'){lastCommentPage=value;lastCommentCheckpoint=checkpoint;}
     context.commit({items:[{key:operation+':'+digest(ids.length?ids:claim.target),value}],checkpoint});
     const decision=await context.waitForDecision();if(decision==='stop'||decision?.action==='stop')break;
-    if(result.related_errors?.length)throw failure(result.related_errors[0],result.related_errors[0]==='LOGIN_OR_VERIFICATION_REQUIRED'?'platform':'device');
+    if(result.related_errors?.length)throw failure(result.related_errors[0],['LOGIN_OR_VERIFICATION_REQUIRED','XHS_ACCOUNT_RESTRICTED','LOGIN_REQUIRED'].includes(result.related_errors[0])?'platform':'device');
     // Native profile callbacks historically read each note before deciding.
     // The full loaded page was committed above; unread candidates cannot vanish.
     if(operation==='profile.posts'&&claim.payload.continuation?.mode==='manual'){

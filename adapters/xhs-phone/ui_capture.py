@@ -64,13 +64,30 @@ def verify_payload(operation, values, wire, contract, *, verified_identity=None)
     body = wire.get('body')
     http_status = wire.get('status')
     biz_code = body.get('code') if isinstance(body, dict) else None
-    if http_status in {401, 403, 461, 471} or biz_code == 300011:
+    body_msg = ' '.join(str(body.get(k) or '') for k in ('msg', 'message', 'error', 'detail')) if isinstance(body, dict) else ''
+    body_msg_low = body_msg.lower()
+    is_account_restricted = (
+        http_status == 461
+        or biz_code == 300011
+        or '安全限制' in body_msg
+        or '切换账号' in body_msg
+        or 'account abnormal' in body_msg_low
+        or 'security restriction' in body_msg_low
+        or 'switch account' in body_msg_low
+    )
+    if is_account_restricted or http_status in {401, 403, 471}:
         diag = {}
         if isinstance(http_status, int) and not isinstance(http_status, bool):
             diag['http_status'] = http_status
         if isinstance(biz_code, (int, str)) and not isinstance(biz_code, bool):
             diag['biz_code'] = biz_code
-        err = CaptureError('LOGIN_OR_VERIFICATION_REQUIRED', diag or None)
+        if is_account_restricted:
+            code = 'XHS_ACCOUNT_RESTRICTED'
+        elif http_status == 401:
+            code = 'LOGIN_REQUIRED'
+        else:
+            code = 'LOGIN_OR_VERIFICATION_REQUIRED'
+        err = CaptureError(code, diag or None)
         err.http_status = diag.get('http_status')
         err.biz_code = diag.get('biz_code')
         raise err
@@ -394,7 +411,7 @@ class UiResponseCapture:
                                 try:
                                     comment_body = verify_payload('comments',comment_values,page,comment_contract,verified_identity=identity)
                                 except CaptureError as error:
-                                    if str(error) == 'LOGIN_OR_VERIFICATION_REQUIRED':
+                                    if str(error) in {'LOGIN_OR_VERIFICATION_REQUIRED', 'XHS_ACCOUNT_RESTRICTED', 'LOGIN_REQUIRED'}:
                                         raise
                                     rejected_comments.add(id(page))
                                     continue

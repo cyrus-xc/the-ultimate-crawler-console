@@ -15,10 +15,7 @@ const MIN = 60000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 const STANDBY_TTL = DAY;
-const REROUTE_TTL = DAY;
-const STALE_DM_MS = 72 * HOUR;
-const TARGET_QUARANTINE_MS = 7 * DAY;
-const BAD_TARGET = ['TARGET_ACCOUNT_RESTRICTED', 'XHS_ACCESS_RESTRICTED'];
+
 const XHS = 'xiaohongshu';
 const parse = (text, fallback) => { try { return JSON.parse(text) ?? fallback; } catch { return fallback; } };
 const fail = (code, extra = {}) => ({ ok: false, code, ...extra });
@@ -128,30 +125,6 @@ const demote = {
   verify: ({ standby_id }, ctx, { since }) => !(promoted(ctx)[standby_id]?.since <= since),
 };
 
-const waiting = (ctx, id) => ctx.db.prepare("SELECT count(*) n FROM activities WHERE device_id=? AND kind='follow' AND state IN ('approved','proposed')").get(id).n;
-const reroute = {
-  params: { from_device_id: 'device' }, device: (a) => a.from_device_id, max: 4, per_ms: DAY,
-  check: ({ from_device_id }, ctx) => (!has(ctx.db, 'activities') ? 'NO_ACTIVITIES' : outReason(ctx, deviceById(ctx, from_device_id)) ? null : 'DEVICE_NOT_OUT'),
-  async run({ from_device_id: from }, ctx, { code }) {
-    const now = ctx.now();
-    const cover = Object.entries(promoted(ctx)).filter(([, e]) => e.for_device_id === from).map(([id]) => id);
-    const to = devicesFor(ctx, XHS).filter((d) => d.id !== from && !notReady(ctx, d)).map((d) => d.id)
-      .sort((a, b) => cover.includes(b) - cover.includes(a) || waiting(ctx, a) - waiting(ctx, b));
-    const stale_dms = ctx.db.prepare("SELECT id FROM activities WHERE device_id=? AND kind='dm' AND state='approved' AND coalesce(decided,created)<=? ORDER BY id")
-      .all(from, now - STALE_DM_MS).map((r) => r.id);
-    const quarantined_targets = ctx.db.prepare(`SELECT DISTINCT lower(json_extract(payload,'$.user_id')) uid FROM activities WHERE state='failed' AND kind IN ('follow','dm')
-      AND done_at>? AND json_extract(result,'$.code') IN (SELECT value FROM json_each(?))`).all(now - TARGET_QUARANTINE_MS, JSON.stringify(BAD_TARGET)).map((r) => r.uid).filter(Boolean);
-    // With nowhere to go the follows stay where they are: an empty list parks them.
-    writeDirective(ctx, 'reroute', 'sources', from, { to, reason: code, since: now, expires_at: now + REROUTE_TTL, quarantined_targets, stale_dms });
-    return { ok: true, to, waiting: waiting(ctx, from), stale_dms, quarantined: quarantined_targets.length, parked: !to.length };
-  },
-  // Held when the service took the directive up, or there was nothing to move.
-  verify({ from_device_id: from }, ctx, { since, result, last }) {
-    if (!last || result.parked || !result.waiting || !waiting(ctx, from) || !outReason(ctx, deviceById(ctx, from))) return true;
-    return !!ctx.db.prepare("SELECT 1 FROM events WHERE type='activity.reroute_applied' AND json_extract(payload,'$.device_id')=? AND created>=?").get(from, since);
-  },
-};
-
 const CLEAR_WAIT = 'fleet.clear_backpressure';
 const holds = (ctx) => readDirective(ctx, 'backpressure', 'platforms');
 // An entry from before there were scopes is about the whole platform.
@@ -199,7 +172,6 @@ module.exports = {
     'device.soft_rest': softRest,
     'fleet.promote_hot_standby': promote,
     'fleet.demote_hot_standby': demote,
-    'fleet.reroute_or_park_activities': reroute,
     'fleet.apply_collector_backpressure': backpressure,
     [CLEAR_WAIT]: clearBackpressure,
   },

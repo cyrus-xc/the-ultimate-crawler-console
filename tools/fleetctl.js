@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 'use strict';
-// Operator switch for the crawler devices.
+// Operator switch for the crawler devices (pure-crawl fleet).
 //   fleetctl status
 //   fleetctl set <device> <off|crawl|nurture|mixed> [--project NAME]... [--topic WORD]... [--hours N]
 //   fleetctl unbrake <device> [--reason TEXT]
 // <device> is a device id or an alias: redmi, gm, oneplus, web (see ALIASES).
 // Finds the service through tools/settings.js (this repository's .env).
-const fs=require('node:fs');
 const config=require('./settings');
 
 const ALIASES={redmi:'android:7e9c701e',gm:'android:c7dee0b3',oneplus:'android:c7dee0b3',web:'web:xhs:default'};
@@ -24,7 +23,6 @@ function parse(argv){
   else if(a==='--topic')out.topics.push(rest[++i]);
   else if(a==='--hours')out.hours=Number(rest[++i]);
   else if(a==='--reason')out.reason=rest[++i];
-  else if(a==='--apply')out.apply=true;
   else (out.args??=[]).push(a);
  }
  return out;
@@ -58,34 +56,8 @@ async function main(argv=process.argv.slice(2),svc=null){
   const r=await call(svc||service(),'POST',`/v1/devices/${encodeURIComponent(device_id)}/unbrake`,body);
   return `${r.device_id} ${r.cleared?'unbraked':'not_braked'} state=${r.pacing?.state||'unknown'}${r.previous_brake_until?' prev_until='+new Date(r.previous_brake_until).toISOString():''}`;
  }
- if(o.command==='activities'){
-  const {activities}=await call(svc||service(),'GET','/v1/activities'+(o.args?.[0]?'?state='+encodeURIComponent(o.args[0]):''));
-  return activities.map(a=>[(a.kind==='follow'?'F':'P')+a.id,a.kind.padEnd(7),a.state.padEnd(9),a.device_id,
-   a.kind==='follow'?(a.payload.nickname||'')+' '+a.payload.user_id:a.payload.title,a.result?.code||''].join('  ').trimEnd()).join('\n')||'(none)';
- }
- if(['approve','reject'].includes(o.command)&&o.args?.length===1){
-  const id=o.args[0].replace(/^[FP]/i,'');
-  const a=await call(svc||service(),'POST',`/v1/activities/${encodeURIComponent(id)}/${o.command}`,{by:'fleetctl'});
-  return `${a.kind} ${a.id} ${a.state}`;
- }
- if(o.command==='cleanup'&&o.args?.length){
-  const ids=o.args.map(a=>Number(a.replace(/^[A-Z]/i,'')));
-  const {applied,items}=await call(svc||service(),'POST','/v1/activities/cleanup',{ids,apply:o.apply===true,by:'fleetctl'});
-  return items.map(i=>[String(i.id).padEnd(5),(i.kind||'').padEnd(7),i.action.padEnd(12),(i.why||'').padEnd(21),i.device_id||'',
-   i.waited_h===undefined?'':i.waited_h+'h',i.follow?'follow='+i.follow:'',i.who||''].join('  ').trimEnd()).join('\n')+(applied?'':'\n(preview; add --apply to expire them)');
- }
- if(o.command==='follow'&&o.args?.length===1){
-  const a=await call(svc||service(),'POST','/v1/activities',{kind:'follow',device_id:ALIASES.web,payload:{user_id:o.args[0]},note:'fleetctl'});
-  return `F${a.id} ${a.state}`;
- }
- if(o.command==='post'&&o.args?.length===1){
-  const draft=JSON.parse(fs.readFileSync(o.args[0],'utf8'));
-  const a=await call(svc||service(),'POST','/v1/activities',{kind:'publish',device_id:ALIASES.web,payload:draft,note:'fleetctl'});
-  return `P${a.id} ${a.state} (approve with: fleetctl approve P${a.id})`;
- }
  throw new Error('usage: fleetctl status | set <redmi|gm|oneplus|web|device-id> <off|crawl|nurture|mixed> [--project NAME] [--topic WORD] [--hours N]\n'+
-  '       fleetctl unbrake <redmi|gm|oneplus|web|device-id> [--reason TEXT]\n'+
-  '       fleetctl activities [state] | approve <F12|P3> | reject <F12|P3> | cleanup <id>... [--apply] | follow <user_id> | post <draft.json>');
+  '       fleetctl unbrake <redmi|gm|oneplus|web|device-id> [--reason TEXT]');
 }
 module.exports={main,parse,ALIASES};
 if(require.main===module)main().then(text=>console.log(text),error=>{console.error(error.message);process.exit(1);});

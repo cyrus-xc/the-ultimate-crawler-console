@@ -269,16 +269,11 @@ test('Q3 warmup_until probation auto-promotes to steady caps and extra web slots
   assert.equal(steadySettings.hourly_cap, 20);
   assert.equal(steadySettings.op_caps['search.posts'].daily, 14);
 
-  // WebActivity Q3: web:xhs:acct2 defaults to read-only + automatic web_browse (no unsolicited follow/post)
-  const fakeAdapter = { activity: async () => ({}) };
-  const adapters = new Map([['web:xhs:default', fakeAdapter], ['web:xhs:acct2', fakeAdapter]]);
-  const wa = new WebActivity(store, adapters, { pacer, plan: { devices: { 'web:xhs:default': { follow: { avg: 5, min: 2, max: 8 } } } } });
-  assert.equal(wa.allows('web:xhs:default', 'follow'), true);
-  assert.equal(wa.allows('web:xhs:acct2', 'follow'), false);
-  assert.equal(wa.allows('web:xhs:acct2', 'post'), false);
-  assert.throws(() => wa.propose('follow', 'web:xhs:acct2', { user_id: 'a'.repeat(24), nickname: 'test' }), /ACTIVITY_DEVICE_REQUIRED/);
-  const nextJob = wa.due('web:xhs:acct2', now);
-  assert.equal(nextJob?.kind, 'browse', 'extra web slot still runs automatic web_browse warm-up');
+  // Pure-crawl V2: WebActivity is disabled across all web slots
+  const adapters = new Map([['web:xhs:default', {}], ['web:xhs:acct2', {}]]);
+  const wa = new WebActivity(store, adapters, { pacer });
+  assert.equal(wa.capable({ id: 'web:xhs:acct2', kind: 'web' }), false);
+  assert.throws(() => wa.propose('follow', 'web:xhs:acct2', { user_id: 'a'.repeat(24), nickname: 'test' }), /ACTIVITY_DISABLED/);
   store.close();
 });
 

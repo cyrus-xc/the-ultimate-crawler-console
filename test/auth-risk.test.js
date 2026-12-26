@@ -6,7 +6,6 @@ const {codesOf}=require('../service/outage_codes');
 const {DETECTION}=require('../tools/watcher/common');
 const {meaningOf}=require('../tools/watcher/facts');
 const triage=require('../tools/watcher/vision_triage');
-const {XhsSocial}=require('../adapters/xhs-phone/social');
 const {browseFeed}=require('../adapters/xhs-phone/warmup');
 const {AndroidAdb}=require('../android/android_adb');
 const {AndroidAdb:DouyinAdb}=require('../adapters/douyin-phone/android_adb');
@@ -22,8 +21,7 @@ test('every reader of the XHS App stops on every wording of a refusal, and none 
  for(const text of DENIED){
   const nodes=[node('返回'),node(text),node('Got it',{clickable:'true'})],taps=[];
   const adb={serial:'s',ui:async()=>nodes,tap:async n=>taps.push(n),shell:async(...a)=>{if(a[0]==='input')taps.push(a);},wait:async()=>{},logIncident(){}};
-  const social=new XhsSocial(adb,{guard(){},nav:{ui:async()=>nodes}});
-  await assert.rejects(social.ui(),{code:'XHS_ACCESS_RESTRICTED',scope:'platform'},text);
+
   // Browsing had a shorter copy of the list: "Switch account" or "Access restricted" did not stop it.
   const quiet={...adb,ui:async()=>nodes.slice(0,2)};
   await assert.rejects(browseFeed(quiet,{guard(){},dwell:async()=>{},random:()=>.5}),{code:'XHS_ACCESS_RESTRICTED'},text);

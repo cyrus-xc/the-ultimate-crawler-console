@@ -232,7 +232,10 @@ function gather(db,{now,from,units=null,orchestratorJournal=null,audit=null,prox
    faultedDevices.add(d.id);
    const [plat,fcode]=authFaults[0];
    const extra=authFaults.length>1?` (+${authFaults.length-1} more)`:'';
-   findings.push({key:`fault:${d.id}:${plat}`,must:true,lasting:true,kind:'device_auth_fault',device:d.id,code:String(fcode),what:`${nameOf(d.id)} (${plat}) has active fault ${fcode}${extra}; human verification & Resume required (assign to Cyrus for Douyin/Redmi/Web XHS)`});
+   const restrictedFault=String(fcode)==='XHS_ACCOUNT_RESTRICTED';
+   findings.push({key:`fault:${d.id}:${plat}`,must:true,lasting:true,kind:'device_auth_fault',device:d.id,code:String(fcode),what:restrictedFault
+    ?`${nameOf(d.id)} (${plat}) has account risk restriction ${fcode}${extra} (461/300011 risk control, NOT logged out / re-login needed); wait out clean rest and canary-verify before resuming`
+    :`${nameOf(d.id)} (${plat}) has active fault ${fcode}${extra}; human verification & Resume required (assign to Cyrus for Douyin/Redmi/Web XHS)`});
   }
   // The phones have their own real-time alerts; watch web and headless devices too (skip web_down if auth fault already emitted for this device).
   if(d.kind==='web'&&!faultedDevices.has(d.id)&&(d.quarantined||d.health!=='ready')&&!(last?.at>now-HOUR))
@@ -257,7 +260,9 @@ function gather(db,{now,from,units=null,orchestratorJournal=null,audit=null,prox
    if(BAD_AUTH.has(acc.auth_state)){
     if(acc.device_id&&(faultedDevices.has(acc.device_id)||accountFaultedDevices.has(acc.device_id)))continue;
     if(acc.device_id)accountFaultedDevices.add(acc.device_id);
-    findings.push({key:'account:'+acc.id,must:true,lasting:true,kind:'account_auth',device:acc.device_id,code:acc.auth_state,what:`account ${acc.id} (${nameOf(acc.device_id||acc.platform)}) auth_state is ${acc.auth_state}; human check/re-login needed`});
+    findings.push({key:'account:'+acc.id,must:true,lasting:true,kind:'account_auth',device:acc.device_id,code:acc.auth_state,what:acc.auth_state==='restricted'
+     ?`account ${acc.id} (${nameOf(acc.device_id||acc.platform)}) auth_state is restricted (account risk restriction, NOT logged out / re-login needed); wait out clean rest and canary-verify`
+     :`account ${acc.id} (${nameOf(acc.device_id||acc.platform)}) auth_state is ${acc.auth_state}; human check/re-login needed`});
    }
   }
  }

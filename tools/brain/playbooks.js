@@ -7,6 +7,7 @@ const { PLAYBOOKS: PHONE } = require('./playbook_phone');
 const { PLAYBOOKS: PHONE_POWER } = require('./playbook_phone_power');
 const { PLAYBOOKS: FLEET } = require('./playbook_fleet');
 const { PLAYBOOKS: WEB } = require('./playbook_web');
+const { PLAYBOOKS: AUTONOMY } = require('./playbook_autonomy');
 const { SERIAL, safeLabel, assertAdb, assertServiceCall } = require('./red_lines');
 const { parseDismissBox } = require('../watcher/vision_triage');
 const { PLATFORMS } = require('../../service/contract');
@@ -14,7 +15,7 @@ const { PLATFORMS } = require('../../service/contract');
 const MIN = 60000;
 const FIRST_CHECK = 2 * MIN;
 const LAST_CHECK = 15 * MIN;
-const PLAYBOOKS = Object.freeze({ ...PHONE, ...PHONE_POWER, ...FLEET, ...WEB });
+const PLAYBOOKS = Object.freeze({ ...PHONE, ...PHONE_POWER, ...FLEET, ...WEB, ...AUTONOMY });
 const CODE = /^[A-Z][A-Z0-9_]{2,63}$/;
 // The action never started, so there is no outcome to remember and no strike to give.
 const NOT_STARTED = new Set(['DEVICE_BUSY', 'SERVICE_UNREACHABLE', 'SERVICE_UNCONFIGURED', 'NOTHING_TO_RECYCLE']);
@@ -29,6 +30,7 @@ const TYPES = {
   dismiss_target: (v) => (Array.isArray(v) ? !!parseDismissBox(v) : safeLabel(v)),
   platform: (v) => PLATFORMS.includes(v),
   code: (v) => typeof v === 'string' && CODE.test(v),
+  target_id: (v) => typeof v === 'string' && v.trim().length > 0 && v.length <= 256 && !/[\x00-\x1f]/.test(v),
 };
 // Exactly the named arguments, each of its type; [min, max] is a whole number, a list of words a choice. Only what the
 // playbook calls `optional` may be left out.

@@ -257,7 +257,6 @@ test('createPhoneMultiplexer dispatches xhs, douyin, bili, android-ui, and extra
   const xhs = makeStub('xhs', {
     textInput: false,
     activity: async (route, body) => {
-      calls.push(['xhs:activity', route, body]);
       return { ok: true };
     },
   });
@@ -270,7 +269,7 @@ test('createPhoneMultiplexer dispatches xhs, douyin, bili, android-ui, and extra
   assert.equal(mux.phoneMultiplex, true);
   assert.equal(mux.textInput, false);
   assert.deepEqual(mux.platforms, ['xiaohongshu', 'douyin', 'bili', 'tiktok']);
-  assert.equal(typeof mux.activity, 'function');
+  assert.equal(mux.activity, undefined);
 
   await mux.execute({ claim: { payload: { platform: 'xiaohongshu', operation: 'profile.posts', params: {} } } });
   await mux.execute({ claim: { payload: { platform: 'douyin', operation: 'post.detail', params: {} } } });
@@ -284,7 +283,6 @@ test('createPhoneMultiplexer dispatches xhs, douyin, bili, android-ui, and extra
   await mux.execute({
     claim: { payload: { platform: 'xiaohongshu', operation: 'place.posts', params: { native_request: { kind: 'location_page' } } } },
   });
-  await mux.activity('/follow', { user_id: 'u1' });
   await mux.finishCleanup('lease-1');
   await mux.close();
 
@@ -297,7 +295,6 @@ test('createPhoneMultiplexer dispatches xhs, douyin, bili, android-ui, and extra
     ['utility', 'xiaohongshu', 'place.search'],
     ['utility', 'xiaohongshu', 'post.detail'],
     ['utility', 'xiaohongshu', 'place.posts'],
-    ['xhs:activity', '/follow', { user_id: 'u1' }],
     ['xhs:cleanup', 'lease-1'],
     ['douyin:cleanup', 'lease-1'],
     ['bili:cleanup', 'lease-1'],
