@@ -17,7 +17,8 @@ const path = require('node:path');
 const { PLAYBOOKS } = require('./playbooks');
 const { notReady } = require('./playbook_fleet');
 const { isDeviceRestedOff } = require('./playbook_autonomy');
-const { screenOff } = require('./playbook_phone');
+const { screenOff, inUse } = require('./playbook_phone');
+const { hasAuthOrRiskNode, isAccountRestrictedLabel } = require('../../service/auth_risk');
 const { assertDirective, assertAdb, assertTap, assertSafeModalDismiss, safeLabel, refuse } = require('./red_lines');
 const { findPoisonTargets } = require('../../service/poison_targets');
 const { readDirective } = require('./directives');
@@ -38,6 +39,53 @@ const CAUSES = ['power', 'usb', 'network', 'platform_signal', 'app_or_observer',
 
 const isAutonomous = (env) => env?.BRAIN_QWEN4_AUTONOMOUS !== '0';
 const isShadowMode = (env) => env?.BRAIN_SHADOW_MODE === '1';
+
+const STUCK_TRIGGER_CODES = new Set(['XHS_ACCOUNT_RESTRICTED', 'CAPTURE_FAILED', 'CAPTURE_TIMEOUT']);
+function matchStuckEvent(e) {
+  const labels = Array.isArray(e?.ui_labels) ? e.ui_labels : (Array.isArray(e?.diagnostics?.ui_labels) ? e.diagnostics.ui_labels : null);
+  if (!labels || labels.length >= 3) return null;
+  const nodes = labels.map((text) => ({ text }));
+  if (hasAuthOrRiskNode(nodes) || labels.some(isAccountRestrictedLabel)) return null;
+  if (e.type === 'device.post_control_probe' && (e.note === 'degenerate_ui_dump' || e.degenerateDump === true || e.action_taken === 'probe_failed')) {
+    return { code: 'STUCK_LOADING_SCREEN', why: 'Recent degenerate <3-label UI dump with zero auth/risk nodes' };
+  }
+  const code = eventCode(e);
+  if (code && STUCK_TRIGGER_CODES.has(code)) {
+    return { code, why: `Recent ${code} with <3 UI labels and zero auth/risk nodes` };
+  }
+  return null;
+}
+function findStuckScreenTrigger(ctx, d, seen, events, now) {
+  const fg = String(seen?.display?.foreground_activity || '');
+  if (/NoteDetailActivity/i.test(fg)) {
+    return { code: 'STUCK_LOADING_SCREEN', why: `Idle phone foreground stuck on ${fg.slice(0, 80)}` };
+  }
+  let since = now - STORM_MS;
+  try {
+    const brainDb = ctx.brain?.()?.db || ctx.healer?.ctx?.brain?.()?.db;
+    const lastEp = brainDb?.prepare("SELECT max(ts_ms) ts FROM episodes WHERE device_id=? AND tool_name='phone.escape_stuck_screen'").get(d.id)?.ts;
+    if (Number.isFinite(lastEp) && lastEp > since) since = lastEp;
+  } catch {}
+  for (let i = (events?.length || 0) - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e?.device_id !== d.id) continue;
+    if (Number.isFinite(e.at) && e.at <= since) continue;
+    const matched = matchStuckEvent(e);
+    if (matched) return matched;
+  }
+  try {
+    const rows = ctx.db.prepare(
+      "SELECT type, payload, created FROM events WHERE created>? AND type IN ('device.incident','device.post_control_probe') AND json_extract(payload,'$.device_id')=? ORDER BY seq DESC LIMIT 10"
+    ).all(since, d.id);
+    for (const row of rows) {
+      let payload;
+      try { payload = JSON.parse(row.payload); } catch { continue; }
+      const matched = matchStuckEvent({ ...payload, type: row.type, at: row.created });
+      if (matched) return matched;
+    }
+  } catch {}
+  return null;
+}
 
 // ---- tier 0 ----
 // Each step (self_heal.js) looks at the device again itself and keeps its own waits, so asking every 15 seconds makes none
@@ -70,6 +118,20 @@ async function runTier0(ctx, snapshot, events, now = ctx.now()) {
     if (seen.network.wifi_enabled === false) await step('careForWifi', d, now);   // phone.wifi_enable_single
     if (seen.power.status !== 'charging') await step('savePower', d, now);        // phone.idle_power_save
     await step('coverFor', d);                                     // fleet.promote_hot_standby / fleet.demote_hot_standby
+    // Automatic stuck-spinner escape for idle online Android phones (NoteDetailActivity or recent <3-label non-auth dump).
+    const phoneCtx = ctx.healer?.ctx || { db: ctx.db, now: () => now };
+    const isAsleep = (() => { try { return screenOff(phoneCtx, d.serial); } catch { return false; } })();
+    if (d.health !== 'disconnected' && !inUse(phoneCtx, d.id) && !isAsleep) {
+      const stuck = findStuckScreenTrigger(ctx, d, seen, events, now);
+      if (stuck) {
+        try {
+          await ctx.playbook('phone.escape_stuck_screen', { device_id: d.id }, { code: stuck.code, by: 'rule', why: stuck.why });
+        } catch (error) {
+          broken.push('escapeStuckScreen');
+          process.stderr.write(`[brain] escapeStuckScreen: ${error.code || error.message}\n`);
+        }
+      }
+    }
     // Post-rest Class C canary probe: when XHS_ACCOUNT_RESTRICTED rest has elapsed, run 1 bounded canary read.
     let faults = {};
     try { faults = JSON.parse(d.faults || '{}') || {}; } catch {}
@@ -169,6 +231,7 @@ const USE = {
   'fleet.apply_collector_backpressure': 'Ask collectors to leave a platform alone while no device is ready for it.',
   'fleet.clear_backpressure': 'Tell collectors at once that a device is ready again.',
   'phone.clear_modal_and_home': 'Vision-verified dismissal of a harmless leftover modal (Got it / Later / Close) and return to Android Home.',
+  'phone.escape_stuck_screen': 'Escape a stuck white loading spinner or blank NoteDetailActivity screen via bounded Back/Home (hard-refuses auth/captcha/restricted screens).',
   'phone.canary_probe_and_restore': 'After a Class C rest ends, run 1 safe canary read to verify API health before restoring dispatch or extending rest.',
   'fleet.rebalance_lane_overflow': 'Rebalance XHS overflow to healthy peer lanes and lift stale backpressure when peers have headroom.',
   'queue.quarantine_poison_target': 'Quarantine a target for 6h after >=2 consecutive platform-signal failures on the exact same (platform, target).',
@@ -262,6 +325,9 @@ function checkAction(ctx, { action: { tool, args }, code }, anomaly, tools, now)
   assertDirective({ [tool]: args });                                         // no cap, pace or brake, by any name or depth
   const line = [args.command, args.cmd, args.shell, args.argv, args.args].flat().filter((x) => typeof x === 'string').join(' ');
   if (line || (!known && /adb|shell|exec/i.test(tool))) assertAdb(args.serial, line.replace(/^\s*adb\s+/, '').split(/\s+/));
+  if (/escape_stuck/i.test(tool) && /captcha|login|verif|restrict|own_account/i.test(`${anomaly.vision?.screen_class || ''} ${anomaly.vision?.subject || ''}`)) {
+    refuse('RED_LINE_AUTH_SCREEN');
+  }
   if (/tap|click|swipe|input|dismiss|clear_modal/i.test(tool)) {
     const target = args.label_or_box ?? args.label ?? args.box;
     if (/captcha|login|verif|restrict/i.test(`${anomaly.vision?.screen_class} ${anomaly.vision?.subject}`)) refuse('RED_LINE_AUTH_SCREEN');

@@ -1,15 +1,16 @@
 'use strict';
-// Four bounded Qwen4 autonomous self-heal tools (UCC Flat Crawl-First V2):
+// Five bounded Qwen4 autonomous self-heal tools (UCC Flat Crawl-First V2):
 //   1. phone.clear_modal_and_home        Vision-verified dismissal of harmless leftover modals + return to Home
 //   2. phone.canary_probe_and_restore    1 safe canary read after Class C rest -> restore or extend cleanly (0 alert spam)
 //   3. fleet.rebalance_lane_overflow     Rebalance overflow & lift stale backpressure when peer XHS lanes have headroom
 //   4. queue.quarantine_poison_target    Quarantine (platform, target) for 6h after >=2 consecutive platform-signal failures
+//   5. phone.escape_stuck_screen         Escape stuck white spinner / NoteDetailActivity via bounded Back -> Home (Red-Line #1 safe)
 const { SHELL, assertSafeModalDismiss, safeLabel, TAP_REFUSED, refuse } = require('./red_lines');
 const { readDirective, writeDirective } = require('./directives');
 const { withPhone, deviceById, sameFailureSince, inUse, has } = require('./playbook_phone');
 const { outReason, notReady, devicesFor, heldTier, anyReady, scopeOf, XHS } = require('./playbook_fleet');
 const { countConsecutivePlatformFailures, poisonKey, DEFAULT_QUARANTINE_HOURS } = require('../../service/poison_targets');
-const { isAuthCode, nodeLabel } = require('../../service/auth_risk');
+const { isAuthCode, nodeLabel, hasAuthOrRiskNode, isAccountRestrictedLabel } = require('../../service/auth_risk');
 
 const MIN = 60000;
 const HOUR = 60 * MIN;
@@ -35,6 +36,81 @@ function isDeviceRestedOff(ctx, deviceId, now = ctx?.now?.() ?? Date.now()) {
     } catch {}
   }
   return false;
+}
+
+const FORBIDDEN_VISION_CLASS_RE = /security_verification|login_wall|access_restricted|captcha/i;
+const FORBIDDEN_VISION_SUBJECT_RE = /captcha_wall|own_account/i;
+const VISION_STUCK_RE = /app_crash_or_blank|loading_spinner/i;
+
+function parseForegroundActivity(text) {
+  const s = String(text || '');
+  const line = /mCurrentFocus=(?!null)(.*)/.exec(s)?.[1] || /mFocusedApp=(?!null)(.*)/.exec(s)?.[1] || '';
+  const m = /\b([a-zA-Z0-9_.]+\/[a-zA-Z0-9_.$]+)\b/.exec(line);
+  return m ? m[1] : null;
+}
+
+async function readUiSafe(adb) {
+  if (!adb || typeof adb.ui !== 'function') return null;
+  try {
+    const nodes = await Promise.resolve(adb.ui());
+    return Array.isArray(nodes) ? nodes : null;
+  } catch (err) {
+    if (isAuthCode(err?.code) || err?.code === 'ACCOUNT_REQUIRED') refuse('RED_LINE_AUTH_SCREEN');
+    return null;
+  }
+}
+
+async function runEscapeStuckScreen(ctx, device, { code, blankOnly = false } = {}) {
+  const sleep = ctx.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const winOut = await ctx.adb(device.serial, ['shell', SHELL.topWindowRead]).catch(() => '');
+  const foregroundActivity = parseForegroundActivity(winOut);
+  const adb = typeof ctx.screen === 'function' ? ctx.screen(device.serial) : null;
+  const nodes = await readUiSafe(adb);
+  const labels = Array.isArray(nodes) ? nodes.map(nodeLabel).filter(Boolean) : [];
+  // Red-Line #1 Hard Guard: NEVER press Back/Home on auth/captcha/restricted screens.
+  if (Array.isArray(nodes) && (hasAuthOrRiskNode(nodes) || labels.some(isAccountRestrictedLabel))) {
+    refuse('RED_LINE_AUTH_SCREEN');
+  }
+  let seen = null;
+  if (!blankOnly && typeof ctx.inspect === 'function' && (!Array.isArray(nodes) || nodes.length === 0 || labels.length === 0)) {
+    seen = await ctx.inspect({ serial: device.serial, device_id: device.id, code, source: 'playbook' }).catch(() => null);
+    if (seen?.status === 'ok') {
+      if (FORBIDDEN_VISION_CLASS_RE.test(String(seen.screen_class || ''))
+        || FORBIDDEN_VISION_SUBJECT_RE.test(String(seen.subject || ''))) {
+        refuse('RED_LINE_AUTH_SCREEN');
+      }
+    }
+  }
+  const visionStuck = seen?.status === 'ok'
+    && VISION_STUCK_RE.test(`${seen.screen_class || ''} ${seen.subject || ''} ${seen.visible_error || ''}`);
+  if ((!Array.isArray(nodes) || nodes.length === 0) && !visionStuck) {
+    return blankOnly ? { ok: true, already_clear: true, noop: true } : fail('SCREEN_UNREADABLE');
+  }
+  const isNoteDetail = /NoteDetailActivity/i.test(foregroundActivity || '');
+  const isStuck = blankOnly
+    ? (Array.isArray(nodes) && nodes.length > 0 && labels.length < 3)
+    : ((Array.isArray(nodes) && nodes.length > 0 && labels.length < 3)
+      || (isNoteDetail && Array.isArray(nodes) && labels.length < 5)
+      || visionStuck);
+  if (!isStuck) {
+    return { ok: true, already_clear: true, noop: true, labels_after: labels.slice(0, 10), foreground_activity: foregroundActivity };
+  }
+  let labelsAfter = labels;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await ctx.adb(device.serial, ['shell', SHELL.pressBack]);
+    await sleep(800);
+    const nextNodes = await readUiSafe(adb);
+    labelsAfter = Array.isArray(nextNodes) ? nextNodes.map(nodeLabel).filter(Boolean) : [];
+    if (Array.isArray(nextNodes) && (hasAuthOrRiskNode(nextNodes) || labelsAfter.some(isAccountRestrictedLabel))) {
+      refuse('RED_LINE_AUTH_SCREEN');
+    }
+    if (labelsAfter.length >= 3) {
+      return { ok: true, escaped: true, method: 'back', presses: attempt, labels_after: labelsAfter.slice(0, 10), foreground_activity: foregroundActivity };
+    }
+  }
+  await ctx.adb(device.serial, ['shell', SHELL.pressHome]);
+  await sleep(600);
+  return { ok: true, escaped: true, method: 'home', presses: 2, labels_after: labelsAfter.slice(0, 10), foreground_activity: foregroundActivity };
 }
 
 function findSafeModalLabel(nodes) {
@@ -125,9 +201,15 @@ const canaryProbeAndRestore = {
     if (isDeviceRestedOff(ctx, device_id, now)) return 'CLASS_C_REST_ACTIVE';
     return null;
   },
-  async run({ device_id, platform = XHS }, ctx) {
+  async run({ device_id, platform = XHS }, ctx, meta = {}) {
     const device = deviceById(ctx, device_id);
     if (typeof ctx.canaryProbe !== 'function') return fail('CANARY_PROBE_UNAVAILABLE');
+    // Escape a stuck <3-label white spinner (with zero auth/risk nodes) BEFORE running the canary read.
+    if (typeof ctx.screen === 'function' && typeof ctx.adb === 'function') {
+      try {
+        await withPhone(ctx, device, () => runEscapeStuckScreen(ctx, device, { code: meta?.code || 'XHS_ACCOUNT_RESTRICTED', blankOnly: true }));
+      } catch { /* Red-Line auth or transient check error: never press Back or block canary */ }
+    }
     const probe = await ctx.canaryProbe({ device_id, serial: device.serial, platform });
     if (probe?.ok && probe.api_ok !== false) {
       const r = await ctx.api(`/v1/devices/${encodeURIComponent(device_id)}/recover`, {
@@ -268,15 +350,41 @@ const quarantinePoisonTarget = {
   },
 };
 
+// 5. phone.escape_stuck_screen
+const escapeStuckScreen = {
+  params: { device_id: 'phone' },
+  device: (a) => a.device_id,
+  max: 3,
+  per_ms: HOUR,
+  check({ device_id }, ctx) {
+    const d = deviceById(ctx, device_id);
+    if (!d) return 'DEVICE_NOT_FOUND';
+    if (d.health === 'disconnected') return 'PHONE_DISCONNECTED';
+    if (inUse(ctx, device_id)) return 'DEVICE_BUSY';
+    return null;
+  },
+  async run({ device_id }, ctx, { code }) {
+    const device = deviceById(ctx, device_id);
+    return withPhone(ctx, device, () => runEscapeStuckScreen(ctx, device, { code }));
+  },
+  verify({ device_id }, ctx, { code, since }) {
+    const d = deviceById(ctx, device_id);
+    if (!d) return false;
+    return !sameFailureSince(ctx, device_id, code, since);
+  },
+};
+
 module.exports = {
   PLAYBOOKS: {
     'phone.clear_modal_and_home': clearModalAndHome,
     'phone.canary_probe_and_restore': canaryProbeAndRestore,
+    'phone.escape_stuck_screen': escapeStuckScreen,
     'fleet.rebalance_lane_overflow': rebalanceLaneOverflow,
     'queue.quarantine_poison_target': quarantinePoisonTarget,
   },
   findSafeModalLabel,
   isDeviceRestedOff,
+  parseForegroundActivity,
   CANARY_EXTEND_MIN,
   OVERFLOW_TTL,
 };

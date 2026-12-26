@@ -5,7 +5,7 @@
 // this same probe read as clear (returnHome).
 // Permanent Red-Line #2: NEVER clears device_pacing.brake_until or loosens pacing/caps.
 const { nodesFromXml } = require('../android/android_adb');
-const { hasAuthOrRiskNode } = require('./auth_risk');
+const { hasAuthOrRiskNode, isAccountRestrictedLabel } = require('./auth_risk');
 const { problem, PLATFORMS } = require('./contract');
 
 const PROBE_OWNER = 'local:post-control-probe';
@@ -187,8 +187,10 @@ class PostControlProbe {
     pacer = null,
     androidProbe = null,
     webProbe = null,
+    androidBack = null,
     androidTimeoutMs = DEFAULT_ANDROID_TIMEOUT_MS,
     webTimeoutMs = DEFAULT_WEB_TIMEOUT_MS,
+    backDelayMs = 1200,
   }) {
     this.store = store;
     this.gateway = gateway;
@@ -196,8 +198,10 @@ class PostControlProbe {
     this.pacer = pacer;
     this.androidProbe = androidProbe;
     this.webProbe = webProbe;
+    this.androidBack = androidBack;
     this.androidTimeoutMs = androidTimeoutMs;
     this.webTimeoutMs = webTimeoutMs;
+    this.backDelayMs = backDelayMs;
     this.inFlight = new Map();
     this.closed = false;
   }
@@ -262,12 +266,14 @@ class PostControlProbe {
             uiLabels: ev.uiLabels,
           };
         }
+        const degenerateDump = Boolean(res?.degenerate_dump ?? res?.degenerateDump);
         return {
           ok: res?.ok !== false,
           screenClear: res?.screen_clear ?? res?.screenClear ?? null,
           authOk: null,
           xhsForeground: Boolean(res?.xhs_foreground ?? res?.xhsForeground),
-          blocked: res?.blocked === true || (res?.screen_clear === false || res?.screenClear === false),
+          blocked: res?.blocked === true || (!degenerateDump && (res?.screen_clear === false || res?.screenClear === false)),
+          degenerateDump,
           note: res?.note ?? null,
           uiLabels: Array.isArray(res?.ui_labels || res?.uiLabels) ? (res.ui_labels || res.uiLabels).map(redactLabel).filter(Boolean).slice(0, 20) : [],
         };
@@ -303,6 +309,25 @@ class PostControlProbe {
   // A recovered phone still shows the page it was stopped on (OPPO 12-23: a muted
   // creator's profile). Best effort: an error leaves the recovery as it is and is
   // reported; a command that hangs quarantines the phone, as anywhere in the gateway.
+  async pressBack(device, lease, signal) {
+    if (device.kind !== 'android') return null;
+    if (typeof this.androidBack === 'function') {
+      try {
+        await this.androidBack({ device, lease, gateway: this.gateway, signal });
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, code: /^[A-Z][A-Z0-9_]{1,80}$/.test(err?.code || '') ? err.code : 'BACK_FAILED' };
+      }
+    }
+    if (typeof this.gateway?.execute !== 'function') return null;
+    try {
+      await this.gateway.execute(lease, { serial: device.serial, args: ['shell', 'input', 'keyevent', '4'] }, { signal });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, code: /^[A-Z][A-Z0-9_]{1,80}$/.test(err?.code || '') ? err.code : 'BACK_FAILED' };
+    }
+  }
+
   async returnHome(device, lease) {
     if (device.kind !== 'android' || typeof this.gateway?.execute !== 'function') return null;
     try {
@@ -543,6 +568,40 @@ class PostControlProbe {
         }
 
         if (device.kind === 'android') {
+          // ONLY when confirmed === true AND first UI dump is a degenerate <3-label spinner
+          // with ZERO auth/risk/restricted nodes: press KEYCODE_BACK 1x, wait 1.2s, re-dump UI.
+          if (
+            res.ok
+            && res.xhsForeground === true
+            && res.degenerateDump === true
+            && !res.blocked
+            && Array.isArray(res.uiLabels)
+            && res.uiLabels.length < MIN_MEANINGFUL_UI_LABELS
+            && !res.uiLabels.some(isAccountRestrictedLabel)
+          ) {
+            const backed = await this.pressBack(device, activeLease, controller.signal);
+            if (backed?.ok) {
+              await waitAbortable(this.backDelayMs, controller.signal);
+              if (controller.signal.aborted) {
+                return {
+                  status: 409,
+                  body: { error: { code: 'PROBE_CANCELLED', scope: 'service' }, probe: null, pacing: this.pacingFor(deviceId) },
+                };
+              }
+              try {
+                res = await this.runReadOnlyProbe(device, activeLease, controller.signal);
+              } catch (err) {
+                const code = /^[A-Z][A-Z0-9_]{1,80}$/.test(err?.code || '') ? err.code : 'PROBE_FAILED';
+                res = { ok: false, supported: true, screenClear: null, authOk: null, blocked: false, note: code, uiLabels: [] };
+              }
+              if (controller.signal.aborted) {
+                return {
+                  status: 409,
+                  body: { error: { code: 'PROBE_CANCELLED', scope: 'service' }, probe: null, pacing: this.pacingFor(deviceId) },
+                };
+              }
+            }
+          }
           if (res.blocked) {
             const probe = this.recordProbeEvent(deviceId, {
               trigger: 'manual_probe',

@@ -108,6 +108,54 @@ const RELINK_MS=30000;
 // The App or our observer went away under the read: only the phone's own log says why.
 const CRASHED=new Set(['OBSERVER_DETACHED','APP_MAIN_PROCESS_MISMATCH','CAPTURE_FAILED']);
 const APP_ONLY=new Set(['ProcessNotFound','ProcessNotFoundError','ProcessNotRespondingError']);
+const STUCK_ESCAPE_OPS=new Set(['post.detail','profile.posts','post.comments']);
+async function readUiBounded(adb,timeoutMs){
+ let timer;
+ try{
+  return await Promise.race([
+   Promise.resolve().then(()=>adb.ui()),
+   new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('UI_TIMEOUT')),Math.max(100,timeoutMs));timer.unref?.();}),
+  ]);
+ }finally{clearTimeout(timer);}
+}
+// Post-failure safe Back escape: prevents phones from staying frozen on a dead white spinner
+// (e.g. NoteDetailActivity with ["关注"] after 461/300011 or blank capture). Strictly enforces
+// Red-Line #1: never presses Back on auth/captcha/restricted screens, bounded to max 2 presses (<4s).
+async function escapeStuckDetailScreen(adb,operation,{initialNodes=null,waitMs=600,uiTimeoutMs=3000,budgetMs=3800}={}){
+ if(!adb||typeof adb.ui!=='function')return {escaped:false,presses:0,reason:'ui_unavailable'};
+ const started=Date.now(),leftMs=()=>budgetMs-(Date.now()-started);
+ const labelsOf=nodes=>nodes.map(n=>String(n?.text||n?.['content-desc']||'').trim()).filter(Boolean);
+ const isAuthBlocked=(nodes,labels)=>hasAuthOrRiskNode(nodes)||labels.some(isAccountRestrictedLabel);
+ const pressBack=async()=>{if(typeof adb.back==='function')return adb.back();if(typeof adb.shell==='function')return adb.shell('input','keyevent','4');};
+ const pause=ms=>new Promise(r=>{const t=setTimeout(r,Math.max(0,ms));t.unref?.();});
+ try{
+  const nodes=Array.isArray(initialNodes)?initialNodes:await readUiBounded(adb,Math.min(uiTimeoutMs,leftMs()));
+  if(!Array.isArray(nodes)||!nodes.length)return {escaped:false,presses:0,reason:'ui_empty'};
+  const labels=labelsOf(nodes);
+  if(isAuthBlocked(nodes,labels))return {escaped:false,presses:0,refused:'RED_LINE_AUTH_SCREEN'};
+  const isDetailOrComments=operation==='post.detail'||operation==='post.comments';
+  if(!(labels.length<3||isDetailOrComments))return {escaped:false,presses:0,reason:'screen_healthy'};
+  let presses=0,labelsAfter=labels;
+  for(let attempt=1;attempt<=2;attempt++){
+   if(leftMs()<=150)break;
+   await pressBack();
+   presses++;
+   const settle=Math.min(waitMs,Math.max(0,leftMs()-250));
+   if(settle>0)await pause(settle);
+   if(leftMs()<=150)break;
+   const nextNodes=await readUiBounded(adb,Math.min(uiTimeoutMs,leftMs()));
+   if(!Array.isArray(nextNodes)||!nextNodes.length)break;
+   labelsAfter=labelsOf(nextNodes);
+   if(isAuthBlocked(nextNodes,labelsAfter))return {escaped:false,presses,refused:'RED_LINE_AUTH_SCREEN',labels_after:labelsAfter.slice(0,10)};
+   if(labelsAfter.length>=3)break;
+  }
+  adb.logIncident?.({kind:'stuck_screen_escape',operation,presses,labels_before:labels.slice(0,10),labels_after:labelsAfter.slice(0,10)});
+  return {escaped:presses>0,presses,labels_before:labels.slice(0,10),labels_after:labelsAfter.slice(0,10)};
+ }catch(err){
+  if(isAuthCode(err?.code)||err?.code==='ACCOUNT_REQUIRED')return {escaped:false,presses:0,refused:'RED_LINE_AUTH_SCREEN'};
+  return {escaped:false,presses:0,reason:err?.code||'escape_failed'};
+ }
+}
 const attachFailed=error=>error.diagnostics?.stage==='attachment'&&
  (['CAPTURE_FAILED','CAPTURE_OBSERVER_TIMEOUT'].includes(error.code)||error.code==='APP_MAIN_PROCESS_MISMATCH'&&error.diagnostics.exception_type==='ProcessNotFound');
 class PhoneConsumer {
@@ -467,15 +515,20 @@ class PhoneConsumer {
    // note links: those may have left the App away from the profile.
    if(visit?.openedAt&&!profileNeedsRestore)await this.lingerOnProfile(nav,adb,context,visit);
   }catch(error){failureCaught=error;if(stopsPhonePlatform(error.code))error.scope='platform';
+   let capturedNodes=null;
    // What was on screen when the platform objected: the watcher explains it later.
    if(error.scope==='platform')try{
-    const nodes=await Promise.race([adb.ui(),new Promise((_,reject)=>setTimeout(()=>reject(new Error('UI_TIMEOUT')),8000))]);
+    const nodes=await readUiBounded(adb,8000);
+    capturedNodes=nodes;
     const screen={ui_labels:nodes.map(n=>String(n.text||n['content-desc']||'').trim()).filter(Boolean).slice(0,30),ui_packages:[...new Set(nodes.map(n=>n.package).filter(Boolean))]};
     error.diagnostics={...(error.diagnostics||{}),...screen};
     const extraDiag={};
     if(Number.isInteger(error.diagnostics?.http_status))extraDiag.http_status=error.diagnostics.http_status;
     if(error.diagnostics?.biz_code!==undefined&&error.diagnostics?.biz_code!==null)extraDiag.biz_code=error.diagnostics.biz_code;
     adb.logIncident({kind:'platform_signal',code:error.code,...(error.altered||{}),...extraDiag,...screen});
+   }catch{}
+   if(STUCK_ESCAPE_OPS.has(operation)&&!context.signal?.aborted)try{
+    await escapeStuckDetailScreen(adb,error.discoveryProfileRestored?'profile.posts':operation,{initialNodes:capturedNodes});
    }catch{}
    if(CRASHED.has(error.code))try{
     const logcat_tail=await cleanup.crashTail();
@@ -516,4 +569,4 @@ class PhoneConsumer {
   try{await this.runtimeFactory(adb,adb).close();}finally{this.saveState();}
  }
 }
-module.exports={PhoneConsumer,makeTransport,observedCursor,combinedEnvelope,VERSION,NATIVE};
+module.exports={PhoneConsumer,makeTransport,observedCursor,combinedEnvelope,escapeStuckDetailScreen,VERSION,NATIVE};

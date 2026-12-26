@@ -728,7 +728,7 @@ test('Adversarial QA Fixes 1-6: canary endpoint + Tier-0 trigger, campaign coold
     state: {},
     ...selfHealMethods,
   };
-  const healer = createHealer(fakeWatcher);
+  const healer = createHealer(fakeWatcher, { adb: async () => '', screen: () => ({ ui: async () => [{ text: '发现' }, { text: '购物' }, { text: '我的' }] }), sleep: async () => {} });
   assert.equal(typeof healer.ctx.canaryProbe, 'function', 'createHealer MUST wire real canaryProbe');
 
   // Verify empty 0-commit adapter execution NEVER falsely returns ok:true!

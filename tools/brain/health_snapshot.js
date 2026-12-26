@@ -82,7 +82,7 @@ function phoneParts(ctx, d, telemetry, now) {
       ...pick(t.battery, ['level_pct', 'status', 'powered', 'charge_switch_suspended', 'vbus_mv', 'input_settled_ma']),
       ...(t.battery ? {} : { level_pct: power.level_pct ?? null }), discharge_pct_per_h: power.discharge_pct_per_h ?? null, power_state: power.state || STATES.NORMAL,
     },
-    display: { ...pick(t.display, ['wakefulness', 'brightness', 'locked']), stays_awake: t.stays_awake ?? null },
+    display: { ...pick(t.display, ['wakefulness', 'brightness', 'locked']), stays_awake: t.stays_awake ?? null, ...((fg => (fg ? { foreground_activity: fg } : {}))(t.display?.foreground_activity ?? quietly(() => ctx.foregroundActivity?.(d.id, d.serial), null))) },
     network: { ...pick(t.network, ['wifi_enabled', 'rssi']), proxy_ok: ctx.proxyOk?.(d.id) ?? null },
     runtime: { xhs_bg_cpu_pct: t.runtime?.xhs_bg_cpu_pct ?? null },
   };

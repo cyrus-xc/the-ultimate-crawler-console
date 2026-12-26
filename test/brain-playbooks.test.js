@@ -115,7 +115,7 @@ test('only the agreed V2 playbooks exist (pure-crawl + 4 bounded autonomy tools)
   assert.deepEqual(Object.keys(PLAYBOOKS).sort(), [
     'device.dismiss_harmless_popup', 'device.recover_web_session', 'device.soft_rest',
     'fleet.apply_collector_backpressure', 'fleet.clear_backpressure', 'fleet.demote_hot_standby', 'fleet.promote_hot_standby', 'fleet.rebalance_lane_overflow',
-    'phone.adb_reconnect_single', 'phone.canary_probe_and_restore', 'phone.clear_modal_and_home', 'phone.frida_recycle', 'phone.proxy_restart_and_verify', 'phone.thermal_charge_guard', 'phone.usb_port_power_cycle',
+    'phone.adb_reconnect_single', 'phone.canary_probe_and_restore', 'phone.clear_modal_and_home', 'phone.escape_stuck_screen', 'phone.frida_recycle', 'phone.proxy_restart_and_verify', 'phone.thermal_charge_guard', 'phone.usb_port_power_cycle',
     'phone.wifi_enable_single', 'phone.idle_power_save', 'phone.degrade_flapping_usb',
     'queue.quarantine_poison_target',
     'vision.inspect_screen', 'web.clean_stale_session'].sort());

@@ -32,7 +32,7 @@ const {isQuietHours}=require('./feishu_policy');
 const {MIN,HOUR,DAY,nameOf}=require('./common');
 
 const RECHECK_MS=15*MIN,PROXY_RETRY_MS=HOUR,BACKPRESSURE_MIN=30,ASK_AGAIN_MS=30*MIN;
-const ON_SCREEN=new Set(['device.dismiss_harmless_popup','phone.clear_modal_and_home','phone.frida_recycle']);
+const ON_SCREEN=new Set(['device.dismiss_harmless_popup','phone.clear_modal_and_home','phone.escape_stuck_screen','phone.frida_recycle']);
 
 // Phones that wait to cover for another: "hot_standby" in config/pacing.json (android section).
 function configuredStandbys(profile=process.env.CRAWLER_PACING_PROFILE||'human_v1'){
@@ -129,6 +129,7 @@ const methods={
  healState(){return this.state.heal??={thermal:{},covered:{}};},
  // A phone's last telemetry while it still counts, or null.
  phoneTelemetry(serial){
+  if(!this.dir)return null;
   const t=readTelemetry(path.join(this.dir,'device-telemetry.json'),{now:this.now()})[serial];
   return t&&!t.stale&&t.connection!=='absent'?t:null;
  },
