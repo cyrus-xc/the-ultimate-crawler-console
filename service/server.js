@@ -217,6 +217,7 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         if(dev.health==='disconnected')throw problem('PHONE_DISCONNECTED',409);
         if(dev.owner)throw problem('DEVICE_BUSY',409);
         if(pacer&&pacer.state(id,store.now()).state==='brake')throw problem('CLASS_C_REST_ACTIVE',409);
+        if(store.modes&&store.modes.get(id)?.mode==='off')throw problem('CLASS_C_REST_ACTIVE',409);
         const adapter=scheduler?.worker?.adapters?.get(id);
         if(!adapter||typeof adapter.execute!=='function')return send(200,{ok:false,api_ok:false,http_status:null,code:'ADAPTER_UNAVAILABLE',device_id:id,platform});
         let target=input.target&&typeof input.target==='object'&&!Array.isArray(input.target)?input.target:null;
@@ -231,9 +232,10 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         const hb=setInterval(()=>{try{store.heartbeat(lease);}catch(e){controller.abort(e);}},5000);
         let committed=0;
         try{
-          const claim={attempt_id:'canary:'+store.now(),request_id:'canary',unit_id:'canary',device_id:id,lease,target,payload:{platform,operation:'profile.get',priority:'normal',params:{max_items:1},limits:{execution_timeout_seconds:45}}};
-          const ctx={claim,resume:{mode:'fresh',binding:null},signal:controller.signal,guard:()=>{if(controller.signal.aborted)throw controller.signal.reason;},input:async fn=>fn(),commit:({items=[]}={})=>{committed+=items.length;},waitForDecision:async()=>'stop'};
+          const claim={attempt_id:'canary:'+store.now(),request_id:'canary',unit_id:'canary',device_id:id,lease,target,payload:{platform,operation:'profile.get',priority:'normal',params:{max_items:1},limits:{max_pages:1,execution_timeout_seconds:45},cache:{mode:'refresh',max_age_seconds:0}}};
+          const ctx={claim,resume:{mode:'fresh',binding:null,seen_ids:[]},signal:controller.signal,guard:()=>{if(controller.signal.aborted)throw controller.signal.reason;},input:async fn=>fn(),commit:({items=[]}={})=>{committed+=items.length;},waitForDecision:async()=>'stop'};
           await adapter.execute(ctx);
+          if(committed<=0)return send(200,{ok:false,api_ok:false,http_status:200,committed:0,code:'CANARY_EMPTY_RESULT',device_id:id,platform});
           return send(200,{ok:true,api_ok:true,http_status:200,code:null,committed,device_id:id,platform});
         }catch(err){
           const code=err?.code||'CANARY_FAILED';

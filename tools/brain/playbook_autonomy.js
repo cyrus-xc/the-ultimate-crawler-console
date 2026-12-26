@@ -19,6 +19,24 @@ const CANARY_EXTEND_MIN = 240;
 const fail = (code, extra = {}) => ({ ok: false, code, ...extra });
 const parse = (text, fallback) => { try { return JSON.parse(text) ?? fallback; } catch { return fallback; } };
 
+function isDeviceRestedOff(ctx, deviceId, now = ctx?.now?.() ?? Date.now()) {
+  if (typeof ctx?.guard?.mode === 'function') {
+    try {
+      const m = ctx.guard.mode(deviceId, now);
+      if (m?.mode === 'off' && (m.until == null || Number(m.until) > now)) return true;
+    } catch {}
+  }
+  const pauseUntil = Number(ctx?.guard?.state?.pauses?.[deviceId]?.until || 0);
+  if (pauseUntil > now) return true;
+  if (ctx?.db && has(ctx.db, 'device_modes')) {
+    try {
+      const row = ctx.db.prepare('SELECT mode, until FROM device_modes WHERE device_id=?').get(deviceId);
+      if (row?.mode === 'off' && (row.until == null || Number(row.until) > now)) return true;
+    } catch {}
+  }
+  return false;
+}
+
 function findSafeModalLabel(nodes) {
   if (!Array.isArray(nodes)) return null;
   for (const n of nodes) {
@@ -99,10 +117,12 @@ const canaryProbeAndRestore = {
     const faults = parse(d.faults, {});
     const fcode = faults[platform];
     if (!fcode || !isAuthCode(fcode)) return 'NO_CLASS_C_FAULT';
+    const now = ctx.now();
     if (has(ctx.db, 'device_pacing')) {
       const p = ctx.db.prepare('SELECT brake_until FROM device_pacing WHERE device_id=?').get(device_id);
-      if (p?.brake_until && p.brake_until > ctx.now()) return 'CLASS_C_REST_ACTIVE';
+      if (p?.brake_until && p.brake_until > now) return 'CLASS_C_REST_ACTIVE';
     }
+    if (isDeviceRestedOff(ctx, device_id, now)) return 'CLASS_C_REST_ACTIVE';
     return null;
   },
   async run({ device_id, platform = XHS }, ctx) {
@@ -256,6 +276,7 @@ module.exports = {
     'queue.quarantine_poison_target': quarantinePoisonTarget,
   },
   findSafeModalLabel,
+  isDeviceRestedOff,
   CANARY_EXTEND_MIN,
   OVERFLOW_TTL,
 };

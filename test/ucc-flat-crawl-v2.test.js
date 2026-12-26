@@ -675,13 +675,21 @@ test('Adversarial QA Fixes 1-6: canary endpoint + Tier-0 trigger, campaign coold
   store.commit(cWebToAnd, { ...{ items: [{ key: 'a', value: { ok: true } }] }, done: true });
 
   // Fix 1: Real POST /v1/devices/:id/canary-probe + red_lines allowlist + createHealer canaryProbe + Tier-0 post-rest auto trigger
+  const { DeviceModes } = require('../service/device_modes');
+  store.modes = new DeviceModes(store);
   assert.doesNotThrow(() => assertServiceCall('/v1/devices/android%3A7e9c701e/canary-probe', { platform: 'xiaohongshu' }));
-  let canaryMode = '461';
+  let canaryMode = 'empty';
+  let lastCanaryCtx = null;
   const canaryAdapters = new Map([[REDMI, {
     version: 'test',
     execute: async (ctx) => {
+      lastCanaryCtx = ctx;
       assert.equal(ctx.claim.payload.operation, 'profile.get');
       assert.equal(ctx.claim.device_id, REDMI);
+      assert.equal(ctx.claim.payload.limits.max_pages, 1, 'canary must set limits.max_pages=1 for PhoneConsumer loop');
+      assert.equal(ctx.claim.payload.cache.mode, 'refresh', 'canary must set cache for web adapters');
+      assert.ok(Array.isArray(ctx.resume.seen_ids), 'canary must set resume.seen_ids array');
+      if (canaryMode === 'empty') return; // 0 items committed -> must NOT return ok:true!
       if (canaryMode === '461') throw Object.assign(new Error('XHS_ACCOUNT_RESTRICTED'), { code: 'XHS_ACCOUNT_RESTRICTED', http_status: 461 });
       ctx.commit({ items: [{ key: 'canary', value: { ok: true } }] });
     },
@@ -692,7 +700,7 @@ test('Adversarial QA Fixes 1-6: canary endpoint + Tier-0 trigger, campaign coold
   t.after(() => new Promise((res) => srv.close(res)));
   const baseUrl = `http://127.0.0.1:${srv.address().port}`;
 
-  // Wire createHealer with real watcher-style runCanaryProbe hitting live server
+  // Wire createHealer with real watcher-style runCanaryProbe hitting live server + real DeviceModes restAtLeast
   const brain = openEpisodes({ runtime: dir, now: () => now });
   t.after(() => brain.close());
   const selfHealMethods = require('../tools/watcher/self_heal').methods;
@@ -706,7 +714,13 @@ test('Adversarial QA Fixes 1-6: canary endpoint + Tier-0 trigger, campaign coold
     noteTrip: () => {},
     service: () => ({ url: baseUrl, token }),
     fetchImpl: fetch,
-    guard: { restAtLeast: async (id, mins) => ({ ok: true, until: now + mins * MIN }) },
+    guard: {
+      mode: (id) => store.modes.get(id),
+      restAtLeast: async (id, mins) => {
+        store.modes.set(id, { mode: 'off', hours: mins / 60 });
+        return { ok: true, until: now + mins * MIN };
+      },
+    },
     llmSource: () => null,
     visionLog: () => path.join(dir, 'vision.jsonl'),
     setProxyClosed: () => {},
@@ -717,7 +731,14 @@ test('Adversarial QA Fixes 1-6: canary endpoint + Tier-0 trigger, campaign coold
   const healer = createHealer(fakeWatcher);
   assert.equal(typeof healer.ctx.canaryProbe, 'function', 'createHealer MUST wire real canaryProbe');
 
+  // Verify empty 0-commit adapter execution NEVER falsely returns ok:true!
+  const emptyRes = await healer.ctx.canaryProbe({ device_id: REDMI, platform: 'xiaohongshu' });
+  assert.equal(emptyRes.ok, false);
+  assert.equal(emptyRes.code, 'CANARY_EMPTY_RESULT');
+  assert.ok(lastCanaryCtx);
+
   // Set REDMI fault = XHS_ACCOUNT_RESTRICTED with rest elapsed -> Tier-0 auto-triggers canary!
+  canaryMode = '461';
   store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(JSON.stringify({ xiaohongshu: 'XHS_ACCOUNT_RESTRICTED' }), REDMI);
   store.db.prepare('UPDATE device_pacing SET brake_until=? WHERE device_id=?').run(now - 1000, REDMI);
   const tier0Calls = [];
@@ -740,11 +761,22 @@ test('Adversarial QA Fixes 1-6: canary endpoint + Tier-0 trigger, campaign coold
   assert.equal(tier0Calls[0].result.http_status, 461);
   assert.equal(tier0Calls[0].result.extended_rest, true);
 
-  // Switch canary to healthy -> second trigger restores device cleanly!
-  canaryMode = 'ok';
-  now += 5 * MIN;
+  // Back-to-back runTier0 ticks 15s and 2h later MUST NOT fire Canary #2 while 4h device_modes rest is active!
+  now += 15000;
   await runTier0(tier0Ctx, snap, [], now);
-  assert.equal(tier0Calls.length, 2);
+  assert.equal(tier0Calls.length, 1, 'must NOT retry canary 15s later while 4h device_modes rest holds');
+  const directCheck = await healer.execute('phone.canary_probe_and_restore', { device_id: REDMI }, { code: 'XHS_ACCOUNT_RESTRICTED', by: 'rule' });
+  assert.equal(directCheck.ok, false);
+  assert.equal(directCheck.code, 'CLASS_C_REST_ACTIVE');
+  now += 2 * HOUR;
+  await runTier0(tier0Ctx, snap, [], now);
+  assert.equal(tier0Calls.length, 1, 'must NOT retry canary at +2h while 4h device_modes rest holds');
+
+  // After full 4h rest expires -> canary runs healthy and restores device cleanly!
+  canaryMode = 'ok';
+  now += 2 * HOUR + 5 * MIN;
+  await runTier0(tier0Ctx, snap, [], now);
+  assert.equal(tier0Calls.length, 2, 'canary runs once 4h device_modes rest expires');
   assert.equal(tier0Calls[1].result.ok, true);
   assert.equal(tier0Calls[1].result.restored, true);
   assert.deepEqual(store.devices().find((d) => d.id === REDMI).faults, {});

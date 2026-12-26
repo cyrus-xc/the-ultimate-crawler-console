@@ -16,6 +16,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { PLAYBOOKS } = require('./playbooks');
 const { notReady } = require('./playbook_fleet');
+const { isDeviceRestedOff } = require('./playbook_autonomy');
 const { screenOff } = require('./playbook_phone');
 const { assertDirective, assertAdb, assertTap, assertSafeModalDismiss, safeLabel, refuse } = require('./red_lines');
 const { findPoisonTargets } = require('../../service/poison_targets');
@@ -73,7 +74,8 @@ async function runTier0(ctx, snapshot, events, now = ctx.now()) {
     let faults = {};
     try { faults = JSON.parse(d.faults || '{}') || {}; } catch {}
     const brakeUntil = Number(seen.pacing?.brake_until || 0);
-    if (d.health !== 'disconnected' && faults.xiaohongshu === 'XHS_ACCOUNT_RESTRICTED' && brakeUntil <= now) {
+    const restedOff = isDeviceRestedOff({ db: ctx.db, guard: ctx.healer?.ctx?.guard || ctx.guard }, d.id, now);
+    if (d.health !== 'disconnected' && faults.xiaohongshu === 'XHS_ACCOUNT_RESTRICTED' && brakeUntil <= now && !restedOff) {
       try {
         await ctx.playbook('phone.canary_probe_and_restore', { device_id: d.id, platform: 'xiaohongshu' }, { code: 'XHS_ACCOUNT_RESTRICTED', by: 'rule', why: 'Class C rest elapsed; running bounded canary probe before restore' });
       } catch (error) {
