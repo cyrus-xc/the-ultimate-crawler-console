@@ -33,7 +33,9 @@ const SHELL = Object.freeze({
   xhsProcessRead: 'ps -A -o pcpu,pid,args',
   topWindowRead: 'dumpsys window',
   pressHome: 'input keyevent KEYCODE_HOME',
+  pressHomeRoot: "su -c 'input keyevent KEYCODE_HOME'",
   pressBack: 'input keyevent 4',
+  pressBackRoot: "su -c 'input keyevent 4'",
 });
 const SHELL_ALLOWED = new Set(Object.values(SHELL));
 // The exit is read as the XHS app's own user, so the check uses the route the app uses.

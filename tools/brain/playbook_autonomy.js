@@ -49,6 +49,29 @@ function parseForegroundActivity(text) {
   return m ? m[1] : null;
 }
 
+function usesRootInput(ctx, serial) {
+  const raw = String(ctx?.env?.CRAWLER_ROOT_INPUT_SERIALS ?? process.env.CRAWLER_ROOT_INPUT_SERIALS ?? '');
+  if (!raw) return false;
+  return raw.split(',').map((s) => s.trim()).filter(Boolean).includes(serial);
+}
+
+async function pressKey(ctx, serial, kind) {
+  const cmd = kind === 'home' ? SHELL.pressHome : SHELL.pressBack;
+  const rootCmd = kind === 'home' ? SHELL.pressHomeRoot : SHELL.pressBackRoot;
+  if (usesRootInput(ctx, serial)) {
+    return ctx.adb(serial, ['shell', rootCmd]);
+  }
+  try {
+    return await ctx.adb(serial, ['shell', cmd]);
+  } catch (err) {
+    const msg = `${err?.message || ''} ${err?.stderr || ''} ${err?.stdout || ''}`;
+    if (/INJECT_EVENTS|SecurityException/i.test(msg) || Number(err?.code) === 255 || Number(err?.status) === 255) {
+      return ctx.adb(serial, ['shell', rootCmd]);
+    }
+    throw err;
+  }
+}
+
 async function readUiSafe(adb) {
   if (!adb || typeof adb.ui !== 'function') return null;
   try {
@@ -97,7 +120,7 @@ async function runEscapeStuckScreen(ctx, device, { code, blankOnly = false } = {
   }
   let labelsAfter = labels;
   for (let attempt = 1; attempt <= 2; attempt++) {
-    await ctx.adb(device.serial, ['shell', SHELL.pressBack]);
+    await pressKey(ctx, device.serial, 'back');
     await sleep(800);
     const nextNodes = await readUiSafe(adb);
     labelsAfter = Array.isArray(nextNodes) ? nextNodes.map(nodeLabel).filter(Boolean) : [];
@@ -108,7 +131,7 @@ async function runEscapeStuckScreen(ctx, device, { code, blankOnly = false } = {
       return { ok: true, escaped: true, method: 'back', presses: attempt, labels_after: labelsAfter.slice(0, 10), foreground_activity: foregroundActivity };
     }
   }
-  await ctx.adb(device.serial, ['shell', SHELL.pressHome]);
+  await pressKey(ctx, device.serial, 'home');
   await sleep(600);
   return { ok: true, escaped: true, method: 'home', presses: 2, labels_after: labelsAfter.slice(0, 10), foreground_activity: foregroundActivity };
 }
@@ -167,7 +190,7 @@ const clearModalAndHome = {
       });
       if (done?.guard_blocked) refuse(TAP_REFUSED[done.guard_blocked] || 'RED_LINE_AUTH_SCREEN');
       if (!done?.dismissed) return fail(done?.action === 'no_safe_target' ? 'POPUP_TARGET_MISSING' : 'SCREEN_UNCHANGED');
-      await ctx.adb(device.serial, ['shell', SHELL.pressHome]);
+      await pressKey(ctx, device.serial, 'home');
       return { ok: true, tapped_label: done.tapped_label || (typeof target === 'string' ? target : null), returned_home: true };
     });
   },

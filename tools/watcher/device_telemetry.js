@@ -59,6 +59,11 @@ function parseWifi(text){
  return {wifi_enabled:on?on[1]==='enabl':null,ssid:ssid&&/^<.*>$/.test(ssid)?null:ssid,rssi:rssi!==null&&rssi>-127?rssi:null};
 }
 // Is XHS the window in front? Null when the phone did not say.
+function foregroundActivity(text){
+ const window=/mCurrentFocus=(?!null)(.*)/.exec(text)?.[1]||/mFocusedApp=(?!null)(.*)/.exec(text)?.[1];
+ const m=window&&/\b([a-zA-Z0-9_.]+\/[a-zA-Z0-9_.$]+)\b/.exec(window);
+ return m?m[1]:null;
+}
 function xhsInFront(text){
  const window=/mCurrentFocus=(?!null)(.*)/.exec(text)?.[1]||/mFocusedApp=(?!null)(.*)/.exec(text)?.[1];
  return window?/\bcom\.xingin\.xhs\//.test(window):null;
@@ -79,7 +84,7 @@ function parseProbe(stdout){
   mem_available_pct:memTotal&&memFree!==null?Math.round(memFree/memTotal*100):null,stays_awake:staysAwake(screen),
   ...(wifi===undefined?{}:{network:{...parseWifi(wifi),airplane_mode:number(airplane,/^\s*([01])\s*$/)},
    display:{wakefulness:/mWakefulness=(\w+)/.exec(front)?.[1]||null,brightness:number(brightness,/^\s*(\d+)\s*$/),
-    locked:/KeyguardShowing=/.test(front)?isLocked(front):null,xhs_foreground:xhsInFront(front)},
+    locked:/KeyguardShowing=/.test(front)?isLocked(front):null,xhs_foreground:xhsInFront(front),foreground_activity:foregroundActivity(front)},
    runtime:{xhs_bg_cpu_pct:xhsCpu(processes.join(MARK))}})};
 }
 // `adb devices -l` names the port ("usb:3-2.1"), which is also the sysfs directory.
@@ -162,4 +167,4 @@ async function main(env=process.env){
  process.stdout.write(`device telemetry: adb ${result.adb_server}, ${all.filter(d=>d.connection==='device').length}/${all.length} connected, ${all.filter(d=>d.warnings.length).length} with warnings\n`);
 }
 if(require.main===module)main().catch(error=>{process.stderr.write('DEVICE_TELEMETRY_FAILED '+(error.code||error.message)+'\n');process.exit(1);});
-module.exports={LIMITS,PROBE,staysAwake,collect,parseProbe,parseThermal,parseWifi,xhsInFront,xhsCpu,readUsb,usbPorts,warningsOf,writeAtomic};
+module.exports={LIMITS,PROBE,staysAwake,collect,parseProbe,parseThermal,parseWifi,xhsInFront,foregroundActivity,xhsCpu,readUsb,usbPorts,warningsOf,writeAtomic};

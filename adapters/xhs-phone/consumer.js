@@ -131,10 +131,13 @@ async function escapeStuckDetailScreen(adb,operation,{initialNodes=null,waitMs=6
  try{
   const nodes=Array.isArray(initialNodes)?initialNodes:await readUiBounded(adb,Math.min(uiTimeoutMs,leftMs()));
   if(!Array.isArray(nodes)||!nodes.length)return {escaped:false,presses:0,reason:'ui_empty'};
+  const pkgs=[...new Set(nodes.map(n=>n?.package).filter(p=>p&&p!=='com.android.systemui'))];
+  if(pkgs.length>0&&!pkgs.includes('com.xingin.xhs'))return {escaped:false,presses:0,reason:'not_xhs_foreground'};
   const labels=labelsOf(nodes);
   if(isAuthBlocked(nodes,labels))return {escaped:false,presses:0,refused:'RED_LINE_AUTH_SCREEN'};
+  const isHomeFeed=labels.length>=3&&labels.some(l=>/^(?:首页|Home)$/i.test(l))&&labels.some(l=>/^(?:我|Me|消息|发现|购物)$/i.test(l));
   const isDetailOrComments=operation==='post.detail'||operation==='post.comments';
-  if(!(labels.length<3||isDetailOrComments))return {escaped:false,presses:0,reason:'screen_healthy'};
+  if(isHomeFeed||!(labels.length<3||isDetailOrComments))return {escaped:false,presses:0,reason:'screen_healthy'};
   let presses=0,labelsAfter=labels;
   for(let attempt=1;attempt<=2;attempt++){
    if(leftMs()<=150)break;
@@ -515,7 +518,7 @@ class PhoneConsumer {
    // note links: those may have left the App away from the profile.
    if(visit?.openedAt&&!profileNeedsRestore)await this.lingerOnProfile(nav,adb,context,visit);
   }catch(error){failureCaught=error;if(stopsPhonePlatform(error.code))error.scope='platform';
-   let capturedNodes=null;
+   let capturedNodes=null,skipEscape=false;
    // What was on screen when the platform objected: the watcher explains it later.
    if(error.scope==='platform')try{
     const nodes=await readUiBounded(adb,8000);
@@ -526,8 +529,8 @@ class PhoneConsumer {
     if(Number.isInteger(error.diagnostics?.http_status))extraDiag.http_status=error.diagnostics.http_status;
     if(error.diagnostics?.biz_code!==undefined&&error.diagnostics?.biz_code!==null)extraDiag.biz_code=error.diagnostics.biz_code;
     adb.logIncident({kind:'platform_signal',code:error.code,...(error.altered||{}),...extraDiag,...screen});
-   }catch{}
-   if(STUCK_ESCAPE_OPS.has(operation)&&!context.signal?.aborted)try{
+   }catch(uiErr){if(isAuthCode(uiErr?.code)||uiErr?.code==='ACCOUNT_REQUIRED')skipEscape=true;}
+   if(!skipEscape&&STUCK_ESCAPE_OPS.has(operation)&&!context.signal?.aborted)try{
     await escapeStuckDetailScreen(adb,error.discoveryProfileRestored?'profile.posts':operation,{initialNodes:capturedNodes});
    }catch{}
    if(CRASHED.has(error.code))try{

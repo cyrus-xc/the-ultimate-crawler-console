@@ -12,6 +12,7 @@ const { PLAYBOOKS, PlaybookExecutor } = require('../tools/brain/playbooks');
 const { SHELL, assertAdb } = require('../tools/brain/red_lines');
 const { runTier0, toolsFor, checkAction } = require('../tools/brain/qwen_brain');
 const { buildHealthSnapshot } = require('../tools/brain/health_snapshot');
+const { parseProbe, foregroundActivity } = require('../tools/watcher/device_telemetry');
 const { openEpisodes } = require('../tools/brain/episodes');
 
 const MIN = 60000;
@@ -484,5 +485,254 @@ test('Fix 3: manualProbeRecover(confirmed:true) escapes blank ["关注"] spinner
   const ev = await probePassive.schedulePostControl(REDMI, { trigger: 'lease_release', hadUserInput: true });
   assert.equal(ev.action_taken, 'probe_failed');
   assert.equal(passiveExecs.length, 0, 'passive lease_release probe must remain 100% 0-tap read-only');
+
+  // 5) Degenerate dump with duplicate/punctuation labels (meaningfulUiLabels < 3) still escapes on confirmed:true
+  setFault();
+  let dupStep = 0;
+  const dupExecs = [];
+  const probeDup = new PostControlProbe({
+    store,
+    backDelayMs: 5,
+    gateway: {
+      execute: async (_lease, cmd) => { dupExecs.push(cmd.args); return { stdout: '' }; },
+      drain: async () => {},
+      forgetReleased: () => {},
+    },
+    androidProbe: async () => ({
+      nodes: dupStep++ === 0
+        ? [
+          { package: 'com.xingin.xhs', text: '关注' },
+          { package: 'com.xingin.xhs', text: '关注' },
+          { package: 'com.xingin.xhs', text: '...' },
+        ]
+        : HEALTHY_FEED,
+    }),
+  });
+  const resDup = await probeDup.manualProbeRecover(REDMI, { platform: 'xiaohongshu', confirmed: true });
+  assert.equal(resDup.status, 200);
+  assert.equal(resDup.body.recovered, true);
+  assert.equal(dupExecs.filter((a) => a.join(' ') === 'shell input keyevent 4').length, 1);
+});
+
+// ============================================================================
+// QA REMEDIATION TESTS: MIUI root input, device_telemetry foreground_activity,
+// 15s noop storm prevention, and consumer XHS/Home-feed boundary guards
+// ============================================================================
+
+test('QA Fix 1: MIUI CRAWLER_ROOT_INPUT_SERIALS uses su -c keyevent, and non-root falls back on INJECT_EVENTS', async (t) => {
+  assert.equal(SHELL.pressBackRoot, "su -c 'input keyevent 4'");
+  assert.equal(SHELL.pressHomeRoot, "su -c 'input keyevent KEYCODE_HOME'");
+  assert.doesNotThrow(() => assertAdb(REDMI_SERIAL, ['shell', SHELL.pressBackRoot]));
+  assert.doesNotThrow(() => assertAdb(REDMI_SERIAL, ['shell', SHELL.pressHomeRoot]));
+
+  const dir = mkTempDir(t);
+  let now = Date.parse('2026-12-26T18:00:00+08:00');
+  const store = new Store(path.join(dir, 'queue.db'), { now: () => now });
+  t.after(() => store.close());
+  store.register({ id: REDMI, kind: 'android', serial: REDMI_SERIAL, capabilities: [{ platform: 'xiaohongshu', operation: 'post.detail' }] });
+  const brain = openEpisodes({ runtime: dir, now: () => now });
+  t.after(() => brain.close());
+
+  // 1) Configured in CRAWLER_ROOT_INPUT_SERIALS -> directly calls su -c 'input keyevent 4' & su -c 'input keyevent KEYCODE_HOME'
+  const rootCalls = [];
+  const rootExec = new PlaybookExecutor({
+    runtime: dir,
+    env: { CRAWLER_ROOT_INPUT_SERIALS: `${REDMI_SERIAL},other123` },
+    db: store.db,
+    now: () => now,
+    sleep: async () => {},
+    brain: () => brain,
+    episodeBase: () => ({}),
+    onTrip: () => {},
+    api: async (route, body) => (route === '/v1/device-leases'
+      ? { ok: true, body: { lease: { device_id: body.device_id, token: 'l-root', generation: 1 } } }
+      : { ok: true, body: {} }),
+    adb: async (args) => {
+      rootCalls.push(args);
+      if (args.includes(SHELL.topWindowRead)) return '  mCurrentFocus=Window{1f u0 com.xingin.xhs/com.xingin.matrix.notedetail.NoteDetailActivity}';
+      return '';
+    },
+    screen: () => ({ ui: async () => BLANK_SPINNER }),
+  });
+  const rRoot = await rootExec.execute('phone.escape_stuck_screen', { device_id: REDMI }, { code: 'STUCK_LOADING_SCREEN', by: 'rule' });
+  assert.equal(rRoot.ok, true);
+  assert.equal(rRoot.method, 'home');
+  assert.equal(rootCalls.filter((a) => a.includes(SHELL.pressBackRoot)).length, 2, 'must use pressBackRoot directly for CRAWLER_ROOT_INPUT_SERIALS');
+  assert.equal(rootCalls.filter((a) => a.includes(SHELL.pressHomeRoot)).length, 1, 'must use pressHomeRoot directly for CRAWLER_ROOT_INPUT_SERIALS');
+  assert.equal(rootCalls.filter((a) => a.includes(SHELL.pressBack) || a.includes(SHELL.pressHome)).length, 0);
+
+  // 2) Not in CRAWLER_ROOT_INPUT_SERIALS -> tries non-root first, falls back to pressBackRoot on INJECT_EVENTS SecurityException
+  now += 2 * HOUR;
+  const fbCalls = [];
+  let fbStep = 0;
+  const fbExec = new PlaybookExecutor({
+    runtime: dir,
+    env: { CRAWLER_ROOT_INPUT_SERIALS: '' },
+    db: store.db,
+    now: () => now,
+    sleep: async () => {},
+    brain: () => brain,
+    episodeBase: () => ({}),
+    onTrip: () => {},
+    api: async (route, body) => (route === '/v1/device-leases'
+      ? { ok: true, body: { lease: { device_id: body.device_id, token: 'l-fb', generation: 1 } } }
+      : { ok: true, body: {} }),
+    adb: async (args) => {
+      fbCalls.push(args);
+      if (args.includes(SHELL.topWindowRead)) return '  mCurrentFocus=Window{1f u0 com.xingin.xhs/com.xingin.matrix.notedetail.NoteDetailActivity}';
+      if (args.includes(SHELL.pressBack)) {
+        const err = new Error('java.lang.SecurityException: Injecting input events requires the caller to have INJECT_EVENTS permission');
+        err.code = 255;
+        throw err;
+      }
+      return '';
+    },
+    screen: () => ({ ui: async () => (fbStep++ === 0 ? BLANK_SPINNER : HEALTHY_FEED) }),
+  });
+  const rFb = await fbExec.execute('phone.escape_stuck_screen', { device_id: REDMI }, { code: 'STUCK_LOADING_SCREEN', by: 'rule' });
+  assert.equal(rFb.ok, true);
+  assert.equal(rFb.method, 'back');
+  assert.equal(fbCalls.filter((a) => a.includes(SHELL.pressBack)).length, 1);
+  assert.equal(fbCalls.filter((a) => a.includes(SHELL.pressBackRoot)).length, 1, 'must fall back to pressBackRoot on INJECT_EVENTS');
+});
+
+test('QA Fix 2: device_telemetry parseProbe extracts Redmi NoteDetailActivity & OPPO IndexActivityV2 into health_snapshot', (t) => {
+  const redmiWin = '  mCurrentFocus=Window{a1b2 u0 com.xingin.xhs/com.xingin.matrix.notedetail.NoteDetailActivity}';
+  const oppoWin = '  mCurrentFocus=Window{c3d4 u0 com.xingin.xhs/com.xingin.xhs.index.v2.IndexActivityV2}';
+  assert.equal(foregroundActivity(redmiWin), 'com.xingin.xhs/com.xingin.matrix.notedetail.NoteDetailActivity');
+  assert.equal(foregroundActivity(oppoWin), 'com.xingin.xhs/com.xingin.xhs.index.v2.IndexActivityV2');
+
+  const mkProbe = (win) => [
+    '  level: 75\n  temperature: 300\n  status: 2\n  USB powered: true',
+    '', '1000 0', 'Filesystem 1K-blocks Used Available\n/data 100 50 50', 'MemTotal: 100\nMemAvailable: 50', '86400000',
+    'battery/input_suspend=0', 'Wi-Fi is enabled', '0', '100',
+    `${win}\nmWakefulness=Awake\n  mKeyguardShowing=false`, '%CPU PID ARGS',
+  ].join('\n=====\n');
+
+  const redmiParsed = parseProbe(mkProbe(redmiWin));
+  const oppoParsed = parseProbe(mkProbe(oppoWin));
+  assert.equal(redmiParsed.display.foreground_activity, 'com.xingin.xhs/com.xingin.matrix.notedetail.NoteDetailActivity');
+  assert.equal(oppoParsed.display.foreground_activity, 'com.xingin.xhs/com.xingin.xhs.index.v2.IndexActivityV2');
+
+  // Verify buildHealthSnapshot reads display.foreground_activity directly from device-telemetry.json without any stub callback
+  const dir = mkTempDir(t);
+  const now = Date.parse('2026-12-26T18:30:00+08:00');
+  const store = new Store(path.join(dir, 'queue.db'), { now: () => now });
+  t.after(() => store.close());
+  store.register({ id: REDMI, kind: 'android', serial: REDMI_SERIAL, capabilities: [{ platform: 'xiaohongshu', operation: 'post.detail' }] });
+  fs.mkdirSync(path.join(dir, 'watcher'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'watcher', 'device-telemetry.json'), JSON.stringify({
+    version: 1,
+    collected_at: new Date(now).toISOString(),
+    devices: { [REDMI_SERIAL]: { collected_at: new Date(now).toISOString(), connection: 'device', ...redmiParsed } },
+  }));
+  const snap = buildHealthSnapshot({ db: store.db, runtime: dir, env: {} }, now);
+  assert.equal(snap.devices.find((d) => d.id === REDMI).display.foreground_activity, 'com.xingin.xhs/com.xingin.matrix.notedetail.NoteDetailActivity');
+});
+
+test('QA Fix 3: runTier0 enforces 10m cooldown + watermark so 3 consecutive 15s ticks after noop trigger escape_stuck_screen at most ONCE', async (t) => {
+  const dir = mkTempDir(t);
+  let now = Date.parse('2026-12-26T19:00:00+08:00');
+  const store = new Store(path.join(dir, 'queue.db'), { now: () => now });
+  t.after(() => store.close());
+  store.register({ id: REDMI, kind: 'android', serial: REDMI_SERIAL, capabilities: [{ platform: 'xiaohongshu', operation: 'post.detail' }] });
+  const brain = openEpisodes({ runtime: dir, now: () => now });
+  t.after(() => brain.close());
+
+  // Record a historical <3-label non-auth incident in events AND a probe_failed(UI_DUMP_UNAVAILABLE) event
+  store.event(null, 'device.incident', { device_id: REDMI, kind: 'platform_signal', code: 'XHS_ACCOUNT_RESTRICTED', ui_labels: ['关注'] });
+  store.event(null, 'device.post_control_probe', { device_id: REDMI, action_taken: 'probe_failed', note: 'UI_DUMP_UNAVAILABLE', ui_labels: [] });
+
+  let escapeInvocations = 0;
+  const healer = new PlaybookExecutor({
+    runtime: dir,
+    env: {},
+    db: store.db,
+    now: () => now,
+    sleep: async () => {},
+    brain: () => brain,
+    episodeBase: () => ({}),
+    onTrip: () => {},
+    api: async (route, body) => (route === '/v1/device-leases'
+      ? { ok: true, body: { lease: { device_id: body.device_id, token: 'l-noop', generation: 1 } } }
+      : { ok: true, body: {} }),
+    adb: async (args) => (args.includes(SHELL.topWindowRead)
+      ? '  mCurrentFocus=Window{1f u0 com.xingin.xhs/com.xingin.xhs.index.v2.IndexActivityV2}'
+      : ''),
+    // Already healthy feed -> phone.escape_stuck_screen returns { ok: true, already_clear: true, noop: true }
+    screen: () => ({ ui: async () => HEALTHY_FEED }),
+  });
+
+  const tier0Ctx = {
+    db: store.db,
+    healer,
+    brain: () => brain,
+    state: {},
+    now: () => now,
+    steps: { holdCollectors: async () => {}, cleanSession: async () => {}, followPower: async () => {}, careForWifi: async () => {}, savePower: async () => {}, coverFor: async () => {} },
+    playbook: async (tool, args, meta) => {
+      if (tool === 'phone.escape_stuck_screen') escapeInvocations++;
+      return healer.execute(tool, args, meta);
+    },
+  };
+
+  // Even with stale NoteDetailActivity in snapshot AND the historical event in DB:
+  // 3 consecutive 15-second ticks must invoke phone.escape_stuck_screen AT MOST ONCE!
+  const snapStaleNote = {
+    devices: [{
+      id: REDMI,
+      kind: 'android',
+      network: { wifi_enabled: true },
+      power: { status: 'charging' },
+      display: { foreground_activity: 'com.xingin.xhs/com.xingin.matrix.notedetail.NoteDetailActivity' },
+      pacing: { brake_until: null },
+    }],
+  };
+  await runTier0(tier0Ctx, snapStaleNote, [], now);
+  now += 15000;
+  await runTier0(tier0Ctx, snapStaleNote, [], now);
+  now += 15000;
+  await runTier0(tier0Ctx, snapStaleNote, [], now);
+  assert.equal(escapeInvocations, 1, 'must NOT storm every 15s after noop');
+
+  // Even after 11 minutes when NoteDetailActivity is cleared, the old already-handled incident
+  // and UI_DUMP_UNAVAILABLE probe_failed must NOT re-trigger!
+  now += 11 * MIN;
+  const snapClean = {
+    devices: [{
+      id: REDMI,
+      kind: 'android',
+      network: { wifi_enabled: true },
+      power: { status: 'charging' },
+      display: { foreground_activity: 'com.xingin.xhs/com.xingin.xhs.index.v2.IndexActivityV2' },
+      pacing: { brake_until: null },
+    }],
+  };
+  await runTier0(tier0Ctx, snapClean, [], now);
+  assert.equal(escapeInvocations, 1, 'old incident watermark + UI_DUMP_UNAVAILABLE filter must prevent re-trigger after cooldown');
+});
+
+test('QA Fix 5: escapeStuckDetailScreen skips non-XHS foreground and skips XHS Home feed', async () => {
+  const calls1 = [];
+  const rNonXhs = await escapeStuckDetailScreen({
+    ui: async () => [{ package: 'com.miui.home', text: '小红书' }],
+    shell: async (...args) => { calls1.push(args); return ''; },
+  }, 'post.detail', { waitMs: 5 });
+  assert.equal(rNonXhs.escaped, false);
+  assert.equal(rNonXhs.reason, 'not_xhs_foreground');
+  assert.equal(calls1.length, 0);
+
+  const calls2 = [];
+  const rHomeFeed = await escapeStuckDetailScreen({
+    ui: async () => [
+      { package: 'com.xingin.xhs', text: '首页' },
+      { package: 'com.xingin.xhs', text: '发现' },
+      { package: 'com.xingin.xhs', text: '我' },
+    ],
+    shell: async (...args) => { calls2.push(args); return ''; },
+  }, 'post.detail', { waitMs: 5 });
+  assert.equal(rHomeFeed.escaped, false);
+  assert.equal(rHomeFeed.reason, 'screen_healthy');
+  assert.equal(calls2.length, 0);
 });
 

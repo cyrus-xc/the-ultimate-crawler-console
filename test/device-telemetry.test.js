@@ -123,14 +123,14 @@ test('the charger, Wi-Fi, the screen and the XHS process are read next to what w
  assert.deepEqual(got.battery,{level_pct:24,temp_c:31.2,voltage_mv:4050,input_max_ma:500,status:'discharging',health:'good',powered:false,
   charge_switch_suspended:false,usb_present:true,usb_online:false,vbus_mv:4000,input_settled_ma:50,current_ma:-350});
  assert.deepEqual(got.network,{wifi_enabled:true,ssid:'Office, 5G',rssi:-55,airplane_mode:0});
- assert.deepEqual(got.display,{wakefulness:'Awake',brightness:120,locked:false,xhs_foreground:false});
+ assert.deepEqual(got.display,{wakefulness:'Awake',brightness:120,locked:false,xhs_foreground:false,foreground_activity:'com.miui.home/com.miui.home.launcher.Launcher'});
  assert.deepEqual(got.runtime,{xhs_bg_cpu_pct:7.9});
  assert.equal(got.stays_awake,false);assert.equal(got.uptime_s,86400);
  const other=parseProbe(more({supply:{'battery/input_suspend':1,'usb/voltage_now':5012,'usb/input_current_settled':500,'battery/current_now':120},airplane:'1',brightness:'null',
   wifi:'Wi-Fi is disabled\nmWifiInfo SSID: <unknown ssid>, BSSID: <none>, RSSI: -127',front:WINDOWS.xhs+'\nmWakefulness=Dozing\n    mKeyguardShowing=true',ps:'%CPU   PID ARGS'}));
  assert.deepEqual([other.battery.charge_switch_suspended,other.battery.vbus_mv,other.battery.input_settled_ma,other.battery.current_ma],[true,5012,500,120],'some kernels count in thousandths');
  assert.deepEqual(other.network,{wifi_enabled:false,ssid:null,rssi:null,airplane_mode:1});
- assert.deepEqual(other.display,{wakefulness:'Dozing',brightness:null,locked:true,xhs_foreground:true});
+ assert.deepEqual(other.display,{wakefulness:'Dozing',brightness:null,locked:true,xhs_foreground:true,foreground_activity:'com.xingin.xhs/com.xingin.xhs.index.v2.IndexActivityV2'});
  assert.equal(other.runtime.xhs_bg_cpu_pct,0,'XHS does not run');
  assert.equal(parseProbe(more({wifi:'Wi-Fi is enabled\nmWifiInfo SSID: Plain, BSSID: 02:00'})).network.ssid,'Plain','Android 9 writes no quotes');
 });

@@ -576,12 +576,14 @@ class PostControlProbe {
             && res.degenerateDump === true
             && !res.blocked
             && Array.isArray(res.uiLabels)
-            && res.uiLabels.length < MIN_MEANINGFUL_UI_LABELS
+            && meaningfulUiLabels(res.uiLabels).length < MIN_MEANINGFUL_UI_LABELS
             && !res.uiLabels.some(isAccountRestrictedLabel)
           ) {
             const backed = await this.pressBack(device, activeLease, controller.signal);
             if (backed?.ok) {
-              await waitAbortable(this.backDelayMs, controller.signal);
+              try {
+                await waitAbortable(this.backDelayMs, controller.signal);
+              } catch { /* handled by controller.signal.aborted check below */ }
               if (controller.signal.aborted) {
                 return {
                   status: 409,

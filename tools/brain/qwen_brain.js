@@ -41,13 +41,17 @@ const isAutonomous = (env) => env?.BRAIN_QWEN4_AUTONOMOUS !== '0';
 const isShadowMode = (env) => env?.BRAIN_SHADOW_MODE === '1';
 
 const STUCK_TRIGGER_CODES = new Set(['XHS_ACCOUNT_RESTRICTED', 'CAPTURE_FAILED', 'CAPTURE_TIMEOUT']);
+const STUCK_ESCAPE_COOLDOWN_MS = 10 * MIN;
 function matchStuckEvent(e) {
   const labels = Array.isArray(e?.ui_labels) ? e.ui_labels : (Array.isArray(e?.diagnostics?.ui_labels) ? e.diagnostics.ui_labels : null);
   if (!labels || labels.length >= 3) return null;
   const nodes = labels.map((text) => ({ text }));
   if (hasAuthOrRiskNode(nodes) || labels.some(isAccountRestrictedLabel)) return null;
-  if (e.type === 'device.post_control_probe' && (e.note === 'degenerate_ui_dump' || e.degenerateDump === true || e.action_taken === 'probe_failed')) {
-    return { code: 'STUCK_LOADING_SCREEN', why: 'Recent degenerate <3-label UI dump with zero auth/risk nodes' };
+  if (e.type === 'device.post_control_probe') {
+    if (e.note === 'degenerate_ui_dump' || e.degenerateDump === true) {
+      return { code: 'STUCK_LOADING_SCREEN', why: 'Recent degenerate <3-label UI dump with zero auth/risk nodes' };
+    }
+    return null;
   }
   const code = eventCode(e);
   if (code && STUCK_TRIGGER_CODES.has(code)) {
@@ -56,11 +60,19 @@ function matchStuckEvent(e) {
   return null;
 }
 function findStuckScreenTrigger(ctx, d, seen, events, now) {
+  const prev = ((ctx.state ??= {}).stuckEscape ??= {})[d.id] || null;
+  // 10-minute per-device cooldown after any check/noop/escape prevents 15s lease/dump storms.
+  if (prev && Number.isFinite(prev.checked_at) && now - prev.checked_at < STUCK_ESCAPE_COOLDOWN_MS) {
+    return null;
+  }
   const fg = String(seen?.display?.foreground_activity || '');
   if (/NoteDetailActivity/i.test(fg)) {
-    return { code: 'STUCK_LOADING_SCREEN', why: `Idle phone foreground stuck on ${fg.slice(0, 80)}` };
+    return { code: 'STUCK_LOADING_SCREEN', why: `Idle phone foreground stuck on ${fg.slice(0, 80)}`, event_ts: now };
   }
   let since = now - STORM_MS;
+  if (prev && Number.isFinite(prev.last_event_ts) && prev.last_event_ts > since) {
+    since = prev.last_event_ts;
+  }
   try {
     const brainDb = ctx.brain?.()?.db || ctx.healer?.ctx?.brain?.()?.db;
     const lastEp = brainDb?.prepare("SELECT max(ts_ms) ts FROM episodes WHERE device_id=? AND tool_name='phone.escape_stuck_screen'").get(d.id)?.ts;
@@ -69,9 +81,10 @@ function findStuckScreenTrigger(ctx, d, seen, events, now) {
   for (let i = (events?.length || 0) - 1; i >= 0; i--) {
     const e = events[i];
     if (e?.device_id !== d.id) continue;
-    if (Number.isFinite(e.at) && e.at <= since) continue;
+    const ts = Number(e.at || 0);
+    if (Number.isFinite(ts) && ts > 0 && ts <= since) continue;
     const matched = matchStuckEvent(e);
-    if (matched) return matched;
+    if (matched) return { ...matched, event_ts: ts || now };
   }
   try {
     const rows = ctx.db.prepare(
@@ -81,7 +94,7 @@ function findStuckScreenTrigger(ctx, d, seen, events, now) {
       let payload;
       try { payload = JSON.parse(row.payload); } catch { continue; }
       const matched = matchStuckEvent({ ...payload, type: row.type, at: row.created });
-      if (matched) return matched;
+      if (matched) return { ...matched, event_ts: Number(row.created || now) };
     }
   } catch {}
   return null;
@@ -124,6 +137,11 @@ async function runTier0(ctx, snapshot, events, now = ctx.now()) {
     if (d.health !== 'disconnected' && !inUse(phoneCtx, d.id) && !isAsleep) {
       const stuck = findStuckScreenTrigger(ctx, d, seen, events, now);
       if (stuck) {
+        const prev = ((ctx.state ??= {}).stuckEscape ??= {})[d.id] || {};
+        ctx.state.stuckEscape[d.id] = {
+          checked_at: now,
+          last_event_ts: Math.max(Number(prev.last_event_ts || 0), Number(stuck.event_ts || now)),
+        };
         try {
           await ctx.playbook('phone.escape_stuck_screen', { device_id: d.id }, { code: stuck.code, by: 'rule', why: stuck.why });
         } catch (error) {
