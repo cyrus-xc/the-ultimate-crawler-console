@@ -32,7 +32,7 @@ const {isQuietHours}=require('./feishu_policy');
 const {MIN,HOUR,DAY,nameOf}=require('./common');
 
 const RECHECK_MS=15*MIN,PROXY_RETRY_MS=HOUR,BACKPRESSURE_MIN=30,ASK_AGAIN_MS=30*MIN;
-const ON_SCREEN=new Set(['device.dismiss_harmless_popup','phone.frida_recycle']);
+const ON_SCREEN=new Set(['device.dismiss_harmless_popup','phone.clear_modal_and_home','phone.frida_recycle']);
 
 // Phones that wait to cover for another: "hot_standby" in config/pacing.json (android section).
 function configuredStandbys(profile=process.env.CRAWLER_PACING_PROFILE||'human_v1'){
@@ -45,6 +45,7 @@ function createHealer(w,extra={}){
   get guard(){return w.guard||null;},
   brain:()=>w.brain(),episodeBase:(...a)=>w.episodeBase(...a),onTrip:r=>w.noteTrip(r),
   api:(route,body,options)=>w.serviceCall(route,body,options),
+  canaryProbe:opts=>w.runCanaryProbe(opts),
   // `dumpsys wifi` alone is several megabytes.
   adb:async(args,{timeoutMs=15000}={})=>String((await execFile(process.env.ADB_PATH||'adb',args,{timeout:timeoutMs,maxBuffer:16*1024*1024})).stdout),
   screen:serial=>new AndroidAdb(serial),
@@ -73,6 +74,16 @@ const methods={
    const value=await res.json().catch(()=>({}));
    return res.ok?{ok:true,code:null,body:value}:{ok:false,code:value.error?.code||value.code||'HTTP_'+res.status,body:value};
   }catch(error){return {ok:false,code:error.name==='TimeoutError'?'SERVICE_TIMEOUT':'SERVICE_UNREACHABLE',body:{}};}
+ },
+ // Real bounded canary probe via UCC POST /v1/devices/:id/canary-probe (vetted by red_lines.assertServiceCall).
+ async runCanaryProbe({device_id,platform='xiaohongshu',target}={}){
+  const route=`/v1/devices/${encodeURIComponent(device_id)}/canary-probe`;
+  const payload=target?{platform,target}:{platform};
+  require('../brain/red_lines').assertServiceCall(route,payload);
+  const res=await this.serviceCall(route,payload,{timeoutMs:55000});
+  if(!res.ok)return {ok:false,api_ok:false,http_status:null,code:res.code||'CANARY_PROBE_FAILED'};
+  const ok=Boolean(res.body?.ok)&&res.body?.api_ok!==false;
+  return {ok,api_ok:ok,http_status:res.body?.http_status??(ok?200:null),code:res.body?.code??null};
  },
  // One playbook, with its line in playbooks.jsonl. A refusal, a look at the screen, or a look that found nothing to do,
  // changed nothing and is not journaled.

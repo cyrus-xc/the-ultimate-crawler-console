@@ -113,26 +113,36 @@ class Store extends withDiagnostics(withAccounts(withRecovery(withLeases(StoreSc
     try{for(const r of this.db.prepare('SELECT device_id FROM device_pacing WHERE pace_ceiling IS NOT NULL AND ceiling_until>?').all(now))recovering.add(r.device_id);}catch{}
     const boundedProfile=payload?.operation==='profile.posts'&&Number.isFinite(payload?.params?.max_items)&&payload.params.max_items>0&&!payload?.params?.native_request?.profile_walk;
     const explicitSingleKind=payload?.routing?.kinds?.length===1?payload.routing.kinds[0]:null;
-    const detailHasToken=payload?.operation==='post.detail'&&this.requiresXsecToken(payload);
+    const detailHasToken=payload?.operation==='post.detail'&&this.hasXsecToken(payload);
     const preferWeb=explicitSingleKind?explicitSingleKind==='web'
       :(!payload?.params?.native_request?.representation&&(detailHasToken||(payload?.priority!=='campaign'&&(boundedProfile||(payload?.priority==='background'&&payload?.operation==='profile.posts')))));
     const kindRank=d=>preferWeb?(d.kind==='web'?0:1):(d.kind==='android'?0:1);
     return [...devices].sort((a,b)=>kindRank(a)-kindRank(b)||(recovering.has(a.id)?1:0)-(recovering.has(b.id)?1:0)||(used.get(a.id)||0)-(used.get(b.id)||0)||a.id.localeCompare(b.id));
   }
-  requiresXsecToken(p){
+  hasXsecToken(p){
     if(!p)return false;
     const nr=p.params?.native_request;
-    if(nr?.xsec_token||nr?.capture_share===true)return true;
-    if(nr?.representation&&nr.representation!=='ui_identity')return true;
-    return Array.isArray(p.targets)&&p.targets.some(t=>typeof t?.observed_url==='string'&&/[?&]xsec_token=/.test(t.observed_url));
+    if(typeof nr?.xsec_token==='string'&&nr.xsec_token.trim())return true;
+    return Array.isArray(p.targets)&&p.targets.some(t=>typeof t?.observed_url==='string'&&/[?&]xsec_token=[^&]+/.test(t.observed_url));
   }
-  allowsPostDetailFallback(p){
-    return p?.operation==='post.detail'&&['xiaohongshu','douyin'].includes(p.platform)&&!p.routing?.device_ids?.length
-      &&!p.params?.native_request?.representation&&!this.requiresXsecToken(p)
-      &&Array.isArray(p.routing?.kinds)&&p.routing.kinds.length>0&&p.routing.kinds.every(k=>k==='web'||k==='android');
+  requiresWebOnly(p){
+    const nr=p?.params?.native_request;
+    return Boolean(nr?.capture_share===true||nr?.require_xsec_token===true||(nr?.representation&&nr.representation!=='ui_identity'));
+  }
+  // Directional post.detail fallback:
+  //   web -> android: allowed when web is asleep/unavailable (Android deep-link needs no xsec_token)
+  //   android -> web: allowed for Douyin, and for XHS ONLY when a valid xsec_token is present
+  allowsPostDetailFallbackFor(d,p){
+    if(p?.operation!=='post.detail'||!['xiaohongshu','douyin'].includes(p.platform)||p.routing?.device_ids?.length)return false;
+    if(this.requiresWebOnly(p))return false;
+    const reqKinds=p.routing?.kinds;
+    if(!Array.isArray(reqKinds)||!reqKinds.length||!reqKinds.every(k=>k==='web'||k==='android'))return false;
+    if(d.kind==='android'&&reqKinds.includes('web'))return true;
+    if(d.kind==='web'&&reqKinds.includes('android'))return p.platform!=='xiaohongshu'||this.hasXsecToken(p);
+    return false;
   }
   compatible(d,p,{allowPostDetailFallback=false}={}) {
-    const kindOk=p.routing.kinds.includes(d.kind)||(allowPostDetailFallback&&this.allowsPostDetailFallback(p)&&['web','android'].includes(d.kind));
+    const kindOk=p.routing.kinds.includes(d.kind)||(allowPostDetailFallback&&this.allowsPostDetailFallbackFor(d,p));
     return (!p.params.native_request?.representation||d.kind===(p.params.native_request.representation==='ui_identity'?'android':'web')) && kindOk && (!p.routing.device_ids.length||p.routing.device_ids.includes(d.id)) &&
       d.capabilities.some(c=>c.platform===p.platform&&c.operation===p.operation && (p.params.native_request?.kind!=='location_page'||(c.native_kinds||[]).includes('location_page')) && (p.params.native_request?.representation==='ui_identity'?(c.representations||[]).includes('ui_identity'):(!c.representations||c.representations.includes(p.params.native_request?.representation))) &&
         (!p.params.sort || (Array.isArray(c.sorts)&&c.sorts.includes(p.params.sort))) &&
@@ -203,18 +213,22 @@ class Store extends withDiagnostics(withAccounts(withRecovery(withLeases(StoreSc
         }
         const free=this.preferredDevices(healthy.filter(d=>!d.owner && (deviceIds===null || deviceIds.includes(d.id)) && (!this.modes||this.modes.accepts(d.id,p)) && (!accepts||accepts(d.id,p))), p);
         let unit,device,waitingReason;
-        const poisonFile=defaultPoisonFile(this);
+        const poisonFile=p.priority==='campaign'?null:defaultPoisonFile(this);
+        const nowMs=this.now();
         for(const queued of units){
-          const qEntry=isTargetQuarantined(poisonFile,p.platform,parse(queued.target),this.now());
-          if(qEntry){
-            this.db.prepare("UPDATE units SET state='failed',error=? WHERE id=?").run(canonical({code:'TARGET_QUARANTINED',scope:'item',until:qEntry.expires_at}),queued.id);
+          const targetObj=parse(queued.target);
+          const qFor=d=>poisonFile?isTargetQuarantined(poisonFile,p.platform,targetObj,nowMs,{op:p.operation,deviceKind:d.kind}):null;
+          const excluded=parse(queued.excluded);
+          const unquarantinedHealthy=healthy.filter(d=>!excluded.includes(d.id)&&!qFor(d));
+          if(poisonFile&&healthy.some(d=>!excluded.includes(d.id))&&!unquarantinedHealthy.length){
+            const qEntry=healthy.map(qFor).find(Boolean);
+            this.db.prepare("UPDATE units SET state='failed',error=? WHERE id=?").run(canonical({code:'TARGET_QUARANTINED',scope:'item',until:qEntry?.expires_at??null}),queued.id);
             continue;
           }
-          const excluded=parse(queued.excluded);
-          device=free.find(d=>!excluded.includes(d.id));
+          device=free.find(d=>!excluded.includes(d.id)&&!qFor(d));
           if(device){unit=queued;break;}
-          const waits=healthy.some(d=>!excluded.includes(d.id))?null:this.waitsFor(candidates.filter(d=>!excluded.includes(d.id)),p);
-          if(healthy.some(d=>!excluded.includes(d.id)))waitingReason='DEVICES_BUSY';
+          const waits=unquarantinedHealthy.length?null:this.waitsFor(candidates.filter(d=>!excluded.includes(d.id)&&!qFor(d)),p);
+          if(unquarantinedHealthy.length)waitingReason='DEVICES_BUSY';
           else if(waits)waitingReason??=waits;
           else this.db.prepare("UPDATE units SET state='failed' WHERE id=?").run(queued.id);
         }
@@ -324,6 +338,21 @@ class Store extends withDiagnostics(withAccounts(withRecovery(withLeases(StoreSc
       // of permanently faulting the web device; the unit stays queued for retry after cooldown.
       if(error.code==='RATE_LIMITED'&&error.scope==='platform'&&claim.payload?.platform==='bili'){
         error={...error,scope:'operation'};
+      }
+      // Class B Douyin search.posts verification: first hit triggers 30-90m op-only cooldown
+      // without writing a device-wide faults.douyin (so profile.posts & post.detail stay active).
+      // Repeat within 12h escalates to a platform fault + Class C brake.
+      if(error.scope==='platform'&&claim.payload?.platform==='douyin'&&claim.payload?.operation==='search.posts'
+        &&String(claim.device_id).startsWith('web:douyin:')
+        &&['VERIFICATION_REQUIRED','CRAWLER_VERIFICATION_REQUIRED'].includes(error.code)){
+        const prior=this.db.prepare(`
+          SELECT 1 FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id
+          WHERE a.device_id=? AND a.id<>? AND a.state='failed' AND a.finished IS NOT NULL AND a.finished>=?
+            AND json_extract(r.payload,'$.operation')='search.posts'
+            AND json_extract(a.error,'$.code') IN ('VERIFICATION_REQUIRED','CRAWLER_VERIFICATION_REQUIRED')
+          LIMIT 1
+        `).get(claim.device_id,claim.attempt_id,this.now()-12*3600000);
+        if(!prior)error={...error,scope:'operation'};
       }
       if(error.scope==='platform'){
         const d=this.db.prepare('SELECT faults FROM devices WHERE id=?').get(claim.device_id);

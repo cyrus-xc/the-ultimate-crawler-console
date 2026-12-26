@@ -186,7 +186,7 @@ test('Req 3: independent safe ceilings, reclaimed Douyin reserve, no OVER_TARGET
     assert.equal(v.tier, 'steady', `Class A ${code} must NEVER enter recovery_tier`);
     assert.equal(v.last_brake_at, null, `Class A ${code} must not record last_brake_at`);
     const row = pacer.row(REDMI, now);
-    assert.ok(row.break_until >= now + 2 * MIN && row.break_until <= now + 5 * MIN, `Class A ${code} uses 2-5m cooldown`);
+    assert.ok(row.cooldown_until >= now + 2 * MIN && row.cooldown_until <= now + 5 * MIN, `Class A ${code} uses 2-5m safety cooldown`);
     now += 6 * MIN;
   }
 
@@ -375,14 +375,16 @@ test('Req 5: post_control_probe rejects degenerate <3 label dumps + 4 bounded Qw
   assert.equal(rRefused.ok, false);
   assert.equal(rRefused.code, 'CLASS_C_REST_ACTIVE');
 
-  // Advance past brake -> canary hits 461 -> extends rest cleanly (zero alert spam)
+  // Advance past brake -> canary hits 461 -> extends rest cleanly AND returns ok:false so episodes.db NEVER marks healed!
   now += 13 * HOUR;
   const rExtend = await exec.execute('phone.canary_probe_and_restore', { device_id: REDMI }, { code: 'XHS_ACCOUNT_RESTRICTED', by: 'qwen4' });
-  assert.equal(rExtend.ok, true);
+  assert.equal(rExtend.ok, false);
   assert.equal(rExtend.restored, false);
   assert.equal(rExtend.extended_rest, true);
   assert.equal(rExtend.alert_suppressed, true);
   assert.equal(guardRests.length, 1);
+  const epRow = brain.db.prepare('SELECT verify_status FROM episodes WHERE id=?').get(rExtend.episode_id);
+  assert.equal(epRow.verify_status, 'still_failing', '461 canary must NEVER record episode as healed');
 
   // Canary passes -> restores device via canary_verified:true
   canaryBehavior = { ok: true, api_ok: true, http_status: 200 };
@@ -437,3 +439,333 @@ test('Req 5: post_control_probe rejects degenerate <3 label dumps + 4 bounded Qw
   assert.ok(done.length > 0, 'T+15m verification settled episodes');
 });
 
+
+test('Adversarial QA Fixes 1-6: canary endpoint + Tier-0 trigger, campaign cooldown/gap safety, Douyin store.fail op-cooldown, feed-card guard, active overflow, scoped poison, directional post.detail, anti-correlated rotation', async (t) => {
+  const { LocalWorker } = require('../service/worker');
+  const { createServer } = require('../service/server');
+  const { isAccountRestrictedLabel } = require('../service/auth_risk');
+  const { ANDROID_AUTO_CLEAR_FAULTS } = require('../service/post_control_probe');
+  const { createHealer } = require('../tools/watcher/self_heal');
+  const { runTier0 } = require('../tools/brain/qwen_brain');
+  const { openEpisodes } = require('../tools/brain/episodes');
+  const { PlaybookExecutor } = require('../tools/brain/playbooks');
+  const { assertServiceCall } = require('../tools/brain/red_lines');
+  const http = require('node:http');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ucc-v2-qa-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = Date.parse('2026-12-26T14:00:00+08:00');
+  const store = new Store(path.join(dir, 'queue.db'), { now: () => now });
+  t.after(() => store.close());
+
+  // Fix 6d: attempts_finished index exists
+  const idx = store.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='attempts_finished'").get();
+  assert.equal(idx?.name, 'attempts_finished');
+
+  // Fix 4b: feed card guard on ACCOUNT_RESTRICTED_TEXT
+  assert.equal(isAccountRestrictedLabel('账号存在安全限制，请切换账号'), true);
+  assert.equal(isAccountRestrictedLabel('笔记, 小红书安全限制怎么办 来自 博主A'), false, 'feed card title must never trigger Class C restriction');
+  assert.equal(isAccountRestrictedLabel('安全限制 ' + 'x'.repeat(130)), false, '>120 char text must never trigger Class C restriction');
+
+  // Fix 5: LOGIN_REQUIRED removed from Android passive auto-clear
+  assert.equal(ANDROID_AUTO_CLEAR_FAULTS.has('LOGIN_REQUIRED'), false);
+  assert.equal(ANDROID_AUTO_CLEAR_FAULTS.has('XHS_ACCOUNT_RESTRICTED'), false);
+
+  // Register multi-platform fleet
+  store.register({
+    id: REDMI,
+    kind: 'android',
+    serial: '7e9c701e',
+    capabilities: [
+      { platform: 'xiaohongshu', operation: 'profile.posts' },
+      { platform: 'xiaohongshu', operation: 'profile.get' },
+      { platform: 'xiaohongshu', operation: 'post.detail' },
+      { platform: 'douyin', operation: 'profile.posts' },
+    ],
+  });
+  store.register({
+    id: OPPO,
+    kind: 'android',
+    serial: 'c7dee0b3',
+    capabilities: [
+      { platform: 'xiaohongshu', operation: 'profile.posts' },
+      { platform: 'xiaohongshu', operation: 'post.detail' },
+    ],
+  });
+  store.register({
+    id: WEB_XHS,
+    kind: 'web',
+    capabilities: [
+      { platform: 'xiaohongshu', operation: 'profile.posts' },
+      { platform: 'xiaohongshu', operation: 'post.detail' },
+      { platform: 'xiaohongshu', operation: 'link.resolve' },
+    ],
+  });
+  store.register({
+    id: WEB_DY,
+    kind: 'web',
+    capabilities: [
+      { platform: 'douyin', operation: 'search.posts' },
+      { platform: 'douyin', operation: 'profile.posts' },
+      { platform: 'douyin', operation: 'post.detail' },
+    ],
+  });
+  store.register({
+    id: WEB_BILI,
+    kind: 'web',
+    capabilities: [{ platform: 'bili', operation: 'profile.posts' }],
+  });
+
+  // Fix 6e: Real anti-correlated intra-day cool-off blocks between Redmi & OPPO
+  const fullProf = loadProfile('human_v1');
+  const rotPacer = new Pacer(store, fullProf, { now: () => now, random: () => 0.5 });
+  const oppoUse = rotPacer.usage(OPPO, now);
+  const redmiUse = rotPacer.usage(REDMI, now);
+  assert.ok(oppoUse?.blocks?.length > 0 && redmiUse?.blocks?.length > 0);
+  assert.equal(redmiUse.anti_correlated_with, OPPO);
+  // Every Redmi block falls inside an OPPO cool-off gap (zero overlap with OPPO active blocks during shared wake span)
+  for (const [rf, rt] of redmiUse.blocks) {
+    for (const [of_, ot] of oppoUse.blocks) {
+      const overlap = Math.min(rt, ot) - Math.max(rf, of_);
+      assert.ok(overlap <= 0, `Redmi [${rf},${rt}] should not overlap OPPO [${of_},${ot}]`);
+    }
+  }
+
+  // Test pacer without sleep/usage blocks for deterministic scheduling checks
+  const prof = loadProfile('human_v1');
+  delete prof.android.usage;
+  delete prof.android.sleep;
+  delete prof.web.sleep;
+  const overflowFile = path.join(dir, 'brain', 'overflow.json');
+  const pacer = new Pacer(store, prof, { now: () => now, random: () => 0.5, overflowFile });
+
+  // Fix 2d: pacer.view() exposes reserve: { campaign, normal }
+  const dyView0 = pacer.view(WEB_DY, now);
+  assert.deepEqual(dyView0.reserve, { campaign: 6, normal: 5 });
+
+  // Fix 2a & 2b: Campaign Express NEVER bypasses safety cooldown (Class A / RATE_LIMITED) AND respects next_at / gap_until floor
+  pacer.started(WEB_BILI, 'profile.posts', now);
+  pacer.finished(WEB_BILI, 'RATE_LIMITED', now, 'profile.posts');
+  assert.equal(pacer.ready(WEB_BILI, now, { priority: 'campaign', platform: 'bili' }), false, 'campaign MUST NOT bypass RATE_LIMITED cooldown');
+  assert.equal(pacer.state(WEB_BILI, now, { priority: 'campaign', platform: 'bili' }).reason, 'safety_cooldown');
+
+  pacer.started(REDMI, 'profile.posts', now);
+  pacer.finished(REDMI, 'UI_BLOCKED_BY_OVERLAY', now, 'profile.posts');
+  assert.equal(pacer.ready(REDMI, now, { priority: 'campaign', platform: 'xiaohongshu' }), false, 'campaign MUST NOT bypass Class A transient cooldown');
+
+  // Clear cooldown and verify human break_until bypass STILL obeys 8-15s gap_until floor
+  store.db.prepare('UPDATE device_pacing SET cooldown_until=0,break_until=?,gap_until=?,next_at=? WHERE device_id=?')
+    .run(now + 180000, now + 12000, now + 195000, REDMI);
+  assert.equal(pacer.ready(REDMI, now + 5000, { priority: 'campaign', platform: 'xiaohongshu' }), false, 'campaign respects 8-15s gap_until floor');
+  assert.equal(pacer.state(REDMI, now + 5000, { priority: 'campaign', platform: 'xiaohongshu' }).state, 'gap');
+  assert.equal(pacer.ready(REDMI, now + 13000, { priority: 'campaign', platform: 'xiaohongshu' }), true, 'campaign bypasses human break_until once gap_until passes');
+  assert.equal(pacer.ready(REDMI, now + 13000, { priority: 'normal', platform: 'xiaohongshu' }), false, 'normal still waits out human break_until');
+  store.db.prepare('UPDATE device_pacing SET break_until=0,gap_until=0,next_at=0 WHERE device_id=?').run(REDMI);
+
+  // Fix 2c: worker.js does NOT globally filter out LOGIN_REQUIRED web:xhs (anonymous link.resolve still claims!) or multi-platform phone healthy platform!
+  store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(JSON.stringify({ xiaohongshu: 'LOGIN_REQUIRED' }), WEB_XHS);
+  store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(JSON.stringify({ xiaohongshu: 'XHS_ACCOUNT_RESTRICTED' }), REDMI);
+  pacer.row(WEB_XHS, now);
+  pacer.row(REDMI, now);
+  store.db.prepare('UPDATE device_pacing SET next_at=0,gap_until=0,break_until=0,cooldown_until=0').run();
+  const claimedBy = [];
+  const fakeAdapter = (devId) => ({
+    version: 'test',
+    execute: async (ctx) => {
+      const { claim } = ctx;
+      claimedBy.push({ devId, op: claim.payload.operation, platform: claim.payload.platform });
+      ctx.commit({ items: [{ key: 'ok', value: { ok: true } }] });
+    },
+  });
+  const adapters = new Map([
+    [WEB_XHS, fakeAdapter(WEB_XHS)],
+    [REDMI, fakeAdapter(REDMI)],
+  ]);
+  const worker = new LocalWorker(store, adapters, { pacer });
+  store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'anon-link-1', platform: 'xiaohongshu', operation: 'link.resolve', priority: 'campaign', targets: [{ url: 'http://xhslink.com/a/test123' }] });
+  store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'redmi-dy-1', platform: 'douyin', operation: 'profile.posts', priority: 'campaign', routing: { device_ids: [REDMI] }, targets: [{ user_id: 'dy-uid-1' }] });
+  const dispatched = worker.dispatch();
+  assert.equal(dispatched, 2, 'anonymous web:xhs link.resolve AND healthy douyin on XHS-faulted Redmi must both dispatch');
+  await Promise.all([...worker.active.values()]);
+  assert.ok(claimedBy.some((c) => c.devId === WEB_XHS && c.op === 'link.resolve'));
+  assert.ok(claimedBy.some((c) => c.devId === REDMI && c.platform === 'douyin'));
+  store.db.prepare("UPDATE devices SET faults='{}'").run();
+
+  // Fix 3a: End-to-end store.fail() on web:douyin:default search.posts VERIFICATION_REQUIRED -> op-only cooldown on 1st hit, profile.posts stays claimable; repeat <12h escalates
+  pacer.row(WEB_DY, now);
+  store.db.prepare('UPDATE device_pacing SET next_at=0,gap_until=0,break_until=0,cooldown_until=0').run();
+  const dySearch1 = store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'dy-s-1', platform: 'douyin', operation: 'search.posts', targets: [{ keyword: 'coffee' }] });
+  const dyClaim1 = store.claim({ deviceIds: [WEB_DY] });
+  assert.ok(dyClaim1);
+  store.fail(dyClaim1, { code: 'VERIFICATION_REQUIRED', scope: 'platform' });
+  pacer.finished(WEB_DY, 'VERIFICATION_REQUIRED', now, 'search.posts');
+  assert.deepEqual(store.devices().find((d) => d.id === WEB_DY).faults, {}, '1st Douyin search.posts verification must NOT set faults.douyin');
+  assert.equal(pacer.excludes(WEB_DY, 'search.posts', now), true);
+  assert.equal(pacer.excludes(WEB_DY, 'profile.posts', now), false);
+  const dyProfReq = store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'dy-p-1', platform: 'douyin', operation: 'profile.posts', targets: [{ user_id: 'dy-creator-1' }] });
+  const dyProfClaim = store.claim({ deviceIds: [WEB_DY], accepts: (id, p) => !pacer.excludes(id, p.operation, now) });
+  assert.ok(dyProfClaim, 'Douyin profile.posts remains immediately claimable while search.posts cools down');
+  store.commit(dyProfClaim, { ...{ items: [{ key: 'k', value: { ok: true } }] }, done: true });
+  // Repeat <12h escalates to device fault + Class C brake
+  now += 2 * HOUR;
+  store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'dy-s-2', platform: 'douyin', operation: 'search.posts', targets: [{ keyword: 'tea' }] });
+  const dyClaim2 = store.claim({ deviceIds: [WEB_DY] });
+  assert.ok(dyClaim2);
+  store.fail(dyClaim2, { code: 'VERIFICATION_REQUIRED', scope: 'platform' });
+  pacer.finished(WEB_DY, 'VERIFICATION_REQUIRED', now, 'search.posts');
+  assert.equal(store.devices().find((d) => d.id === WEB_DY).faults.douyin, 'VERIFICATION_REQUIRED', 'repeat <12h sets faults.douyin');
+  assert.equal(pacer.view(WEB_DY, now).state, 'brake', 'repeat <12h escalates to Class C brake');
+  store.db.prepare("UPDATE devices SET faults='{}' WHERE id=?").run(WEB_DY);
+
+  // Fix 3b: Pre-V2 row with last_brake_at set & last_hard_brake_at NULL preserves inRecoveryTier() after first-hit Class B soft brake
+  pacer.row(OPPO, now);
+  store.db.prepare('UPDATE device_pacing SET last_brake_at=?,last_hard_brake_at=NULL,brake_until=0,brake_class=NULL WHERE device_id=?')
+    .run(now - 5 * HOUR, OPPO);
+  assert.ok(pacer.inRecoveryTier(OPPO, now), 'pre-V2 row is in 48h recovery_tier');
+  pacer.finished(OPPO, 'XHS_NOTE_IDS_ALTERED', now, 'profile.posts');
+  assert.ok(pacer.inRecoveryTier(OPPO, now + 5 * HOUR), 'first-hit Class B soft brake must NOT clear pre-V2 recovery_tier');
+
+  // Fix 6b: fleet.rebalance_lane_overflow actively increases peer XHS hourly (+2/h) & daily cap in pacer.js
+  store.db.prepare('UPDATE device_pacing SET last_brake_at=NULL,last_hard_brake_at=NULL,brake_until=0,brake_class=NULL WHERE device_id=?').run(OPPO);
+  const baseHCap = pacer.effectiveHourlyCap(OPPO, now);
+  fs.mkdirSync(path.dirname(overflowFile), { recursive: true });
+  fs.writeFileSync(overflowFile, JSON.stringify({
+    version: 1,
+    updated_at: now,
+    rebalance: { xiaohongshu: { from_device_id: REDMI, platform: 'xiaohongshu', peer_lanes: [OPPO], since: now, expires_at: now + 2 * HOUR } },
+  }));
+  assert.equal(pacer.effectiveHourlyCap(OPPO, now), baseHCap + 2, 'active overflow grant gives peer XHS lane +2/h burst');
+  assert.equal(pacer.view(OPPO, now).overflow_active, true);
+
+  // Fix 6c: Scoped poison targets (platform, op, device_kind, target) — phone-only failure never blocks web; never drops campaign
+  const poisonFile = path.join(dir, 'brain', 'poison-targets.json');
+  fs.writeFileSync(poisonFile, JSON.stringify({
+    version: 1,
+    updated_at: now,
+    targets: {
+      'xiaohongshu:profile.posts:android:uid_phone_poison': { platform: 'xiaohongshu', op: 'profile.posts', device_kind: 'android', target: 'uid_phone_poison', expires_at: now + 6 * HOUR },
+    },
+  }));
+  store.db.prepare("UPDATE devices SET faults='{}'").run();
+  pacer.row(OPPO, now);
+  store.db.prepare('UPDATE device_pacing SET next_at=0,gap_until=0,break_until=0,cooldown_until=0,brake_until=0').run();
+  const rWebOk = store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'poison-web-ok', platform: 'xiaohongshu', operation: 'profile.posts', targets: [{ user_id: 'uid_phone_poison' }] });
+  const cWeb = store.claim({ deviceIds: [WEB_XHS, OPPO] });
+  assert.equal(cWeb?.device_id, WEB_XHS, 'android-only poison quarantine must NOT block healthy web:xhs');
+  store.commit(cWeb, { ...{ items: [{ key: 'w', value: { ok: true } }] }, done: true });
+  const rCampOk = store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'poison-camp-ok', platform: 'xiaohongshu', operation: 'profile.posts', priority: 'campaign', routing: { kinds: ['android'] }, targets: [{ user_id: 'uid_phone_poison' }] });
+  const cCamp = store.claim({ deviceIds: [OPPO] });
+  assert.equal(cCamp?.device_id, OPPO, 'poison quarantine must NEVER drop priority=campaign');
+  store.commit(cCamp, { ...{ items: [{ key: 'c', value: { ok: true } }] }, done: true });
+
+  // Fix 6d: Directional post.detail fallback
+  // 1) Explicit kinds:['android'] without xsec_token must NEVER fall back to web:xhs
+  const rNoTok = store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'det-and-notok', platform: 'xiaohongshu', operation: 'post.detail', routing: { kinds: ['android'] }, targets: [{ post_id: 'b'.repeat(24) }] });
+  assert.equal(store.claim({ deviceIds: [WEB_XHS] }), null, 'tokenless kinds:[android] must NEVER fall back to web:xhs');
+  store.transition(rNoTok.id, 'cancel');
+  // 2) Explicit kinds:['android'] WITH valid xsec_token CAN fall back to web:xhs
+  const rWithTok = store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'det-and-tok', platform: 'xiaohongshu', operation: 'post.detail', routing: { kinds: ['android'] }, targets: [{ post_id: 'c'.repeat(24), observed_url: 'https://www.xiaohongshu.com/explore/' + 'c'.repeat(24) + '?xsec_token=AB123' }] });
+  const cWithTok = store.claim({ deviceIds: [WEB_XHS] });
+  assert.equal(cWithTok?.device_id, WEB_XHS, 'kinds:[android] WITH xsec_token may fall back to web:xhs');
+  store.commit(cWithTok, { ...{ items: [{ key: 't', value: { ok: true } }] }, done: true });
+  // 3) Explicit kinds:['web'] (even with observed_url having xsec_token=) CAN fall back to android when web is unavailable/asleep!
+  const rWebToAnd = store.submit({ schema_version: 'crawler.request.v1', idempotency_key: 'det-web-and', platform: 'xiaohongshu', operation: 'post.detail', routing: { kinds: ['web'] }, targets: [{ post_id: 'd'.repeat(24), observed_url: 'https://www.xiaohongshu.com/explore/' + 'd'.repeat(24) + '?xsec_token=AB123' }] });
+  const cWebToAnd = store.claim({ deviceIds: [OPPO] });
+  assert.equal(cWebToAnd?.device_id, OPPO, 'kinds:[web] may fall back to android deep-link when web is unavailable');
+  store.commit(cWebToAnd, { ...{ items: [{ key: 'a', value: { ok: true } }] }, done: true });
+
+  // Fix 1: Real POST /v1/devices/:id/canary-probe + red_lines allowlist + createHealer canaryProbe + Tier-0 post-rest auto trigger
+  assert.doesNotThrow(() => assertServiceCall('/v1/devices/android%3A7e9c701e/canary-probe', { platform: 'xiaohongshu' }));
+  let canaryMode = '461';
+  const canaryAdapters = new Map([[REDMI, {
+    version: 'test',
+    execute: async (ctx) => {
+      assert.equal(ctx.claim.payload.operation, 'profile.get');
+      assert.equal(ctx.claim.device_id, REDMI);
+      if (canaryMode === '461') throw Object.assign(new Error('XHS_ACCOUNT_RESTRICTED'), { code: 'XHS_ACCOUNT_RESTRICTED', http_status: 461 });
+      ctx.commit({ items: [{ key: 'canary', value: { ok: true } }] });
+    },
+  }]]);
+  const token = 't'.repeat(40);
+  const srv = createServer({ store, token, pacer, scheduler: { worker: { adapters: canaryAdapters } } });
+  await new Promise((res) => srv.listen(0, '127.0.0.1', res));
+  t.after(() => new Promise((res) => srv.close(res)));
+  const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+
+  // Wire createHealer with real watcher-style runCanaryProbe hitting live server
+  const brain = openEpisodes({ runtime: dir, now: () => now });
+  t.after(() => brain.close());
+  const selfHealMethods = require('../tools/watcher/self_heal').methods;
+  const fakeWatcher = {
+    runtime: dir,
+    db: store.db,
+    now: () => now,
+    env: () => ({}),
+    brain: () => brain,
+    episodeBase: () => ({}),
+    noteTrip: () => {},
+    service: () => ({ url: baseUrl, token }),
+    fetchImpl: fetch,
+    guard: { restAtLeast: async (id, mins) => ({ ok: true, until: now + mins * MIN }) },
+    llmSource: () => null,
+    visionLog: () => path.join(dir, 'vision.jsonl'),
+    setProxyClosed: () => {},
+    phoneTelemetry: () => null,
+    state: {},
+    ...selfHealMethods,
+  };
+  const healer = createHealer(fakeWatcher);
+  assert.equal(typeof healer.ctx.canaryProbe, 'function', 'createHealer MUST wire real canaryProbe');
+
+  // Set REDMI fault = XHS_ACCOUNT_RESTRICTED with rest elapsed -> Tier-0 auto-triggers canary!
+  store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(JSON.stringify({ xiaohongshu: 'XHS_ACCOUNT_RESTRICTED' }), REDMI);
+  store.db.prepare('UPDATE device_pacing SET brake_until=? WHERE device_id=?').run(now - 1000, REDMI);
+  const tier0Calls = [];
+  const tier0Ctx = {
+    db: store.db,
+    healer,
+    now: () => now,
+    steps: { holdCollectors: async () => {}, cleanSession: async () => {}, followPower: async () => {}, careForWifi: async () => {}, savePower: async () => {}, coverFor: async () => {} },
+    playbook: async (tool, args, meta) => {
+      const r = await healer.execute(tool, args, meta);
+      tier0Calls.push({ tool, args, result: r });
+      return r;
+    },
+  };
+  const snap = { devices: [{ id: REDMI, kind: 'android', network: { wifi_enabled: true }, power: { status: 'charging' }, pacing: { brake_until: now - 1000 } }] };
+  await runTier0(tier0Ctx, snap, [], now);
+  assert.equal(tier0Calls.length, 1, 'Tier-0 must auto-trigger canary probe once Class C rest elapses');
+  assert.equal(tier0Calls[0].tool, 'phone.canary_probe_and_restore');
+  assert.equal(tier0Calls[0].result.ok, false);
+  assert.equal(tier0Calls[0].result.http_status, 461);
+  assert.equal(tier0Calls[0].result.extended_rest, true);
+
+  // Switch canary to healthy -> second trigger restores device cleanly!
+  canaryMode = 'ok';
+  now += 5 * MIN;
+  await runTier0(tier0Ctx, snap, [], now);
+  assert.equal(tier0Calls.length, 2);
+  assert.equal(tier0Calls[1].result.ok, true);
+  assert.equal(tier0Calls[1].result.restored, true);
+  assert.deepEqual(store.devices().find((d) => d.id === REDMI).faults, {});
+
+  // Fix 6a: phone.clear_modal_and_home works even when a post-rest auth fault is pending (still red-line locked by Vision + assertSafeModalDismiss)
+  store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(JSON.stringify({ xiaohongshu: 'XHS_ACCOUNT_RESTRICTED' }), REDMI);
+  const modalExec = new PlaybookExecutor({
+    runtime: dir,
+    env: {},
+    db: store.db,
+    now: () => now,
+    brain: () => brain,
+    episodeBase: () => ({}),
+    onTrip: () => {},
+    api: async (route) => (route === '/v1/device-leases' ? { ok: true, body: { lease: { device_id: REDMI, token: 'lease-modal', generation: 1 } } } : { ok: true, body: {} }),
+    adb: async () => '',
+    screen: () => ({ ui: async () => [{ text: 'Later' }] }),
+    inspect: async () => ({ status: 'ok', screen_class: 'popup', subject: 'harmless_popup' }),
+    dismiss: async () => ({ dismissed: true, tapped_label: 'Later' }),
+  });
+  const modalRes = await modalExec.execute('phone.clear_modal_and_home', { device_id: REDMI, label_or_box: 'Later' }, { code: 'UI_BLOCKED_BY_OVERLAY', by: 'qwen4' });
+  assert.equal(modalRes.ok, true, 'harmless leftover modal clears even before canary clears post-rest fault');
+  assert.equal(modalRes.returned_home, true);
+});

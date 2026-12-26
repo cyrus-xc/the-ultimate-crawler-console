@@ -57,6 +57,8 @@ const ROUTES = [
   [/^\/v1\/device-leases$/, (b) => only(b, ['device_id', 'owner'])],
   [/^\/v1\/device-leases\/(?:heartbeat|release)$/, (b) => only(b, ['lease'])],
   [/^\/v1\/desktop\/close$/, (b) => only(b, ['lease'])],
+  // Bounded 1-read canary probe after Class C rest elapses (refuses while brake is active).
+  [/^\/v1\/devices\/[^/]+\/canary-probe$/, (b) => only(b, ['platform', 'target'])],
   // Returns a session to work. Can only clear faults via verified canary probe (canary_verified:true, by:'brain-canary'); never blindly.
   [/^\/v1\/devices\/[^/]+\/recover$/, (b) =>
     (only(b, ['clear_faults', 'unquarantine', 'by', 'reason']) && b.clear_faults === false && b.unquarantine === false)

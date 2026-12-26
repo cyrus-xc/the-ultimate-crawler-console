@@ -7,7 +7,7 @@ const {XhsNavigation,SORT_LABELS}=require('./navigation');
 const {ObserverHost}=require('./capture');
 const {envelope,first,alteredNoteIds}=require('./projection');
 const {digest}=require('../../service/contract');
-const {ACCOUNT_RESTRICTED_TEXT,VERIFICATION_TEXT,LOGIN_TEXT,stopsPhonePlatform}=require('../../service/auth_risk');
+const {isAccountRestrictedLabel,hasAuthOrRiskNode,isAuthCode,VERIFICATION_TEXT,LOGIN_TEXT,stopsPhonePlatform}=require('../../service/auth_risk');
 const {redactLog}=require('../../service/redact');
 const VERSION='xhs_ui_response_v1';
 // A pause this long between profile reads starts a new session: new habits.
@@ -82,7 +82,7 @@ function makeTransport({gateway,store,claim,context,cleanup=false,drainOnStop=fa
   const output=String(result.stdout||'');
   if(args[0]==='shell'&&args[1]==="'cat'"&&args[2]==="'/sdcard/handygadgets-ui.xml'"){
    const texts=nodesFromXml(output).map(n=>n.text||n['content-desc']||'');
-   if(texts.some(t=>ACCOUNT_RESTRICTED_TEXT.test(t)))throw failure('XHS_ACCOUNT_RESTRICTED','platform');
+   if(texts.some(isAccountRestrictedLabel))throw failure('XHS_ACCOUNT_RESTRICTED','platform');
    if(texts.some(t=>VERIFICATION_TEXT.test(t)))throw failure('VERIFICATION_REQUIRED','platform');
    if(texts.some(t=>LOGIN_TEXT.test(t)))throw failure('LOGIN_REQUIRED','platform');
   }
@@ -386,12 +386,17 @@ class PhoneConsumer {
        const nodes=await Promise.race([adb.ui(),new Promise((_,rej)=>setTimeout(()=>rej(new Error('UI_TIMEOUT')),3000))]);
        if(Array.isArray(nodes)){
         const labels=nodes.map(n=>String(n?.text||n?.['content-desc']||'').trim()).filter(Boolean);
+        if(labels.some(isAccountRestrictedLabel))throw failure('XHS_ACCOUNT_RESTRICTED','platform');
+        if(hasAuthOrRiskNode(nodes))throw failure('LOGIN_OR_VERIFICATION_REQUIRED','platform');
         const upgradePopup=labels.some(l=>/立即更新|版本更新|发现新版本|暂不升级|以后再说|free upgrade|update now|new version/i.test(l));
         const blankScreen=nodes.length>0&&labels.length<3;
         if(upgradePopup||blankScreen)overlayDetected=true;
        }
       }
-     }catch{/* ignore ui check failures; treat as real altered note ids */}
+     }catch(uiErr){
+      if(uiErr?.code&&isAuthCode(uiErr.code))throw uiErr;
+      /* ignore non-auth ui check failures; treat as real altered note ids */
+     }
      if(overlayDetected)throw failure('UI_BLOCKED_BY_OVERLAY','device');
      const error=failure('XHS_NOTE_IDS_ALTERED','platform');error.altered={altered,notes:records.length};throw error;
     }

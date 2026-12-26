@@ -7,7 +7,7 @@
 const fs=require('node:fs'),path=require('node:path');
 const {problem}=require('./contract');
 const {isAuthCode}=require('./auth_risk');
-const {classifyBrakeSignal}=require('./brake_policy');
+const {classifyBrakeSignal,readOverflowGrant}=require('./brake_policy');
 const {UNLISTED,resolveRoleStatus,scaleCap,defaultStandbyFile,readPowerBattery}=require('./fleet_roles');
 const {shouldParkAll,shouldShedNonCampaign}=require('../tools/brain/phone_power_fsm');
 
@@ -33,9 +33,11 @@ function loadProfile(name,file=path.join(__dirname,'..','config','pacing.json'))
 const PHONE_GAP_FLOOR_S=[8,15];
 const HEADLESS_DEFAULT={gap_s:{median:1,sigma:0.3,min:0.5,max:3},burst:[50,100],break_s:[5,15],daily_cap:5000,start_stagger_s:[0,1]};
 class Pacer {
- constructor(store,profile,{random=Math.random,now=()=>store.now(),rhythmPlanFile=null,standbyFile=undefined,sharedExits=undefined}={}){
+ constructor(store,profile,{random=Math.random,now=()=>store.now(),rhythmPlanFile=null,standbyFile=undefined,overflowFile=undefined,sharedExits=undefined}={}){
+  const resolvedStandby=standbyFile===undefined?defaultStandbyFile(store):standbyFile;
+  const resolvedOverflow=overflowFile!==undefined?overflowFile:(resolvedStandby?path.join(path.dirname(resolvedStandby),'overflow.json'):null);
   Object.assign(this,{store,profile,random,now,sharedExits,rhythmPlanFile:rhythmPlanFile===undefined?null:rhythmPlanFile,
-   standbyFile:standbyFile===undefined?defaultStandbyFile(store):standbyFile,_rhythmCache:{at:0,data:null}});
+   standbyFile:resolvedStandby,overflowFile:resolvedOverflow,_rhythmCache:{at:0,data:null}});
   this.brakeCodes=new Set(profile.brake.codes);
   this.rateLimitCodes=new Set(profile.rate_limit_backoff?.codes||['RATE_LIMITED']);
   store.db.exec(`CREATE TABLE IF NOT EXISTS device_pacing (
@@ -45,7 +47,7 @@ class Pacer {
     brake_until INTEGER NOT NULL DEFAULT 0, slow_until INTEGER NOT NULL DEFAULT 0,
     last_brake_at INTEGER, stopped_day INTEGER, reason TEXT)`);
   for(const [name,type] of [['run_op','TEXT'],['run_left','INTEGER'],['session_end','INTEGER'],['rest_until','INTEGER'],['hour_start','INTEGER'],['hour_count','INTEGER'],
-   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT'],['op_times','TEXT'],['op_next','TEXT'],['hour_times','TEXT'],['last_rate_limit_at','INTEGER'],['warm_in_started_at','INTEGER'],['last_brake_reason','TEXT'],['last_hard_brake_at','INTEGER'],['last_soft_brake_at','INTEGER'],['brake_class','TEXT']])
+   ['pace','REAL'],['pace_prev','REAL'],['pace_since','INTEGER'],['pace_ceiling','REAL'],['ceiling_until','INTEGER'],['pace_freeze','INTEGER'],['rate_times','TEXT'],['op_times','TEXT'],['op_next','TEXT'],['hour_times','TEXT'],['last_rate_limit_at','INTEGER'],['warm_in_started_at','INTEGER'],['last_brake_reason','TEXT'],['last_hard_brake_at','INTEGER'],['last_soft_brake_at','INTEGER'],['brake_class','TEXT'],['cooldown_until','INTEGER'],['gap_until','INTEGER']])
    if(!store.db.pragma('table_info(device_pacing)').some(c=>c.name===name))store.db.exec(`ALTER TABLE device_pacing ADD COLUMN ${name} ${type}`);
  }
  // The part of the profile written for this kind of device.
@@ -87,14 +89,16 @@ class Pacer {
   const n=Number(this.profile?.campaign_hourly_burst);
   return Number.isInteger(n)&&n>=0?n:4;
  }
- hasHardAuthFault(id){
+ hasHardAuthFault(id,platform=null){
   try{
    const row=this.store.db.prepare('SELECT faults FROM devices WHERE id=?').get(id);
    if(!row?.faults)return false;
    const faults=JSON.parse(row.faults);
+   if(platform)return isAuthCode(faults?.[platform]);
    return Object.values(faults||{}).some(code=>isAuthCode(code));
   }catch{return false;}
  }
+ overflowGrant(id,now=this.now()){return readOverflowGrant(this.overflowFile,id,now);}
  hourly(id,now=this.now(),{priority='normal'}={}){
   const base=this.effectiveHourlyCap(id,now),burst=base&&priority==='campaign'?this.campaignHourlyBurst():0;
   const cap=base?base+burst:0,times=this.hourTimes(id,now),used=times.length;
@@ -119,11 +123,10 @@ class Pacer {
   if(!rec||!rec.clean_hours)return null;
   const row=this.store.db.prepare('SELECT last_brake_at,last_hard_brake_at,brake_until,brake_class FROM device_pacing WHERE device_id=?').get(id);
   if(!row)return null;
-  // Class A transient cooldowns never set last_brake_at; first-hit Class B soft rest
-  // sets brake_class='B' without last_hard_brake_at and NEVER triggers 48h recovery_tier.
-  if(row.brake_class==='B'&&!row.last_hard_brake_at)return null;
-  const hardRef=row.last_hard_brake_at||0;
-  const ref=row.brake_class==='B'?hardRef:Math.max(hardRef||row.last_brake_at||0,row.brake_until||0);
+  // First-hit Class B soft rest never writes last_brake_at/last_hard_brake_at; pre-V2 rows keep active recovery tier.
+  const hardRef=Math.max(row.last_hard_brake_at||0,row.last_brake_at||0);
+  if(!hardRef)return null;
+  const ref=row.brake_class==='B'?hardRef:Math.max(hardRef,row.brake_until||0);
   if(ref>0&&now-ref<rec.clean_hours*HOUR)return rec;
   return null;
  }
@@ -185,6 +188,10 @@ class Pacer {
   if(rs.effective_role==='warm_in'&&rs.ramp_factor<1){
    return {...base,cap:scaleCap(base.cap,rs.ramp_factor,{min:1}),steady_cap:base.cap,tier:'warm_in',ramp_factor:rs.ramp_factor};
   }
+  if(base.tier==='steady'&&range&&this.overflowGrant(id,now)){
+   const hi=Math.max(range[0],range[1]),lifted=Math.min(hi,Math.round(base.cap*1.10));
+   if(lifted>base.cap)return {...base,cap:lifted,overflow_active:true};
+  }
   return base;
  }
  effectiveHourlyCap(id,now=this.now()){
@@ -197,7 +204,6 @@ class Pacer {
    const day=localDay(now),hour=Math.floor((now-day)/HOUR)%24;
    const q=this.deviceRhythm(id,now);
    if(q&&Array.isArray(q.hourly_weights)&&q.hourly_weights.length===24&&Number.isFinite(q.hourly_weights[hour])){
-    // Map weight ~[0.5..1.4] smoothly across [lo..hi] + tiny seeded jitter so no two hours look identical.
     const w=Math.max(0.5,Math.min(1.4,q.hourly_weights[hour]));
     const norm=(w-0.5)/0.9;
     const jitter=(seeded(id+':hcap:'+day+':'+hour)-0.5)*2;
@@ -209,7 +215,9 @@ class Pacer {
   }
   if(!base)return 0;
   const rs=this.roleStatus(id,now);
-  return rs.effective_role==='warm_in'&&rs.ramp_factor<1?scaleCap(base,rs.ramp_factor,{min:1}):base;
+  if(rs.effective_role==='warm_in'&&rs.ramp_factor<1)return scaleCap(base,rs.ramp_factor,{min:1});
+  if(s._tier==='steady'&&this.overflowGrant(id,now))base+=2;
+  return base;
  }
  effectiveGapMultiplier(id,now=this.now()){
   const q=this.deviceRhythm(id,now);
@@ -244,15 +252,16 @@ class Pacer {
  // room late in the day (12-06). 12-06 pm: the night's and morning's
  // background reads had the web at 90 of 100 by 14:46, and the food session's
  // search waited 6 h for a phone.
+ reserveSpec(id,now=this.now()){
+  const prof=this.section(id),r=prof?.devices?.[id]?.reserve||prof?.reserve||{};
+  const daily=v=>Number.isFinite(v)?v:(Number.isFinite(v?.daily)?v.daily:0);
+  const rs=this.roleStatus(id,now),scale=v=>rs.effective_role==='warm_in'&&rs.ramp_factor<1?Math.floor(v*rs.ramp_factor):v;
+  return {campaign:scale(daily(r.campaign)),normal:scale(daily(r.normal))};
+ }
  kept(id,priority='normal',now=this.now()){
   if(priority==='campaign')return 0;
-  const prof=this.section(id);
-  const r=prof?.devices?.[id]?.reserve||prof?.reserve||{};
-  const daily=v=>Number.isFinite(v)?v:(Number.isFinite(v?.daily)?v.daily:0);
-  const base=daily(r.campaign)+(priority==='background'?daily(r.normal):0);
-  if(!base)return 0;
-  const rs=this.roleStatus(id,now);
-  return rs.effective_role==='warm_in'&&rs.ramp_factor<1?Math.floor(base*rs.ramp_factor):base;
+  const r=this.reserveSpec(id,now);
+  return r.campaign+(priority==='background'?r.normal:0);
  }
  reserved(id,now=this.now(),priority='normal'){const n=this.kept(id,priority,now);return n>0&&this.row(id,now).count>=this.effectiveDailyCap(id,now).cap-n;}
  probation(id,now=this.now()){
@@ -426,14 +435,38 @@ class Pacer {
   return prev&&next?[prev[1],next[0]]:null;
  }
  // Phone use during one waking period: 8 h +- 1 h in blocks of 30-120 min
- // with uneven gaps, the same all day (seeded by device and wake time).
- usage(id,now=this.now()){
+ // with uneven gaps. When anti_correlate_with names a partner phone (Redmi <-> OPPO),
+ // active blocks cover the partner's cool-off gaps first so both phones rotate cleanly.
+ usage(id,now=this.now(),waiting=[]){
   const settings=this.settings(id),spec=settings.usage;
   const awake=spec&&this.awake(id,now);
   if(!awake)return null;
   const [wake,bed]=awake,key=id+':'+wake;let i=0;
   const r=()=>seeded(key+':'+(i++));
   const span=bed-wake,target=Math.min(span*.9,(spec.hours+(r()*2-1)*spec.jitter_h)*HOUR);
+  const partner=this.section(id)?.devices?.[id]?.anti_correlate_with;
+  if(partner&&!waiting.includes(partner)){
+   const pUse=this.usage(partner,now,[...waiting,id]);
+   if(pUse?.blocks?.length){
+    const cooloffs=[];let cursor=wake;
+    for(const [pf,pt] of pUse.blocks){
+     if(pt<=wake)continue;if(pf>=bed)break;
+     const cs=Math.max(wake,cursor),ce=Math.min(bed,pf);
+     if(ce-cs>=spec.block_min[0]*MIN)cooloffs.push([cs,ce]);
+     cursor=Math.max(cursor,pt);
+    }
+    if(bed-cursor>=spec.block_min[0]*MIN)cooloffs.push([Math.max(wake,cursor),bed]);
+    const blocks=[];let total=0;
+    for(const [cs,ce] of cooloffs){
+     if(total>=target)break;
+     const avail=ce-cs,want=Math.min(avail,spec.block_min[1]*MIN,target-total);
+     if(want<spec.block_min[0]*MIN)continue;
+     const start=Math.round(cs+r()*Math.max(0,avail-want));
+     blocks.push([start,Math.round(start+want)]);total+=want;
+    }
+    if(blocks.length)return {wake,bed,target:total,blocks,anti_correlated_with:partner};
+   }
+  }
   const lengths=[];
   for(let total=0;total<target;){
    let len=(spec.block_min[0]+r()*(spec.block_min[1]-spec.block_min[0]))*MIN;
@@ -442,7 +475,6 @@ class Pacer {
   }
   const free=span-lengths.reduce((a,b)=>a+b,0),weights=lengths.map(()=>.3+r()).concat([.3+r()]);
   const sum=weights.reduce((a,b)=>a+b,0);
-  // The first gap is short: people pick up the phone soon after waking.
   const gaps=weights.map((w,k)=>k===0?Math.min(free*w/sum,(5+r()*40)*MIN):free*w/sum);
   const spare=free-gaps.reduce((a,b)=>a+b,0);gaps[gaps.length-1]+=spare;
   const blocks=[];let at=wake;
@@ -479,9 +511,9 @@ class Pacer {
    .run(back,now,pace,now+sp.ceiling_days*DAY,now+sp.freeze_h*HOUR,id);
   this.store.event(null,'device.pace_changed',{device_id:id,from:pace,to:back,reason:'brake'});
  }
- state(id,now=this.now(),{priority='normal'}={}){
+ state(id,now=this.now(),{priority='normal',platform=null,anonymous=false,checkFault=true}={}){
   const row=this.row(id,now);
-  if(priority==='campaign'&&this.hasHardAuthFault(id))return {state:'fault',until:null,reason:'CLASS_C_FAULT'};
+  if(checkFault&&!anonymous&&priority==='campaign'&&this.hasHardAuthFault(id,platform))return {state:'fault',until:null,reason:'CLASS_C_FAULT'};
   if(row.stopped_day===localDay(now)||now<row.brake_until)return {state:'brake',until:row.brake_until,reason:row.reason};
   const sleep=this.sleepWindow(id,now);
   if(sleep)return {state:'sleep',until:sleep[1]};
@@ -505,12 +537,21 @@ class Pacer {
   if(hour.remaining===0)return {state:'hourly_cap',until:hour.reset_at};
   const cap=this.rateCap(id,now,{priority});
   if(cap){const times=this.rateTimes(id,now);if(times.length>=cap)return {state:'rate_cap',until:times[times.length-cap]+HOUR};}
-  // Campaign express bypasses break_until (and break-inflated next_at) while still refusing Class C faults & brakes.
+  // Platform safety cooldowns (Class A transient / Class B rate-limit) NEVER allow Campaign Express bypass.
+  if(row.cooldown_until&&now<row.cooldown_until)return {state:'break',until:row.cooldown_until,reason:'safety_cooldown'};
+  // Campaign express bypasses human-style break_until while STILL respecting the minimum gap floor (gap_until / next_at).
   if(now<row.break_until){
-   if(priority==='campaign')return {state:'ready',until:null};
-   return {state:'break',until:row.break_until};
+   if(priority!=='campaign')return {state:'break',until:row.break_until};
+   const floor=row.gap_until||0;
+   return now<floor?{state:'gap',until:floor}:{state:'ready',until:null};
   }
-  if(now<row.next_at)return {state:'gap',until:row.next_at};
+  if(now<row.next_at){
+   if(priority==='campaign'){
+    const floor=row.gap_until||row.next_at;
+    return now<floor?{state:'gap',until:floor}:{state:'ready',until:null};
+   }
+   return {state:'gap',until:row.next_at};
+  }
   return {state:'ready',until:null};
  }
  ready(id,now=this.now(),opts={}){return this.state(id,now,opts).state==='ready';}
@@ -555,7 +596,8 @@ class Pacer {
   if(rate)gap=Math.max(gap,Math.round(speed(HOUR/(rate.per_hour*rateFactor)*this.between(rate.spread||[0.4,1.6]))*gMul));
   if(this.store.db.prepare('SELECT kind FROM devices WHERE id=?').get(id)?.kind==='android')gap=Math.max(gap,Math.round(this.between(PHONE_GAP_FLOOR_S)*1000));
   const bf=this.effectiveBurstFactors(id,now);
-  const update={next_at:Math.round(now+gap),burst_left:row.burst_left,break_until:row.break_until};
+  const gapUntil=Math.round(now+gap);
+  const update={next_at:gapUntil,gap_until:gapUntil,burst_left:row.burst_left,break_until:row.break_until};
   if(row.burst_left<=0){
    update.break_until=Math.round(now+speed(this.between(settings.break_s)*1000*bf.brk));
    update.burst_left=Math.max(2,Math.round(this.between(settings.burst)*bf.burst));
@@ -569,7 +611,7 @@ class Pacer {
    // Back from a break, a person looks around before opening the next thing.
    update.next_at=Math.max(update.next_at,Math.round(update.break_until+speed(this.between(settings.resume_s||[0,0])*1000)));
   }
-  this.store.db.prepare('UPDATE device_pacing SET next_at=?,burst_left=?,break_until=? WHERE device_id=?').run(update.next_at,update.burst_left,update.break_until,id);
+  this.store.db.prepare('UPDATE device_pacing SET next_at=?,gap_until=?,burst_left=?,break_until=? WHERE device_id=?').run(update.next_at,update.gap_until,update.burst_left,update.break_until,id);
   // Session over: put the phone down for a while, then a new session.
   const fresh=this.store.db.prepare('SELECT session_end FROM device_pacing WHERE device_id=?').get(id);
   if(settings.session_off_min&&fresh?.session_end&&now>=fresh.session_end)
@@ -583,21 +625,22 @@ class Pacer {
    const cls=classifyBrakeSignal({profile:this.profile,deviceId:id,op,code});
    if(cls?.kind==='class_a')this.transientCooldown(id,code,cls.cooldown_min,row,now);
    else if(cls?.kind==='class_b_rate_limit')this.rateLimitBackoff(id,code,row,now,cls.cfg);
-   else if(cls?.kind==='class_b_op_cooldown')this.opCooldown(id,cls.op,code,cls.cooldown_min,now);
+   else if(cls?.kind==='class_b_op_cooldown')this.opCooldown(id,cls.op,code,cls.cooldown_min,row,now);
    else if(cls?.kind==='class_b_soft_brake')this.softBrake(id,code,cls,row,now);
    else if(cls?.kind==='class_c')this.brake(id,code,row,now,cls);
   }
  }
- // Class A transient UI/Frida/app cooldown (0h brake, 2-5m break, NEVER enters 48h recovery_tier).
+ // Class A transient UI/Frida/app cooldown (0h brake, 2-5m safety cooldown, NEVER bypassed by campaign or 48h recovery_tier).
  transientCooldown(id,code,span,row,now){
   const until=Math.round(now+this.between(span||[2,5])*MIN);
-  const curBreak=Math.max(row.break_until||0,until);
-  const curNext=Math.max(row.next_at||0,curBreak);
-  this.store.db.prepare('UPDATE device_pacing SET break_until=?,next_at=? WHERE device_id=?').run(curBreak,curNext,id);
-  this.store.event(null,'device.transient_cooldown',{device_id:id,code,until:curBreak,brake_class:'A'});
+  const curCool=Math.max(row.cooldown_until||0,until),curNext=Math.max(row.next_at||0,curCool);
+  this.store.db.prepare('UPDATE device_pacing SET cooldown_until=?,next_at=? WHERE device_id=?').run(curCool,curNext,id);
+  this.store.event(null,'device.transient_cooldown',{device_id:id,code,until:curCool,brake_class:'A'});
  }
- // Class B op-specific cooldown (e.g. Douyin search.posts verification: 30-90m op rest, other ops stay active).
- opCooldown(id,op,code,span,now){
+ // Class B op-specific cooldown (e.g. Douyin search.posts verification: 30-90m op rest; repeat <12h escalates to Class C).
+ opCooldown(id,op,code,span,row,now){
+  const prior=this.store.db.prepare("SELECT 1 FROM events WHERE type='device.op_cooldown' AND json_extract(payload,'$.device_id')=? AND json_extract(payload,'$.operation')=? AND created>=? LIMIT 1").get(id,op,now-12*HOUR);
+  if(prior){this.brake(id,code,row,now);return;}
   const next=this.opNext(id),until=Math.round(now+this.between(span||[30,90])*MIN);
   next[op]=Math.max(next[op]||0,until);
   this.store.db.prepare('UPDATE device_pacing SET op_next=? WHERE device_id=?').run(JSON.stringify(next),id);
@@ -628,10 +671,9 @@ class Pacer {
   const repeat=last!==null&&now-last<(cfg.repeat_window_h||2)*HOUR;
   const span=repeat?(cfg.repeat_cooldown_min||[60,120]):(cfg.cooldown_min||[15,30]);
   const until=Math.round(now+this.between(span)*MIN);
-  const curBreak=Math.max(row.break_until||0,until);
-  const curNext=Math.max(row.next_at||0,curBreak);
-  this.store.db.prepare('UPDATE device_pacing SET break_until=?,next_at=?,last_rate_limit_at=? WHERE device_id=?').run(curBreak,curNext,now,id);
-  this.store.event(null,'device.rate_limit_backoff',{device_id:id,code,until:curBreak,repeat,brake_class:'B'});
+  const curCool=Math.max(row.cooldown_until||0,until),curNext=Math.max(row.next_at||0,curCool);
+  this.store.db.prepare('UPDATE device_pacing SET cooldown_until=?,next_at=?,last_rate_limit_at=? WHERE device_id=?').run(curCool,curNext,now,id);
+  this.store.event(null,'device.rate_limit_backoff',{device_id:id,code,until:curCool,repeat,brake_class:'B'});
   this.paceBrake(id,now);
  }
  // The next wake-up after `now`: the end of the next sleep window.
@@ -694,6 +736,7 @@ class Pacer {
    stopped:row.stopped_day===localDay(now),reason:state.reason??null,
    brake_until:row.brake_until>0?row.brake_until:null,last_brake_at:row.last_brake_at??null,
    last_brake:row.last_brake_at?{reason:row.last_brake_reason??row.reason,at:row.last_brake_at}:null,pace:this.pace(id,now),
+   reserve:this.reserveSpec(id,now),...(dc.overflow_active||this.overflowGrant(id,now)?{overflow_active:true}:{}),
    op_caps:this.opHeadroom(id,now)};
  }
  // Today's rhythm for one device, for the console and the activity scheduler.

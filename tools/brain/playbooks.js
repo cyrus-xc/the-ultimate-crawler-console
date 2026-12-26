@@ -10,7 +10,7 @@ const { PLAYBOOKS: WEB } = require('./playbook_web');
 const { PLAYBOOKS: AUTONOMY } = require('./playbook_autonomy');
 const { SERIAL, safeLabel, assertAdb, assertServiceCall } = require('./red_lines');
 const { parseDismissBox } = require('../watcher/vision_triage');
-const { PLATFORMS } = require('../../service/contract');
+const { PLATFORMS, OPERATIONS } = require('../../service/contract');
 
 const MIN = 60000;
 const FIRST_CHECK = 2 * MIN;
@@ -31,6 +31,7 @@ const TYPES = {
   platform: (v) => PLATFORMS.includes(v),
   code: (v) => typeof v === 'string' && CODE.test(v),
   target_id: (v) => typeof v === 'string' && v.trim().length > 0 && v.length <= 256 && !/[\x00-\x1f]/.test(v),
+  op_name: (v) => v === '*' || OPERATIONS.includes(v),
 };
 // Exactly the named arguments, each of its type; [min, max] is a whole number, a list of words a choice. Only what the
 // playbook calls `optional` may be left out.
@@ -99,7 +100,7 @@ class PlaybookExecutor {
     if (result.ok) brain.deferVerification(id, this.ctx.now() + FIRST_CHECK, { result });
     else if (NOT_STARTED.has(result.code)) { brain.withdraw(id); return { ...out, status: 'refused', episode_id: null }; }
     else if (result.red_line) brain.finalizeVerification(id, 'escalated', { reason: 'red_line', result }, { now: this.ctx.now() });
-    else this.ctx.onTrip?.(brain.finalizeVerification(id, 'still_failing', { reason: 'tool_failed', result }, { now: this.ctx.now() }));
+    else { const trip = brain.finalizeVerification(id, 'still_failing', { reason: 'tool_failed', result }, { now: this.ctx.now() }); this.ctx.onTrip?.(trip); }
     return out;
   }
 
@@ -119,7 +120,8 @@ class PlaybookExecutor {
       if (held && !last) { brain.deferVerification(e.id, evidence.anchor + LAST_CHECK, { first_check: 'ok' }); continue; }
       if (held === null && !last) { brain.deferVerification(e.id, evidence.anchor + LAST_CHECK, { first_check: 'unknown' }); continue; }
       const status = held ? 'healed' : held === null ? 'escalated' : detail.first_check === 'ok' ? 'regressed' : 'still_failing';
-      this.ctx.onTrip?.(brain.finalizeVerification(e.id, status, held === null ? { reason: 'unverifiable' } : {}, { now }));
+      const trip = brain.finalizeVerification(e.id, status, held === null ? { reason: 'unverifiable' } : {}, { now });
+      this.ctx.onTrip?.(trip);
       done.push({ episode_id: e.id, device_id: e.device_id, tool: e.tool_name, code: e.error_code, status });
     }
     return done;

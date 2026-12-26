@@ -290,7 +290,7 @@ test('T3: Android post-control probe NEVER auto-clears LOGIN_OR_VERIFICATION_REQ
   assert.ok(probe2.ui_labels.includes('Security Restrictions'));
 });
 
-test('T4: Android post-control probe auto-clears pure UI-auth LOGIN_REQUIRED when XHS foreground is clear, preserving brake_until', async (t) => {
+test('T4: Android post-control probe auto-clears UI VERIFICATION_REQUIRED when XHS foreground is clear, never auto-clears HTTP 401 LOGIN_REQUIRED, preserving brake_until', async (t) => {
   let screenNodes = [makeNode('Home', { package: 'com.android.launcher3' })];
   const f = makeServer(t, {
     androidProbe: async () => ({ ok: true, nodes: screenNodes }),
@@ -301,14 +301,25 @@ test('T4: Android post-control probe auto-clears pure UI-auth LOGIN_REQUIRED whe
   f.pacer.finished(REDMI, 'VERIFICATION_REQUIRED');
   const brakeUntil = f.pacer.view(REDMI).brake_until;
 
-  // Non-XHS foreground must NOT auto-clear
-  const l1 = await f.post('/v1/device-leases', { device_id: REDMI, owner: 'console:u1' });
-  await f.post('/v1/device-leases/release', { lease: l1.body.lease, had_user_input: true });
-  const p1 = await waitForProbe(f.store, REDMI);
-  assert.equal(p1.action_taken, 'screen_clear_needs_confirm');
+  // HTTP 401 LOGIN_REQUIRED must NOT passively auto-clear even when XHS foreground looks clear
+  screenNodes = [makeNode('Explore'), makeNode('Notes'), makeNode('Me')];
+  const l0 = await f.post('/v1/device-leases', { device_id: REDMI, owner: 'console:u0' });
+  await f.post('/v1/device-leases/release', { lease: l0.body.lease, had_user_input: true });
+  const p0 = await waitForProbe(f.store, REDMI);
+  assert.equal(p0.action_taken, 'screen_clear_needs_confirm');
   assert.equal(f.store.devices()[0].faults.xiaohongshu, 'LOGIN_REQUIRED');
 
-  // XHS foreground + zero auth/risk nodes -> auto-clears fault & syncs auth_state, preserves brake_until
+  // Pure UI-detected VERIFICATION_REQUIRED: non-XHS foreground must NOT auto-clear
+  f.store.db.prepare('UPDATE devices SET faults=? WHERE id=?').run(JSON.stringify({ xiaohongshu: 'VERIFICATION_REQUIRED' }), REDMI);
+  f.store.db.prepare("UPDATE accounts SET auth_state='verification_required' WHERE device_id=?").run(REDMI);
+  screenNodes = [makeNode('Home', { package: 'com.android.launcher3' })];
+  const l1 = await f.post('/v1/device-leases', { device_id: REDMI, owner: 'console:u1' });
+  await f.post('/v1/device-leases/release', { lease: l1.body.lease, had_user_input: true });
+  const p1 = await waitForProbe(f.store, REDMI, { minSeq: p0.seq });
+  assert.equal(p1.action_taken, 'screen_clear_needs_confirm');
+  assert.equal(f.store.devices()[0].faults.xiaohongshu, 'VERIFICATION_REQUIRED');
+
+  // XHS foreground + >=3 meaningful labels + zero auth/risk nodes -> auto-clears VERIFICATION_REQUIRED & preserves brake_until
   screenNodes = [makeNode('Explore'), makeNode('Notes'), makeNode('Me')];
   const l2 = await f.post('/v1/device-leases', { device_id: REDMI, owner: 'console:u2' });
   await f.post('/v1/device-leases/release', { lease: l2.body.lease, had_user_input: true });

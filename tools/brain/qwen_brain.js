@@ -53,10 +53,13 @@ async function runTier0(ctx, snapshot, events, now = ctx.now()) {
   try {
     const activePoison = readDirective(ctx.healer.ctx, 'poison-targets', 'targets');
     for (const p of findPoisonTargets(ctx.db, now)) {
-      if (activePoison[`${p.platform}:${p.target}`]) continue;
-      await ctx.playbook('queue.quarantine_poison_target', { platform: p.platform, target: p.target, reason: p.code }, { code: p.code, by: 'rule', why: `${p.count} consecutive platform-signal failures on target` });
+      if (activePoison[p.key]) continue;
+      await ctx.playbook('queue.quarantine_poison_target', { platform: p.platform, op: p.op, device_kind: p.device_kind, target: p.target, reason: p.code }, { code: p.code, by: 'rule', why: `${p.count} consecutive platform-signal failures on target` });
     }
-  } catch {}
+  } catch (error) {
+    broken.push('poisonTargets');
+    process.stderr.write(`[brain] poisonTargets: ${error.code || error.message}\n`);
+  }
   const moved = new Set(events.filter((e) => e.type === 'device.presence').map((e) => e.device_id));
   for (const seen of snapshot.devices) {
     const d = ctx.db.prepare('SELECT * FROM devices WHERE id=?').get(seen.id);
@@ -65,7 +68,19 @@ async function runTier0(ctx, snapshot, events, now = ctx.now()) {
     if (moved.has(d.id)) await step('followPower', d, now);        // phone.degrade_flapping_usb
     if (seen.network.wifi_enabled === false) await step('careForWifi', d, now);   // phone.wifi_enable_single
     if (seen.power.status !== 'charging') await step('savePower', d, now);        // phone.idle_power_save
-    await step('coverFor', d);                                     // fleet.reroute_or_park_activities, and the standby
+    await step('coverFor', d);                                     // fleet.promote_hot_standby / fleet.demote_hot_standby
+    // Post-rest Class C canary probe: when XHS_ACCOUNT_RESTRICTED rest has elapsed, run 1 bounded canary read.
+    let faults = {};
+    try { faults = JSON.parse(d.faults || '{}') || {}; } catch {}
+    const brakeUntil = Number(seen.pacing?.brake_until || 0);
+    if (d.health !== 'disconnected' && faults.xiaohongshu === 'XHS_ACCOUNT_RESTRICTED' && brakeUntil <= now) {
+      try {
+        await ctx.playbook('phone.canary_probe_and_restore', { device_id: d.id, platform: 'xiaohongshu' }, { code: 'XHS_ACCOUNT_RESTRICTED', by: 'rule', why: 'Class C rest elapsed; running bounded canary probe before restore' });
+      } catch (error) {
+        broken.push('canaryProbe');
+        process.stderr.write(`[brain] canaryProbe: ${error.code || error.message}\n`);
+      }
+    }
   }
   return broken;
 }

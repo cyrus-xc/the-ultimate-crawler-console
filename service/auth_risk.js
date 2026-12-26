@@ -25,6 +25,8 @@ const BARE_AUTH_BTN_RE=/^(?:log ?in|sign ?in|登录|立即登录|登录\/注册|
 const FEED_CARD_RE=/^(?:笔记|视频|图文|图片|Note|Video|Image|Photo|Post)(?:[,，]|\s{2,})[\s\S]+(?:来自|from )/i;
 
 const nodeLabel=n=>String(n?.text||n?.['content-desc']||'').trim();
+const isAccountRestrictedLabel=lbl=>{const s=typeof lbl==='string'?lbl.trim():'';return Boolean(s&&s.length<=120&&!FEED_CARD_RE.test(s)&&ACCOUNT_RESTRICTED_TEXT.test(s));};
+const hasAccountRestrictedNode=nodes=>Array.isArray(nodes)&&nodes.some(n=>isAccountRestrictedLabel(nodeLabel(n)));
 const deniedIn=nodes=>nodes.some(n=>DENIED_TEXT.test(nodeLabel(n)));
 function hasAuthOrRiskNode(nodes){
   if(!Array.isArray(nodes)||!nodes.length)return false;
@@ -57,4 +59,4 @@ const authStateOf=code=>/VERIFICATION|CAPTCHA/i.test(code)?'verification_require
 const stopsPhonePlatform=code=>ACCOUNT_CODES.has(code)||code==='APP_VERSION_MISMATCH';
 
 module.exports={ACCOUNT_RESTRICTED_TEXT,VERIFICATION_TEXT,LOGIN_TEXT,ACCOUNT_TEXT,DENIED_TEXT,FORBIDDEN_SCREEN_RE,AUTH_WORDS,RISK_WORDS,FEED_CARD_RE,
-  nodeLabel,deniedIn,hasAuthOrRiskNode,tapBlock,PLATFORM_SIGNALS,ACCOUNT_CODES,isAuthCode,authStateOf,stopsPhonePlatform};
+  nodeLabel,isAccountRestrictedLabel,hasAccountRestrictedNode,deniedIn,hasAuthOrRiskNode,tapBlock,PLATFORM_SIGNALS,ACCOUNT_CODES,isAuthCode,authStateOf,stopsPhonePlatform};

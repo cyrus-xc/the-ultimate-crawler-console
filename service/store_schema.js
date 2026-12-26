@@ -69,6 +69,7 @@ class StoreSchema {
     `);
     this.db.exec("CREATE INDEX IF NOT EXISTS events_device_seq ON events(json_extract(payload,'$.device_id'),seq) WHERE json_extract(payload,'$.device_id') IS NOT NULL");
     this.db.exec("CREATE INDEX IF NOT EXISTS attempts_started ON attempts(started)");
+    this.db.exec("CREATE INDEX IF NOT EXISTS attempts_finished ON attempts(finished)");
     // What the scheduler, the results and event pages and the watcher ask for all the time. Without these each question read a
     // whole table, the scheduler's ten times a second (12-25: a quarter of a core for an idle queue).
     for(const [name,columns] of Object.entries({events_created:'events(created)',events_request:'events(request_id,seq)',requests_state:'requests(state)',units_request:'units(request_id)',

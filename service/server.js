@@ -203,6 +203,48 @@ function createServer({store,token,scope='pipeline',gateway=null,inventory=null,
         const out=await probeRunner.manualProbeRecover(id,{platform:input.platform??null,confirmed:input.confirmed===true,lease:input.lease??null,scope});
         return send(out.status,out.body);
       }
+      const canaryRoute=url.pathname.match(/^\/v1\/devices\/([^/]+)\/canary-probe$/);
+      if(canaryRoute&&req.method==='POST'){
+        const id=decodeURIComponent(canaryRoute[1]);
+        const hasBody=Number(req.headers['content-length']||0)>0||!!req.headers['transfer-encoding'];
+        const input=hasBody?await body(req):{};
+        if(!input||typeof input!=='object'||Array.isArray(input))throw problem('INVALID_REQUEST',400);
+        const allowed=new Set(['platform','target']);
+        if(Object.keys(input).some(k=>!allowed.has(k)))throw problem('INVALID_REQUEST',400);
+        const platform=typeof input.platform==='string'&&PLATFORMS.includes(input.platform)?input.platform:'xiaohongshu';
+        const dev=store.devices().find(d=>d.id===id);
+        if(!dev)throw problem('DEVICE_NOT_FOUND',404);
+        if(dev.health==='disconnected')throw problem('PHONE_DISCONNECTED',409);
+        if(dev.owner)throw problem('DEVICE_BUSY',409);
+        if(pacer&&pacer.state(id,store.now()).state==='brake')throw problem('CLASS_C_REST_ACTIVE',409);
+        const adapter=scheduler?.worker?.adapters?.get(id);
+        if(!adapter||typeof adapter.execute!=='function')return send(200,{ok:false,api_ok:false,http_status:null,code:'ADAPTER_UNAVAILABLE',device_id:id,platform});
+        let target=input.target&&typeof input.target==='object'&&!Array.isArray(input.target)?input.target:null;
+        if(!target){
+          const row=store.db.prepare("SELECT u.target FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id WHERE a.state='succeeded' AND json_extract(r.payload,'$.platform')=? AND json_extract(r.payload,'$.operation') IN ('profile.get','profile.posts') ORDER BY a.finished DESC LIMIT 1").get(platform);
+          if(row?.target){try{target=JSON.parse(row.target);}catch{}}
+          if(!target)target={user_id:process.env.CRAWLER_CANARY_XHS_UID||'5b2333b7e8ac2b1635f7b4f7'};
+        }
+        const lease=store.externalLease(id,'local:brain-canary');
+        const controller=new AbortController();
+        const timer=setTimeout(()=>controller.abort(problem('CANARY_TIMEOUT',504)),45000);
+        const hb=setInterval(()=>{try{store.heartbeat(lease);}catch(e){controller.abort(e);}},5000);
+        let committed=0;
+        try{
+          const claim={attempt_id:'canary:'+store.now(),request_id:'canary',unit_id:'canary',device_id:id,lease,target,payload:{platform,operation:'profile.get',priority:'normal',params:{max_items:1},limits:{execution_timeout_seconds:45}}};
+          const ctx={claim,resume:{mode:'fresh',binding:null},signal:controller.signal,guard:()=>{if(controller.signal.aborted)throw controller.signal.reason;},input:async fn=>fn(),commit:({items=[]}={})=>{committed+=items.length;},waitForDecision:async()=>'stop'};
+          await adapter.execute(ctx);
+          return send(200,{ok:true,api_ok:true,http_status:200,code:null,committed,device_id:id,platform});
+        }catch(err){
+          const code=err?.code||'CANARY_FAILED';
+          const http_status=Number.isFinite(err?.http_status)?err.http_status:(code==='XHS_ACCOUNT_RESTRICTED'?461:code==='LOGIN_REQUIRED'?401:null);
+          return send(200,{ok:false,api_ok:false,http_status,code,device_id:id,platform});
+        }finally{
+          clearInterval(hb);
+          clearTimeout(timer);
+          try{store.releaseExternal(lease,{reason:'canary_done',hadUserInput:false});}catch{}
+        }
+      }
       const recoverRoute=url.pathname.match(/^\/v1\/devices\/([^/]+)\/recover$/);
       if(recoverRoute&&req.method==='POST'){
         const id=decodeURIComponent(recoverRoute[1]);

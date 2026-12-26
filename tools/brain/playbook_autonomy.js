@@ -8,7 +8,7 @@ const { SHELL, assertSafeModalDismiss, safeLabel, TAP_REFUSED, refuse } = requir
 const { readDirective, writeDirective } = require('./directives');
 const { withPhone, deviceById, sameFailureSince, inUse, has } = require('./playbook_phone');
 const { outReason, notReady, devicesFor, heldTier, anyReady, scopeOf, XHS } = require('./playbook_fleet');
-const { countConsecutivePlatformFailures, DEFAULT_QUARANTINE_HOURS } = require('../../service/poison_targets');
+const { countConsecutivePlatformFailures, poisonKey, DEFAULT_QUARANTINE_HOURS } = require('../../service/poison_targets');
 const { isAuthCode, nodeLabel } = require('../../service/auth_risk');
 
 const MIN = 60000;
@@ -39,8 +39,6 @@ const clearModalAndHome = {
     const d = deviceById(ctx, device_id);
     if (!d) return 'DEVICE_NOT_FOUND';
     if (d.health === 'disconnected') return 'PHONE_DISCONNECTED';
-    const faults = parse(d.faults, {});
-    if (Object.values(faults).some(isAuthCode)) return 'AUTH_FAULT_ACTIVE';
     return null;
   },
   async run({ device_id, label_or_box: requestedTarget }, ctx, { code }) {
@@ -82,8 +80,6 @@ const clearModalAndHome = {
   verify({ device_id }, ctx, { code, since }) {
     const d = deviceById(ctx, device_id);
     if (!d) return false;
-    const faults = parse(d.faults, {});
-    if (Object.values(faults).some(isAuthCode)) return false;
     return !sameFailureSince(ctx, device_id, code, since);
   },
 };
@@ -126,13 +122,16 @@ const canaryProbeAndRestore = {
       return { ok: true, restored: true, platform, http_status: probe.http_status || 200 };
     }
     // Canary still restricted (e.g. HTTP 461 / 300011): extend rest cleanly with zero alert spam.
+    // MUST return ok: false so episodes.db NEVER falsely records a still-restricted phone as 'healed'.
     const rest = ctx.guard ? await ctx.guard.restAtLeast(device_id, CANARY_EXTEND_MIN, ['CANARY_STILL_RESTRICTED'], ctx.now()) : null;
+    const canaryCode = probe?.code || 'XHS_ACCOUNT_RESTRICTED';
     return {
-      ok: true,
+      ok: false,
+      code: canaryCode,
       restored: false,
       extended_rest: true,
       alert_suppressed: true,
-      canary_code: probe?.code || 'XHS_ACCOUNT_RESTRICTED',
+      canary_code: canaryCode,
       http_status: probe?.http_status ?? null,
       rest_until: rest?.until ?? null,
     };
@@ -200,24 +199,26 @@ const rebalanceLaneOverflow = {
 
 // 4. queue.quarantine_poison_target
 const quarantinePoisonTarget = {
-  params: { platform: 'platform', target: 'target_id', reason: 'code', hours: [1, 12] },
-  optional: ['hours'],
+  params: { platform: 'platform', target: 'target_id', reason: 'code', op: 'op_name', device_kind: ['android', 'web', 'headless', '*'], hours: [1, 12] },
+  optional: ['op', 'device_kind', 'hours'],
   device: (a) => 'fleet:' + a.platform,
   max: 20,
   per_ms: DAY,
-  check({ platform, target }, ctx) {
+  check({ platform, target, op = '*', device_kind = '*' }, ctx) {
     const since = ctx.now() - DEFAULT_QUARANTINE_HOURS * HOUR;
-    const stats = countConsecutivePlatformFailures(ctx.db, platform, target, { since });
+    const stats = countConsecutivePlatformFailures(ctx.db, platform, target, { op, deviceKind: device_kind, since });
     if (stats.count < 2) return 'INSUFFICIENT_CONSECUTIVE_FAILURES';
     return null;
   },
-  async run({ platform, target, reason, hours = DEFAULT_QUARANTINE_HOURS }, ctx) {
+  async run({ platform, target, reason, op = '*', device_kind = '*', hours = DEFAULT_QUARANTINE_HOURS }, ctx) {
     const now = ctx.now();
-    const stats = countConsecutivePlatformFailures(ctx.db, platform, target, { since: now - DEFAULT_QUARANTINE_HOURS * HOUR });
-    const key = `${platform}:${target}`;
+    const stats = countConsecutivePlatformFailures(ctx.db, platform, target, { op, deviceKind: device_kind, since: now - DEFAULT_QUARANTINE_HOURS * HOUR });
+    const key = poisonKey({ platform, op, deviceKind: device_kind, target });
     const expires_at = now + hours * HOUR;
     writeDirective(ctx, 'poison-targets', 'targets', key, {
       platform,
+      op,
+      device_kind,
       target,
       reason,
       consecutive_failures: stats.count,
@@ -225,19 +226,25 @@ const quarantinePoisonTarget = {
       since: now,
       expires_at,
     });
-    return { ok: true, key, platform, target, reason, consecutive_failures: stats.count, quarantine_hours: hours, expires_at };
+    return { ok: true, key, platform, op, device_kind, target, reason, consecutive_failures: stats.count, quarantine_hours: hours, expires_at };
   },
-  verify({ platform, target }, ctx, { since, result }) {
-    const key = `${platform}:${target}`;
+  verify({ platform, target, op = '*', device_kind = '*' }, ctx, { since, result }) {
+    const key = poisonKey({ platform, op, deviceKind: device_kind, target });
     const active = readDirective(ctx, 'poison-targets', 'targets')[key];
     if (ctx.now() < result.expires_at && !active) return false;
-    const Redispatched = ctx.db.prepare(`
-      SELECT 1 FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id
-      WHERE json_extract(r.payload,'$.platform')=? AND a.started>?
-        AND coalesce(json_extract(u.target,'$.user_id'),json_extract(u.target,'$.post_id'),json_extract(u.target,'$.keyword'),json_extract(u.target,'$.place_id'),json_extract(u.target,'$.url'))=?
-      LIMIT 1
-    `).get(platform, since, target);
-    return !Redispatched;
+    const clauses = [
+      "json_extract(r.payload,'$.platform')=?",
+      "a.started>?",
+      "coalesce(json_extract(u.target,'$.user_id'),json_extract(u.target,'$.post_id'),json_extract(u.target,'$.keyword'),json_extract(u.target,'$.place_id'),json_extract(u.target,'$.url'))=?",
+    ];
+    const bind = [platform, since, target];
+    if (op !== '*') { clauses.push("json_extract(r.payload,'$.operation')=?"); bind.push(op); }
+    if (device_kind !== '*') { clauses.push('d.kind=?'); bind.push(device_kind); }
+    const redispatched = ctx.db.prepare(`
+      SELECT 1 FROM attempts a JOIN units u ON u.id=a.unit_id JOIN requests r ON r.id=u.request_id JOIN devices d ON d.id=a.device_id
+      WHERE ${clauses.join(' AND ')} LIMIT 1
+    `).get(...bind);
+    return !redispatched;
   },
 };
 

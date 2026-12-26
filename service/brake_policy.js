@@ -1,4 +1,30 @@
 'use strict';
+const fs = require('node:fs');
+const _overflowCache = new Map();
+
+function readOverflowGrant(overflowFile, deviceId, now = Date.now()) {
+  if (!overflowFile || !deviceId) return null;
+  let data = null;
+  try {
+    const st = fs.statSync(overflowFile);
+    const cached = _overflowCache.get(overflowFile);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) data = cached.data;
+    else {
+      data = JSON.parse(fs.readFileSync(overflowFile, 'utf8'));
+      _overflowCache.set(overflowFile, { mtimeMs: st.mtimeMs, size: st.size, data });
+    }
+  } catch {
+    _overflowCache.delete(overflowFile);
+    return null;
+  }
+  const map = data?.rebalance && typeof data.rebalance === 'object' ? data.rebalance : {};
+  for (const entry of Object.values(map)) {
+    if (!entry || Number(entry.expires_at) <= now) continue;
+    if (entry.from_device_id === deviceId) continue;
+    if (Array.isArray(entry.peer_lanes) && entry.peer_lanes.includes(deviceId)) return entry;
+  }
+  return null;
+}
 // 3-Class Safety Brake classification for UCC Flat Crawl-First V2:
 //   Class A: transient UI / Frida / app glitches -> 0h brake, short 2-5m cooldown, never enters 48h recovery_tier.
 //   Class B: soft risk -> targeted op cooldown (Douyin search.posts verification 30-90m), escalating rate-limit
@@ -132,6 +158,7 @@ function classifyBrakeSignal({ profile, deviceId, op, code }) {
 }
 
 module.exports = {
+  readOverflowGrant,
   DEFAULT_CLASS_A,
   DEFAULT_CLASS_B_DOUYIN_SEARCH,
   DEFAULT_CLASS_B_NOTE_IDS,

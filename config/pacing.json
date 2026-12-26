@@ -218,7 +218,9 @@
                 ]
               }
             }
-          }
+          },
+          "intra_day_phase": "odd",
+          "anti_correlate_with": "android:c7dee0b3"
         },
         "android:c7dee0b3": {
           "daily_cap": 118,
@@ -333,7 +335,8 @@
                 ]
               }
             }
-          }
+          },
+          "intra_day_phase": "even"
         }
       },
       "probation": {

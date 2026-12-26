@@ -2,7 +2,7 @@
 // Playbooks that do not touch a phone's screen: a web session (its stale lock: playbook_web.js), a rest, and three
 // directive files under runtime/brain/ that others read and that all expire by themselves (directives.js):
 //   standby.json       which standby covers for which phone      (service/pacer.js, config)
-//   reroute.json       whose follows may move, and where to      (service/activity_reroute.js)
+//   overflow.json      which peer XHS lane absorbs overflow      (service/pacer.js)
 //   backpressure.json  which platform a collector should leave   (Loop 1 collectors)
 const { readDirective, writeDirective, readPower } = require('./directives');
 const { shouldParkAll, shouldShedNonCampaign } = require('./phone_power_fsm');

@@ -21,11 +21,12 @@ const WEB_AUTO_CLEAR_FAULTS = new Set([
   'VERIFICATION_REQUIRED',
 ]);
 
-// Pure UI-detected Android auth faults that may auto-clear after a read-only uiautomator
-// dump confirms XHS is in foreground with zero auth/risk nodes. Server-side risk faults
-// (LOGIN_OR_VERIFICATION_REQUIRED, XHS_ACCESS_RESTRICTED, etc.) NEVER auto-clear here.
+// Pure UI-detected Android faults that may auto-clear after a read-only uiautomator
+// dump confirms XHS is in foreground with >=3 meaningful labels and zero auth/risk nodes.
+// HTTP 401 LOGIN_REQUIRED and server-side risk faults (XHS_ACCOUNT_RESTRICTED,
+// LOGIN_OR_VERIFICATION_REQUIRED, XHS_ACCESS_RESTRICTED) NEVER passively auto-clear here:
+// they require explicit operator confirmation or canary API verification.
 const ANDROID_AUTO_CLEAR_FAULTS = new Set([
-  'LOGIN_REQUIRED',
   'VERIFICATION_REQUIRED',
 ]);
 
