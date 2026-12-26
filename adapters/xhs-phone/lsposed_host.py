@@ -10,6 +10,7 @@ from pathlib import Path
 from capture_cli import AttachError, emit, error_event, run_capture, verify_package
 
 SCRIPT_PATH = Path(__file__).with_name('observe-note-http.js')
+MAX_LINE_BYTES = 8 * 1024 * 1024
 
 
 def load_contract(path):
@@ -32,8 +33,9 @@ def parse_endpoint(endpoint):
 class LsposedRpcClient:
     """Thread-safe newline-delimited JSON-RPC + async event client over TCP."""
 
-    def __init__(self, sock):
+    def __init__(self, sock, *, max_line_bytes=MAX_LINE_BYTES):
         self.sock = sock
+        self._max_line_bytes = max_line_bytes
         self._write_lock, self._state_lock = threading.Lock(), threading.Lock()
         self._next_id, self._pending = 0, {}
         self._event_cb = self._detached_cb = None
@@ -57,7 +59,13 @@ class LsposedRpcClient:
         reason = 'tcp_eof'
         try:
             with self.sock.makefile('rb') as stream:
-                for raw in stream:
+                while True:
+                    raw = stream.readline(self._max_line_bytes + 1)
+                    if not raw:
+                        break
+                    if len(raw) > self._max_line_bytes:
+                        reason = 'line_overflow'
+                        break
                     line = raw.decode('utf-8', errors='replace').strip()
                     if not line:
                         continue
@@ -81,6 +89,9 @@ class LsposedRpcClient:
         except OSError as exc:
             reason = f'tcp_error:{type(exc).__name__}'
         finally:
+            for op in (lambda: self.sock.shutdown(socket.SHUT_RDWR), self.sock.close):
+                try: op()
+                except OSError: pass
             self._handle_disconnect(reason)
 
     def _handle_disconnect(self, reason):
@@ -228,7 +239,7 @@ def start(contract, endpoint, pid, *, ready_timeout=15.0, retry_interval=0.25):
             time.sleep(min(retry_interval, left))
     try:
         reported_pid = info.get('pid') if info.get('pid') is not None else initial_ready.get('pid')
-        if reported_pid is not None and int(reported_pid) != pid:
+        if reported_pid is None or isinstance(reported_pid, bool) or not isinstance(reported_pid, int) or reported_pid != pid:
             raise AttachError('APP_MAIN_PROCESS_MISMATCH', 'PidMismatch')
         first_pkg = info.get('package') if info.get('package') is not None else initial_ready.get('package')
         verify_package(lambda: (client.call('ping', timeout=3.0) or {}).get('package'), contract['package'], first=first_pkg)

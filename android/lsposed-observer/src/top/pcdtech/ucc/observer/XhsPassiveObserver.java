@@ -58,7 +58,7 @@ public final class XhsPassiveObserver implements IXposedHookLoadPackage {
                         }
                     });
             server.setCronetReady(true);
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) { XposedBridge.log(t); }
     }
 
     private static void hookOkHttp(ClassLoader cl, final LoopbackRpcServer server) {
@@ -80,6 +80,7 @@ public final class XhsPassiveObserver implements IXposedHookLoadPackage {
                         String text = String.valueOf(Redactor.invoke(copy, "string"));
                         long bodyBytes = ((Number) Redactor.invoke(copy, "contentLength")).longValue();
                         try {
+                            if (!Redactor.isStrictJson(text, true)) throw new JSONException("not strict JSON object");
                             Object parsed = new JSONTokener(text).nextValue();
                             if (!(parsed instanceof JSONObject)) throw new JSONException("not JSON object");
                             JSONObject jsonBody = (JSONObject) parsed;
@@ -98,7 +99,7 @@ public final class XhsPassiveObserver implements IXposedHookLoadPackage {
                     }
                 }
             });
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) { XposedBridge.log(t); }
     }
 
     private static JSONObject requestInfo(Object req, LoopbackRpcServer server) throws Exception {

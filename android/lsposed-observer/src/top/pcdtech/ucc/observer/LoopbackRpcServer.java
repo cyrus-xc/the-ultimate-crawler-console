@@ -3,6 +3,7 @@ package top.pcdtech.ucc.observer;
 import android.app.ActivityThread;
 import android.app.Application;
 import android.os.Process;
+import de.robv.android.xposed.XposedBridge;
 import java.io.*;
 import java.net.*;
 import java.util.*;
@@ -11,6 +12,7 @@ import org.json.*;
 
 final class LoopbackRpcServer {
     static final int PORT = 27044, MAX_EVENTS = 100, MAX_SEEN = 20;
+    static final int MAX_RPC_LINE_BYTES = 64 * 1024, MAX_OUT_EVENT_BYTES = 4 * 1024 * 1024;
     static final long PEEK_LIMIT = 1024L * 1024L;
     private static final Pattern PATH_RE = Pattern.compile("^/api/sns/v\\d+/[a-z0-9_/-]+$");
     private static final List<String> DEFAULT_PATHS = Arrays.asList(
@@ -46,13 +48,20 @@ final class LoopbackRpcServer {
 
     void emit(JSONObject event) {
         synchronized (stateLock) { if (eventCount++ >= MAX_EVENTS) return; }
-        sendRaw(event);
+        sendRaw(null, event, true);
     }
 
-    private void sendRaw(JSONObject msg) {
+    private void sendRaw(Socket expectedClient, JSONObject msg, boolean isEvent) {
+        String text = Redactor.unescapeSlashes(msg.toString());
+        try {
+            if (text.getBytes("UTF-8").length > MAX_OUT_EVENT_BYTES) {
+                if (!isEvent) return;
+                text = "{\"event\":\"observer_error\",\"reason\":\"EVENT_TOO_LARGE\"}";
+            }
+        } catch (UnsupportedEncodingException ignored) {}
         synchronized (ioLock) {
-            if (activeWriter == null) return;
-            try { activeWriter.write(msg.toString()); activeWriter.write('\n'); activeWriter.flush(); } catch (Throwable ignored) {}
+            if (activeWriter == null || (expectedClient != null && activeSocket != expectedClient)) return;
+            try { activeWriter.write(text); activeWriter.write('\n'); activeWriter.flush(); } catch (Throwable ignored) {}
         }
     }
 
@@ -61,6 +70,7 @@ final class LoopbackRpcServer {
         try { if (activeSocket != null) activeSocket.close(); } catch (Throwable ignored) {}
         activeWriter = null; activeSocket = null;
     }
+
     private static String currentPackage() {
         try { Application app = ActivityThread.currentApplication(); return app != null ? app.getPackageName() : null; }
         catch (Throwable ignored) { return null; }
@@ -70,45 +80,88 @@ final class LoopbackRpcServer {
         Thread t = new Thread(new Runnable() { @Override public void run() { serveLoop(); } }, "ucc-observer-rpc");
         t.setDaemon(true); t.start();
     }
+
     private void serveLoop() {
         ServerSocket server = null;
+        for (int attempt = 0; attempt < 10; attempt++) {
+            try {
+                ServerSocket s = new ServerSocket(); s.setReuseAddress(true);
+                s.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT));
+                server = s; break;
+            } catch (Throwable t) {
+                XposedBridge.log(t);
+                try { Thread.sleep(500L); } catch (InterruptedException ie) { return; }
+            }
+        }
+        if (server == null) return;
         try {
-            server = new ServerSocket(); server.setReuseAddress(true);
-            server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT));
-            while (!server.isClosed()) handleClient(server.accept());
-        } catch (Throwable ignored) {
-        } finally { try { if (server != null) server.close(); } catch (Throwable ignored) {} }
+            while (!server.isClosed()) {
+                try { adoptClient(server.accept()); }
+                catch (Throwable t) { if (server.isClosed()) break; XposedBridge.log(t); }
+            }
+        } finally { try { server.close(); } catch (Throwable ignored) {} }
     }
 
-    private void handleClient(Socket client) {
+    private void adoptClient(final Socket client) {
         try {
+            BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(client.getOutputStream(), "UTF-8"));
             synchronized (ioLock) {
                 closeActiveLocked();
                 activeSocket = client;
-                activeWriter = new BufferedWriter(new OutputStreamWriter(client.getOutputStream(), "UTF-8"));
+                activeWriter = writer;
             }
-            JSONArray p; synchronized (stateLock) { p = new JSONArray(paths); }
-            String pkg = currentPackage();
-            sendRaw(new JSONObject().put("event", "observer_ready").put("at", System.currentTimeMillis())
-                    .put("package", pkg != null ? pkg : JSONObject.NULL).put("pid", Process.myPid())
-                    .put("paths", p).put("limits", new JSONObject().put("events", MAX_EVENTS).put("peek_bytes", PEEK_LIMIT)));
-            if (cronetReady) sendRaw(new JSONObject().put("event", "cronet_observer_ready").put("at", System.currentTimeMillis()));
-            BufferedReader reader = new BufferedReader(new InputStreamReader(client.getInputStream(), "UTF-8"));
-            for (String line; (line = reader.readLine()) != null; ) { line = line.trim(); if (!line.isEmpty()) dispatchRpc(line); }
-        } catch (Throwable ignored) {
-        } finally { synchronized (ioLock) { if (activeSocket == client) closeActiveLocked(); } }
+            Thread reader = new Thread(new Runnable() { @Override public void run() { runClient(client); } }, "ucc-observer-client");
+            reader.setDaemon(true);
+            reader.start();
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+            try { client.close(); } catch (Throwable ignored) {}
+        }
     }
 
-    private void dispatchRpc(String line) {
+    private static String readBoundedLine(InputStream in, int maxBytes) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream(256);
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') return buf.toString("UTF-8");
+            if (b == '\r') continue;
+            if (buf.size() >= maxBytes) throw new IOException("RPC_LINE_TOO_LARGE");
+            buf.write(b);
+        }
+        return buf.size() > 0 ? buf.toString("UTF-8") : null;
+    }
+
+    private void runClient(Socket client) {
+        try {
+            JSONArray p; synchronized (stateLock) { p = new JSONArray(paths); }
+            String pkg = currentPackage();
+            sendRaw(client, new JSONObject().put("event", "observer_ready").put("at", System.currentTimeMillis())
+                    .put("package", pkg != null ? pkg : JSONObject.NULL).put("pid", Process.myPid())
+                    .put("paths", p).put("limits", new JSONObject().put("events", MAX_EVENTS).put("peek_bytes", PEEK_LIMIT)), false);
+            if (cronetReady) sendRaw(client, new JSONObject().put("event", "cronet_observer_ready").put("at", System.currentTimeMillis()), false);
+            InputStream in = new BufferedInputStream(client.getInputStream(), 8192);
+            for (String line; (line = readBoundedLine(in, MAX_RPC_LINE_BYTES)) != null; ) {
+                line = line.trim(); if (!line.isEmpty()) dispatchRpc(client, line);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            synchronized (ioLock) {
+                if (activeSocket == client) closeActiveLocked();
+                else { try { client.close(); } catch (Throwable ignored) {} }
+            }
+        }
+    }
+
+    private void dispatchRpc(Socket client, String line) {
         int id = 0;
         try {
             JSONObject req = new JSONObject(line);
             id = req.optInt("id", 0);
             JSONArray args = req.optJSONArray("args");
             Object res = invokeRpc(req.optString("rpc", ""), args != null ? args : new JSONArray());
-            sendRaw(new JSONObject().put("reply", id).put("ok", true).put("result", res != null ? res : JSONObject.NULL));
+            sendRaw(client, new JSONObject().put("reply", id).put("ok", true).put("result", res != null ? res : JSONObject.NULL), false);
         } catch (Throwable e) {
-            try { sendRaw(new JSONObject().put("reply", id).put("ok", false).put("error", e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName())); }
+            try { sendRaw(client, new JSONObject().put("reply", id).put("ok", false).put("error", e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()), false); }
             catch (JSONException ignored) {}
         }
     }

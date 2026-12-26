@@ -251,8 +251,16 @@ test('Android LSPosed observer module layout, loopback-only bind, and LOC guardr
     totalLoc += content.trimEnd().split('\n').length;
     assert.ok(!content.includes('0.0.0.0'), `${file} must never bind 0.0.0.0`);
   }
-  assert.ok(totalLoc < 450, `Expected total Java LOC < 450, got ${totalLoc}`);
+  assert.ok(totalLoc < 600, `Expected total Java LOC < 600, got ${totalLoc}`);
+  const redSrc = fs.readFileSync(path.join(srcDir, 'Redactor.java'), 'utf8');
+  assert.match(redSrc, /isStrictJson\(/);
+  assert.match(redSrc, /unescapeSlashes\(/);
+  assert.match(redSrc, /setAccessible\(true\)/);
   const rpcSrc = fs.readFileSync(path.join(srcDir, 'LoopbackRpcServer.java'), 'utf8');
   assert.match(rpcSrc, /InetAddress\.getByName\("127\.0\.0\.1"\)/);
   assert.match(rpcSrc, /PORT = 27044/);
+  assert.match(rpcSrc, /adoptClient\(/);
+  assert.match(rpcSrc, /readBoundedLine\(/);
+  assert.match(rpcSrc, /MAX_RPC_LINE_BYTES/);
+  assert.match(rpcSrc, /MAX_OUT_EVENT_BYTES/);
 });

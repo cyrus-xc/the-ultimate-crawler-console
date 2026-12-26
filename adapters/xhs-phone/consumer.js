@@ -108,7 +108,7 @@ const ATTACH_RETRY_MS=2000;
 const RELINK_MS=30000;
 // The App or our observer went away under the read: only the phone's own log says why.
 const CRASHED=new Set(['OBSERVER_DETACHED','APP_MAIN_PROCESS_MISMATCH','CAPTURE_FAILED']);
-const APP_ONLY=new Set(['ProcessNotFound','ProcessNotFoundError','ProcessNotRespondingError']);
+const APP_ONLY=new Set(['ProcessNotFound','ProcessNotFoundError','ProcessNotRespondingError','PidMismatch']);
 const STUCK_ESCAPE_OPS=new Set(['post.detail','profile.posts','post.comments']);
 async function readUiBounded(adb,timeoutMs){
  let timer;
@@ -161,7 +161,7 @@ async function escapeStuckDetailScreen(adb,operation,{initialNodes=null,waitMs=6
  }
 }
 const attachFailed=error=>error.diagnostics?.stage==='attachment'&&
- (['CAPTURE_FAILED','CAPTURE_OBSERVER_TIMEOUT'].includes(error.code)||error.code==='APP_MAIN_PROCESS_MISMATCH'&&error.diagnostics.exception_type==='ProcessNotFound');
+ (['CAPTURE_FAILED','CAPTURE_OBSERVER_TIMEOUT'].includes(error.code)||error.code==='APP_MAIN_PROCESS_MISMATCH'&&['ProcessNotFound','PidMismatch'].includes(error.diagnostics.exception_type));
 class PhoneConsumer {
  constructor({store,gateway,deviceId,serial=null,observerMode=undefined,env=process.env,python,contractPath,binary,sha256,selectorRoot,verifiedOperations=[],runtimeFactory,navFactory,capture,observerFactory,transportFactory=makeTransport,timeoutSeconds=45,searchInput='clipboard',clipboardBrowser=null,stateFile=null,random=Math.random,now=()=>Date.now(),onProfileVisit=null}={}){
   if(!store||!gateway||!deviceId)throw failure('INVALID_PHONE_CONSUMER_CONFIG');

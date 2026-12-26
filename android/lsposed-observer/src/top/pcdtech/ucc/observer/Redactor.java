@@ -1,6 +1,7 @@
 package top.pcdtech.ucc.observer;
 
 import android.net.Uri;
+import java.lang.reflect.Method;
 import java.security.MessageDigest;
 import java.security.cert.Certificate;
 import java.util.*;
@@ -21,6 +22,102 @@ final class Redactor {
             "url", "urlDefault", "url_default", "url_size_large", "urlSizeLarge", "urlPre", "url_pre"));
 
     private Redactor() {}
+
+    static boolean isStrictJson(String s, boolean objectOnly) {
+        if (s == null) return false;
+        JsonCheck c = new JsonCheck(s); c.ws();
+        if (c.i >= s.length()) return false;
+        char first = s.charAt(c.i);
+        if (objectOnly ? first != '{' : (first != '{' && first != '[')) return false;
+        if (!c.val(0)) return false;
+        c.ws(); return c.i == s.length();
+    }
+
+    static String unescapeSlashes(String s) {
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\' && i + 1 < s.length()) {
+                char n = s.charAt(++i);
+                if (n == '/') sb.append('/'); else sb.append('\\').append(n);
+            } else sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    private static final class JsonCheck {
+        final String s; int i;
+        JsonCheck(String s) { this.s = s; }
+        void ws() { while (i < s.length() && " \t\r\n".indexOf(s.charAt(i)) >= 0) i++; }
+        boolean val(int d) {
+            if (d > 64) return false;
+            ws(); if (i >= s.length()) return false;
+            char c = s.charAt(i);
+            if (c == '{') return obj(d + 1);
+            if (c == '[') return arr(d + 1);
+            if (c == '"') return str();
+            if (c == '-' || (c >= '0' && c <= '9')) return num();
+            if (s.startsWith("true", i)) { i += 4; return true; }
+            if (s.startsWith("false", i)) { i += 5; return true; }
+            if (s.startsWith("null", i)) { i += 4; return true; }
+            return false;
+        }
+        boolean obj(int d) {
+            i++; ws(); if (i < s.length() && s.charAt(i) == '}') { i++; return true; }
+            while (true) {
+                ws(); if (!str()) return false;
+                ws(); if (i >= s.length() || s.charAt(i++) != ':') return false;
+                if (!val(d)) return false;
+                ws(); if (i >= s.length()) return false;
+                char c = s.charAt(i++); if (c == '}') return true; if (c != ',') return false;
+            }
+        }
+        boolean arr(int d) {
+            i++; ws(); if (i < s.length() && s.charAt(i) == ']') { i++; return true; }
+            while (true) {
+                if (!val(d)) return false;
+                ws(); if (i >= s.length()) return false;
+                char c = s.charAt(i++); if (c == ']') return true; if (c != ',') return false;
+            }
+        }
+        boolean str() {
+            if (i >= s.length() || s.charAt(i++) != '"') return false;
+            while (i < s.length()) {
+                char c = s.charAt(i++);
+                if (c == '"') return true;
+                if (c < 0x20) return false;
+                if (c == '\\') {
+                    if (i >= s.length()) return false;
+                    char e = s.charAt(i++);
+                    if ("\"\\/bfnrt".indexOf(e) >= 0) continue;
+                    if (e != 'u' || i + 4 > s.length()) return false;
+                    for (int k = 0; k < 4; k++, i++) {
+                        char h = s.charAt(i);
+                        if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F'))) return false;
+                    }
+                }
+            }
+            return false;
+        }
+        boolean num() {
+            if (s.charAt(i) == '-') i++;
+            if (i >= s.length()) return false;
+            if (s.charAt(i) == '0') i++;
+            else if (s.charAt(i) >= '1' && s.charAt(i) <= '9') { while (i < s.length() && s.charAt(i) >= '0' && s.charAt(i) <= '9') i++; }
+            else return false;
+            if (i < s.length() && s.charAt(i) == '.') {
+                i++; int st = i; while (i < s.length() && s.charAt(i) >= '0' && s.charAt(i) <= '9') i++;
+                if (i == st) return false;
+            }
+            if (i < s.length() && (s.charAt(i) == 'e' || s.charAt(i) == 'E')) {
+                i++; if (i < s.length() && (s.charAt(i) == '+' || s.charAt(i) == '-')) i++;
+                int st = i; while (i < s.length() && s.charAt(i) >= '0' && s.charAt(i) <= '9') i++;
+                if (i == st) return false;
+            }
+            return true;
+        }
+    }
+
     static Object clean(Object value, String key) {
         if (key != null && SECRET_KEY.matcher(key).find()) return "[REDACTED]";
         if (value instanceof JSONArray) {
@@ -43,11 +140,10 @@ final class Redactor {
                 if (dec == null || dec.equals(s)) break;
                 s = dec;
             }
-            String t = s.trim();
-            if (t.startsWith("{") || t.startsWith("[")) {
+            if (isStrictJson(s, false)) {
                 try {
                     Object parsed = new JSONTokener(s).nextValue();
-                    if (parsed instanceof JSONObject || parsed instanceof JSONArray) return clean(parsed, "").toString();
+                    if (parsed instanceof JSONObject || parsed instanceof JSONArray) return unescapeSlashes(clean(parsed, "").toString());
                 } catch (Throwable ignored) {}
             }
             return QUERY_SECRET.matcher(s).replaceAll("$1$2=REDACTED");
@@ -145,7 +241,7 @@ final class Redactor {
                 List<?> certs = (List<?>) invoke(hs, "peerCertificates");
                 for (int i = 0, n = certs != null ? Math.min(certs.size(), 8) : 0; i < n; i++) {
                     StringBuilder sb = new StringBuilder(64);
-                    for (byte b : md.digest(((Certificate) certs.get(i)).getEncoded())) sb.append(String.format("%02x", Integer.valueOf(b & 0xff)));
+                    for (byte b : md.digest(((Certificate) certs.get(i)).getEncoded())) sb.append(String.format(Locale.US, "%02x", Integer.valueOf(b & 0xff)));
                     certsJson.put(sb.toString());
                 }
                 info.put("tls", new JSONObject().put("version", String.valueOf(invoke(hs, "tlsVersion")))
@@ -155,6 +251,10 @@ final class Redactor {
         return info;
     }
 
-    static Object invoke(Object t, String m, Class<?>[] types, Object... a) throws Exception { return t.getClass().getMethod(m, types).invoke(t, a); }
-    static Object invoke(Object t, String m) throws Exception { return t.getClass().getMethod(m).invoke(t); }
+    static Object invoke(Object t, String m, Class<?>[] types, Object... a) throws Exception {
+        Method method = t.getClass().getMethod(m, types);
+        method.setAccessible(true);
+        return method.invoke(t, a);
+    }
+    static Object invoke(Object t, String m) throws Exception { return invoke(t, m, new Class<?>[0]); }
 }

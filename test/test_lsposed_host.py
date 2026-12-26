@@ -329,5 +329,38 @@ class LsposedHostTests(unittest.TestCase):
         self.assertEqual(proc.wait(timeout=5), 3)
 
 
+
+    def test_missing_pid_fails_closed_as_app_main_process_mismatch(self):
+        no_pid = MockLsposedServer(package='com.xingin.xhs', pid=None)
+        self.addCleanup(no_pid.close)
+        with self.assertRaises(AttachError) as ctx:
+            lsposed_host.start(self.contract, f'127.0.0.1:{no_pid.port}', 4242, ready_timeout=2.0)
+        self.assertEqual(str(ctx.exception), 'APP_MAIN_PROCESS_MISMATCH')
+        self.assertEqual(ctx.exception.diagnostics.get('exception_type'), 'PidMismatch')
+
+    def test_subprocess_overlong_line_disconnects_as_observer_detached(self):
+        srv = MockLsposedServer(package='com.xingin.xhs', pid=4242)
+        self.addCleanup(srv.close)
+        proc = subprocess.Popen(
+            [sys.executable, '-B', str(ADAPTER_DIR / 'lsposed_host.py'),
+             '--contract', str(CONTRACT_PATH), '--endpoint', f'127.0.0.1:{srv.port}', '--pid', '4242'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(lambda: (proc.kill() if proc.poll() is None else None, proc.wait(timeout=2), [f.close() for f in (proc.stdin, proc.stdout, proc.stderr) if f and not f.closed]))
+        self.assertEqual(json.loads(proc.stdout.readline())['event'], 'host_ready')
+        # Push a line strictly larger than MAX_LINE_BYTES (8 MiB) without crashing host.
+        oversized = b'{"event":"response_json","pad":"' + (b'x' * (lsposed_host.MAX_LINE_BYTES + 128)) + b'"}\n'
+        try:
+            with srv._io_lock:
+                srv._client.sendall(oversized)
+        except OSError:
+            pass
+        err = json.loads(proc.stdout.readline())
+        self.assertEqual(err['event'], 'error')
+        self.assertEqual(err['code'], 'OBSERVER_DETACHED')
+        self.assertEqual(err['diagnostics'].get('reason'), 'line_overflow')
+        self.assertEqual(proc.wait(timeout=5), 3)
+
+
 if __name__ == '__main__':
     unittest.main()

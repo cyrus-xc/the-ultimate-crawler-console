@@ -39,8 +39,7 @@ Use `./build-apk.sh --compile-only` to verify Java 8 compilation against `stubs/
 4. Smoke-verify loopback RPC (read-only):
    ```bash
    adb -s 7e9c701e forward tcp:27044 tcp:27044
-   printf '{"rpc":"ping","id":1,"args":[]}
-' | nc -w 3 127.0.0.1 27044
+   printf '{"rpc":"ping","id":1,"args":[]}\n' | nc -w 3 127.0.0.1 27044
    adb -s 7e9c701e forward --remove tcp:27044
    ```
    Expected reply contains `"ok":true` and `"package":"com.xingin.xhs"`.
